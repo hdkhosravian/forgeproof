@@ -105,3 +105,40 @@ class SubmitTest(unittest.TestCase):
         self.service.connection = self.db
         self.assertEqual(self.service.submit("alice", "same", self.request), results[0])
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM states").fetchone()[0], 1)
+
+    def test_status_snapshot_and_foreign_denial(self):
+        result = self.service.submit("alice", "status", self.request)
+        snapshot = self.service.status("alice", result["task"])
+        self.assertEqual((snapshot["task"], snapshot["version"]), (result["task"], 0))
+        self.assertEqual(snapshot["record"]["body"]["text"], "fix it")
+        self.assertGreater(snapshot["cursor"], 0)
+        for principal, task in (("mallory", result["task"]), ("alice", "missing")):
+            with self.subTest(principal=principal, task=task), self.assertRaisesRegex(LookupError, "task unavailable"):
+                self.service.status(principal, task)
+        self.service.repositories["alice"] = frozenset()
+        with self.assertRaisesRegex(LookupError, "task unavailable"):
+            self.service.status("alice", result["task"])
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 1)
+
+    def test_ordered_replay_and_reconnect(self):
+        from forgeproof.storage.sqlite import compare_and_append
+
+        result = self.service.submit("alice", "replay", self.request)
+        task = result["task"]
+        snapshot = self.service.status("alice", task)
+        digest = self.db.execute("SELECT record_digest FROM states WHERE entity=?", (task,)).fetchone()[0]
+        one = compare_and_append(self.db, task, 0, digest, "event-1")
+        two = compare_and_append(self.db, task, 1, digest, "event-2")
+        missed = self.service.replay("alice", task, snapshot["cursor"])
+        self.assertEqual([e["sequence"] for e in missed["events"]], [one, two])
+        self.assertEqual([e["version"] for e in missed["events"]], [1, 2])
+        self.assertEqual(self.service.replay("alice", task, missed["cursor"])["events"], [])
+        three = compare_and_append(self.db, task, 2, digest, "event-3")
+        self.assertEqual([e["sequence"] for e in self.service.replay("alice", task, missed["cursor"])["events"]], [three])
+        self.assertEqual(self.service.status("alice", task)["version"], 3)
+        for cursor in (-1, True, 2**53, three + 1):
+            with self.subTest(cursor=cursor), self.assertRaises(ValueError):
+                self.service.replay("alice", task, cursor)
+        with self.assertRaisesRegex(LookupError, "task unavailable"):
+            self.service.replay("mallory", task, 0)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 4)
