@@ -15,3 +15,5 @@ The guidance in this repository is adapted to Forgeproof's planned scope. The or
 - [Claude streaming messages](https://platform.claude.com/docs/en/build-with-claude/streaming) defines provider-native stream events and errors.
 - [SLSA v1.2 build provenance](https://slsa.dev/spec/v1.2/build-provenance) distinguishes build inputs, invocation and artifact subjects.
 
+- [Claude Code plugin marketplaces](https://code.claude.com/docs/en/plugin-marketplaces) and [skills](https://code.claude.com/docs/en/skills) explain distributing and discovering skills.
+- [pytest fixtures](https://docs.pytest.org/en/stable/how-to/fixtures.html) describe fixture isolation and teardown practices.

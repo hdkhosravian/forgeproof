@@ -16,6 +16,7 @@ ADRs capture consequential choices and tradeoffs. These entries translate the sp
 | [0010](0010-client-and-provider-boundaries.md) | Client and provider boundaries | Proposed |
 | [0011](0011-context-and-data-scope.md) | Context fit and data scope | Proposed |
 | [0012](0012-evaluation-custody.md) | Evaluation custody and skill promotion | Proposed |
+| [0013](0013-test-design-and-evidence.md) | Test design and evidence | Proposed |
 
 To add a decision, copy [the template](template.md), choose the next unused number, and describe context, decision, alternatives, consequences, and evidence. Link affected tasks and superseded records. Keep the index current.
 
