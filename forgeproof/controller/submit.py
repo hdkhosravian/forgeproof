@@ -119,3 +119,26 @@ class SubmitController:
         except BaseException:
             db.execute("ROLLBACK")
             raise
+
+    def replay(self, principal, task, cursor):
+        """Return this task's committed events after an authorized cursor."""
+        from forgeproof.storage.sqlite import read_record
+
+        if type(cursor) is not int or cursor < 0 or cursor > 2**53 - 1:
+            raise ValueError("invalid cursor")
+        db = self.connection
+        db.execute("BEGIN")
+        try:
+            self._authorized_row(principal, task)
+            head = db.execute("SELECT COALESCE(MAX(sequence), 0) FROM events WHERE entity=?", (task,)).fetchone()[0]
+            if cursor > head:
+                raise ValueError("cursor is ahead of task")
+            rows = db.execute("SELECT sequence, version, record_digest FROM events WHERE entity=? AND sequence>? ORDER BY sequence",
+                              (task, cursor)).fetchall()
+            events = [{"sequence": seq, "version": version, "record": parse_json(read_record(db, digest))}
+                      for seq, version, digest in rows]
+            db.execute("COMMIT")
+            return {"events": events, "cursor": events[-1]["sequence"] if events else cursor}
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
