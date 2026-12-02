@@ -1,8 +1,10 @@
 """Conditional offline fixture checks; no witnessed or live delivery authority."""
+import math
 from dataclasses import dataclass
 
-from forgeproof.build.binding import verify_fixture_build_signature
-from forgeproof.controller.history import _initial_state
+from forgeproof.authority.policy import SignedDocument
+from forgeproof.build.binding import SignedFixtureBuildRecord, verify_fixture_build_signature
+from forgeproof.controller.history import _initial_state, deadline_seconds
 from forgeproof.core.canonical import parse_json
 from forgeproof.storage.sqlite import read_record
 from forgeproof.verify.obligations import compile_fixture_plan
@@ -29,6 +31,20 @@ def assess_fixture_packet(controller, principal, task, *, build_record, trusted_
     if row is None:
         return FixtureDecision('HOLD_STATE')
     state = _initial_state(controller, task, parse_json(read_record(db, row[0])), evidence)
+    lifecycle = state.get('lifecycle')
+    if lifecycle:
+        lifecycle_status = lifecycle.get('status')
+        if lifecycle_status == 'canceled':
+            return FixtureDecision('HOLD_LIFECYCLE')
+        if lifecycle_status == 'active':
+            try:
+                now = clock()
+                if type(now) not in (int, float) or not math.isfinite(now):
+                    return FixtureDecision('HOLD_EVIDENCE')
+                if now >= deadline_seconds(lifecycle.get('deadline')):
+                    return FixtureDecision('HOLD_EXPIRED')
+            except (ValueError, TypeError):
+                return FixtureDecision('HOLD_EVIDENCE')
     candidate = db.execute('SELECT patch, base FROM candidates WHERE task=?', (task,)).fetchone()
     if candidate is None:
         return FixtureDecision('HOLD_CANDIDATE')
@@ -37,6 +53,8 @@ def assess_fixture_packet(controller, principal, task, *, build_record, trusted_
     try:
         build = verify_fixture_build_signature(build_record, trusted_builders=trusted_builders, excluded_keys=excluded)['body']
         subject = build['products'][0]
+        if subject['path'] not in state['scope']:
+            return FixtureDecision('HOLD_SCOPE')
         if (build['base'] != candidate[1] or build['patch'] != candidate[0] or
                 build['tree'] != observation.product_tree or build['patch'] != observation.patch_digest or
                 subject['sha256'] != observation.sealed_blob or subject['length'] != observation.artifact_length or
@@ -57,6 +75,9 @@ def assess_fixture_packet(controller, principal, task, *, build_record, trusted_
                                 (task, state['plan_version'])).fetchone()
             if stored != (obligations[0].plan_digest, canonical_json(signed_plan.body), signed_plan.signer, signed_plan.signature):
                 return FixtureDecision('HOLD_PLAN')
+        frontier = db.execute('SELECT revision, triaged_through FROM fixture_evidence_state WHERE task=?', (task,)).fetchone()
+        if frontier is not None and frontier[0] != frontier[1]:
+            return FixtureDecision('HOLD_EVIDENCE_FRONTIER')
         if db.execute("SELECT 1 FROM fixture_diagnostics WHERE task=? AND subject=? AND disposition='CONTRADICTION_PENDING'", (task, subject['sha256'])).fetchone():
             return FixtureDecision('HOLD_CONTRADICTION')
         verifier_exclusions = tuple(excluded_verifier_keys) + tuple(controller.keys[n] for n in controller.owners | controller.controllers if n in controller.keys) + tuple(trusted_builders.values())
@@ -96,14 +117,19 @@ def publish_fixture_packet(controller, principal, task, intent, *, recipients, a
     if (type(access_until) is not int or access_until < 0 or access_until >= 2**53 or type(base_bundle) is not bytes or
             hashlib.sha256(base_bundle).hexdigest() != 'f6ab5bbe3b47059501cdbf3d5c0460ef0e14f7e2109b6602b957b220e26550cd'):
         raise ValueError('invalid fixture access window or base bundle')
+    build_record = inputs.get('build_record')
+    signed_plan = inputs.get('signed_plan')
+    if (type(build_record) is not SignedFixtureBuildRecord or
+            not isinstance(signed_plan, SignedDocument) or type(signed_plan.signature) is not bytes):
+        raise ValueError('invalid fixture publication evidence')
     db = controller.connection
     _require_foreign_keys(db)
     db.execute('BEGIN IMMEDIATE')
     try:
         controller._authorized_row(principal, task)
         fingerprint = hashlib.sha256(canonical_json({'task': task, 'principal': principal, 'intent': intent,
-            'recipient': recipient, 'access_until': access_until, 'base_bundle_sha256': hashlib.sha256(base_bundle).hexdigest(), 'build': inputs['build_record'].digest, 'plan': inputs['signed_plan'].body,
-            'plan_signer': inputs['signed_plan'].signer, 'plan_signature': inputs['signed_plan'].signature.hex()})).hexdigest()
+            'recipient': recipient, 'access_until': access_until, 'base_bundle_sha256': hashlib.sha256(base_bundle).hexdigest(), 'build': build_record.digest, 'plan': signed_plan.body,
+            'plan_signer': signed_plan.signer, 'plan_signature': signed_plan.signature.hex()})).hexdigest()
         previous = db.execute('SELECT principal, intent, fingerprint FROM fixture_packets WHERE task=? OR (principal=? AND intent=?)', (task, principal, intent)).fetchone()
         if previous:
             if previous != (principal, intent, fingerprint):
@@ -134,12 +160,12 @@ def publish_fixture_packet(controller, principal, task, intent, *, recipients, a
         if access_until <= target.observed_at:
             db.execute('COMMIT')
             return {'status': 'HOLD_ACCESS_WINDOW'}
-        patch_store = controller.attempt.store
+        patch_store = controller.attempt.store if controller.attempt is not None else inputs['store']
         patch = patch_store.read(decision.build['patch'])
         store = inputs['store']
         patch_blob = store.seal(store.stage(patch))
         base_blob = store.seal(store.stage(base_bundle))
-        build_blob = store.seal(store.stage(inputs['build_record'].canonical))
+        build_blob = store.seal(store.stage(build_record.canonical))
         frontier = db.execute('SELECT revision, triaged_through FROM fixture_evidence_state WHERE task=?', (task,)).fetchone() or (0, 0)
         if frontier[0] != frontier[1]:
             db.execute('COMMIT')
@@ -147,7 +173,7 @@ def publish_fixture_packet(controller, principal, task, intent, *, recipients, a
         body = {'packet': packet, 'packet_version': 1, 'task': task, 'recipient': recipient,
             'contract': decision.obligations[0].contract, 'plan': decision.obligations[0].plan,
             'target': target.ref, 'observed_at': datetime.fromtimestamp(target.observed_at, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
-            'patch': decision.build['patch'], 'tree': decision.build['tree'], 'build': inputs['build_record'].digest,
+            'patch': decision.build['patch'], 'tree': decision.build['tree'], 'build': build_record.digest,
             'subject': decision.build['products'][0]['sha256'],
             'obligations': [asdict(item) for item in decision.obligations], 'receipts': sorted(receipt_ids),
             'quality': 'FIXTURE_COVERED', 'limitations': ['unwitnessed fixture; not production authority'],
@@ -155,10 +181,9 @@ def publish_fixture_packet(controller, principal, task, intent, *, recipients, a
                          'evidence_revision': frontier[0], 'triaged_through': frontier[1],
                          'access_until': access_until, 'base_bundle_blob': base_blob,
                          'patch_blob': patch_blob, 'build_blob': build_blob,
-                         'build_signer': inputs['build_record'].signer,
-                         'build_signature': inputs['build_record'].signature.hex()}}
+                         'build_signer': build_record.signer,
+                         'build_signature': build_record.signature.hex()}}
         manifest, _ = canonical_record(canonical_json({'type': 'DeliveryManifest', 'version': 1, 'body': body}))
-        store = inputs['store']
         blob = store.seal(store.stage(manifest))
         if store.read(blob) != manifest:
             raise ValueError('fixture manifest changed')
@@ -169,5 +194,6 @@ def publish_fixture_packet(controller, principal, task, intent, *, recipients, a
         db.execute('COMMIT')
         return {'status': 'PUBLISHED_FIXTURE'}
     except BaseException:
-        db.execute('ROLLBACK')
+        if db.in_transaction:
+            db.execute('ROLLBACK')
         raise

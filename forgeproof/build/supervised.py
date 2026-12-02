@@ -91,7 +91,8 @@ def start_fixture_build(repository, commit, patch, *, allowed_paths, expected_en
                         output_parent, protected_paths=(), hold=False):
     """Start the fixed fixture worker with a sanitized environment and no provider credentials."""
     if (type(patch) is not bytes or type(expected_environment) is not FixtureEnvironment or
-            type(hold) is not bool):
+            type(hold) is not bool or isinstance(allowed_paths, (str, bytes)) or
+            isinstance(protected_paths, (str, bytes))):
         raise ValueError("invalid build job")
     job = {"repository": str(Path(repository).resolve()), "commit": commit,
            "patch": base64.b64encode(patch).decode("ascii"), "allowed_paths": sorted(allowed_paths),
@@ -110,6 +111,9 @@ def start_fixture_build(repository, commit, patch, *, allowed_paths, expected_en
     except BaseException:
         process.kill()
         process.wait()
+        for stream in (process.stdin, process.stdout, process.stderr):
+            if stream is not None and not stream.closed:
+                stream.close()
         raise
     return FixtureBuildSession(process, job, invocation, expected_environment, code_digests)
 

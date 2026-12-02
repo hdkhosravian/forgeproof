@@ -116,3 +116,20 @@ class EvidenceTriageTest(unittest.TestCase):
         self.assertTrue(self.fx.accept(issued.receipt, issued.obligation))
         self.assertEqual(assess_fixture_eligibility(self.fx.service, 'alice', issued.obligation,
             trusted_verifiers=self.fx.trust, revoked=self.fx.revoked, excluded_keys=self.fx.excluded), 'COVERED')
+
+    def test_frontier_hold_disjoint_keys_and_bool_version_rejection(self):
+        from forgeproof.verify.triage import approve_fixture_requirement
+        self.fx.db.execute('INSERT INTO fixture_evidence_state VALUES (?, 3, 2)', (self.fx.task,))
+        self.assertEqual(self.assess(), 'HOLD_EVIDENCE_FRONTIER')
+        self.fx.db.execute('DELETE FROM fixture_evidence_state WHERE task=?', (self.fx.task,))
+        # Passing empty excluded_keys still rejects a verifier aliasing an owner/controller key.
+        aliased_trust = {'verifier': self.fx.service.keys['owner']}
+        with self.assertRaises(ValueError):
+            assess_fixture_eligibility(self.fx.service, 'alice', self.result.obligation,
+                trusted_verifiers=aliased_trust, revoked=self.fx.revoked, excluded_keys=())
+        dummy = self.fx.task_fixture.sign('owner', 'amendment', {})
+        with self.assertRaises(ValueError):
+            approve_fixture_requirement(self.fx.service, 'alice', 'bool-ver', True, 'diagnostic-1',
+                dummy, dummy, self.result.obligation, observation=self.fx.build.observation,
+                store=self.fx.build.store, drivers={'positive-driver': fixtures.DRIVER},
+                trusted_verifiers=self.fx.trust, revoked=self.fx.revoked, excluded_keys=self.fx.excluded)

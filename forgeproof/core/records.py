@@ -72,9 +72,12 @@ def canonical_record(data):
         raise ValueError("invalid field type")
     if any(not value for value in body.values() if type(value) is str):
         raise ValueError("empty string field")
-    for field in ("generation", "version", "packet_version"):
+    for field in ("generation", "version", "packet_version", "length"):
         if field in body and body[field] < 0:
-            raise ValueError("negative version or generation")
+            raise ValueError("negative version, length or generation")
+    for field in ("contract_version", "plan_version"):
+        if field in body and body[field] < 1:
+            raise ValueError("invalid contract or plan version")
     if "sequence" in body and not re.fullmatch(r"0|[1-9][0-9]*", body["sequence"], re.ASCII):
         raise ValueError("invalid sequence")
     for field in ("deadline", "observed_at"):

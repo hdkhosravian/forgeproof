@@ -1,5 +1,6 @@
 """Fixture submission with transactional intent deduplication."""
 import hashlib
+import math
 import time
 import uuid
 
@@ -142,7 +143,8 @@ class SubmitController:
             db.execute("COMMIT")
             return {"task": task, "version": row[0], "record": record, "cursor": cursor}
         except BaseException:
-            db.execute("ROLLBACK")
+            if db.in_transaction:
+                db.execute("ROLLBACK")
             raise
 
     def replay(self, principal, task, cursor):
@@ -165,7 +167,8 @@ class SubmitController:
             db.execute("COMMIT")
             return {"events": events, "cursor": events[-1]["sequence"] if events else cursor}
         except BaseException:
-            db.execute("ROLLBACK")
+            if db.in_transaction:
+                db.execute("ROLLBACK")
             raise
 
     def steer(self, principal, task, intent, expected_version, text):
@@ -192,7 +195,9 @@ class SubmitController:
         """Check only the offline lifecycle snapshot, not an actual resource grant."""
         if type(epoch) is not str or type(generation) is not int:
             raise ValueError("invalid epoch check")
-        now = int(self.clock())
+        now = self.clock()
+        if type(now) not in (int, float) or not math.isfinite(now):
+            raise ValueError("invalid clock reading")
         snapshot = self.status(principal, task)
         state = snapshot["record"]["body"]
         lifecycle = state.get("lifecycle")

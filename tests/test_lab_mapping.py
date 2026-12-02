@@ -42,3 +42,7 @@ class TaskMappingTest(unittest.TestCase):
             (root / "task-1" / "file.txt").write_bytes(b"changed")
             with self.assertRaises(ValueError):
                 TaskMapping(root, tasks, reuse=True)
+            regular = Path(temp) / "not-a-dir"
+            regular.write_bytes(b"file")
+            with self.assertRaises(ValueError):
+                TaskMapping(regular, tasks, reuse=True)

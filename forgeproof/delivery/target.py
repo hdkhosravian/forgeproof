@@ -38,7 +38,8 @@ def observe_fixture_target(grant, *, policy, delegation, keys, owners, controlle
         raise ValueError('invalid trusted fixture repository')
     env = {'PATH': '/usr/bin:/bin', 'HOME': '/dev/null', 'LC_ALL': 'C',
            'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null',
-           'GIT_NO_REPLACE_OBJECTS': '1', 'GIT_TERMINAL_PROMPT': '0'}
+           'GIT_NO_REPLACE_OBJECTS': '1', 'GIT_NO_LAZY_FETCH': '1',
+           'GIT_TERMINAL_PROMPT': '0', 'GIT_OPTIONAL_LOCKS': '0'}
     observed = None
     try:
         check = subprocess.run(['git', 'check-ref-format', ref], env=env, stdin=subprocess.DEVNULL,

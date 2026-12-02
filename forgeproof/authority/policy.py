@@ -21,8 +21,12 @@ def signing_bytes(purpose, body):
 
 
 def _verify(document, purpose, keys, allowed):
-    if document.signer not in allowed or document.signer not in keys:
+    if (type(document.signer) is not str or not document.signer or document.signer not in allowed or
+            document.signer not in keys or type(keys[document.signer]) is not bytes or
+            len(keys[document.signer]) != 32):
         raise ValueError("unauthorized signer")
+    if type(document.signature) is not bytes or len(document.signature) != 64:
+        raise ValueError("invalid signature")
     try:
         Ed25519PublicKey.from_public_bytes(keys[document.signer]).verify(
             document.signature, signing_bytes(purpose, document.body)
@@ -40,6 +44,8 @@ def _check_scope(scope):
 
 def verify_policy(policy, delegation, keys, owners):
     """Verify exact path grants; a delegated policy may only narrow its grant."""
+    if not isinstance(policy, SignedDocument) or type(policy.signature) is not bytes:
+        raise ValueError("invalid policy")
     body = policy.body
     if type(body) is not dict or set(body) != {"repository", "scope", "criteria"}:
         raise ValueError("invalid policy")
@@ -47,11 +53,14 @@ def verify_policy(policy, delegation, keys, owners):
         raise ValueError("invalid repository")
     _check_scope(body["scope"])
     if (type(body["criteria"]) is not list or not body["criteria"] or
-            any(type(x) is not str or not x for x in body["criteria"])):
+            any(type(x) is not str or not x for x in body["criteria"]) or
+            len(set(body["criteria"])) != len(body["criteria"])):
         raise ValueError("invalid criteria")
     if delegation is None:
         _verify(policy, "policy", keys, owners)
     else:
+        if not isinstance(delegation, SignedDocument) or type(delegation.signature) is not bytes:
+            raise ValueError("invalid delegation")
         grant = delegation.body
         if type(grant) is not dict or set(grant) != {"repository", "scope", "criteria", "delegate"}:
             raise ValueError("invalid delegation")
@@ -73,11 +82,13 @@ def admit(policy, delegation, keys, owners, controllers, request, controller, si
     """
     import hashlib
 
-    if controller not in controllers or controller not in keys:
+    if (not isinstance(policy, SignedDocument) or type(controller) is not str or
+            controller not in controllers or controller not in keys or not callable(sign)):
         raise ValueError("unauthorized controller")
     owner_keys = {keys[name] for name in owners if name in keys}
-    if keys[controller] in owner_keys or (policy.signer in keys and
-                                          keys[policy.signer] == keys[controller]):
+    controller_keys = {keys[name] for name in controllers if name in keys}
+    if keys[controller] in owner_keys or (type(policy.signer) is str and policy.signer in keys and
+                                          keys[policy.signer] in controller_keys):
         raise ValueError("controller key overlaps policy authority")
     approved = verify_policy(policy, delegation, keys, owners)
     if type(request) is not dict or set(request) != {"repository", "scope", "criteria"}:
@@ -145,7 +156,8 @@ def verify_fixture_grant(document, keys, owners, controllers, policy, request):
 
 def verify_admission(document, keys, owners, controllers):
     """Verify controller admission using independently configured role keys."""
-    if not isinstance(document, SignedDocument) or type(document.signer) is not str or document.signer not in keys:
+    if (not isinstance(document, SignedDocument) or type(document.body) is not dict or
+            type(document.signer) is not str or document.signer not in keys):
         raise ValueError("invalid admission")
     if any(keys.get(name) == keys[document.signer] for name in owners):
         raise ValueError("admission key overlaps owner authority")

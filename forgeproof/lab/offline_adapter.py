@@ -3,6 +3,7 @@ import csv
 import hashlib
 import os
 import re
+import stat
 import tempfile
 from decimal import Decimal
 from pathlib import Path
@@ -66,6 +67,8 @@ class OfflineAdapter(DemoAdapter):
             raise ValueError("invalid fake result")
         run_dir = self.root / "executions" / run_id
         run_dir.mkdir(parents=True, exist_ok=True)
+        if not run_dir.resolve().is_relative_to((self.root / "executions").resolve()):
+            raise ValueError("run outside execution root")
         with tempfile.NamedTemporaryFile(mode="w", encoding="ascii", dir=run_dir, delete=False) as handle:
             temporary = Path(handle.name)
             handle.write(answer)
@@ -81,11 +84,16 @@ class OfflineAdapter(DemoAdapter):
         path = Path(run_dir).resolve()
         if not path.is_relative_to(root):
             raise ValueError("run outside execution root")
-        descriptor = os.open(path / "answer.txt", os.O_RDONLY | os.O_NOFOLLOW)
-        with os.fdopen(descriptor, "rb") as handle:
-            answer = handle.read(128).decode("ascii")
-            if handle.read(1):
-                raise ValueError("artifact too long")
+        descriptor = os.open(path / "answer.txt", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise ValueError("artifact is not a regular file")
+            with os.fdopen(descriptor, "rb", closefd=False) as handle:
+                answer = handle.read(128).decode("ascii")
+                if handle.read(1):
+                    raise ValueError("artifact too long")
+        finally:
+            os.close(descriptor)
         if not _ANSWER.fullmatch(answer):
             raise ValueError("invalid exported artifact")
         return answer
@@ -98,6 +106,8 @@ class OfflineAdapter(DemoAdapter):
             return False
 
     def trajectory(self, run_dir, *, obs_trunc):
+        if type(obs_trunc) is not int or obs_trunc < 0:
+            raise ValueError("invalid truncation bound")
         self._checked_answer(run_dir)
         return "[ACTION] Execute deterministic accounting fixture\n[OBSERVATION] Artifact available\n"[:obs_trunc]
 

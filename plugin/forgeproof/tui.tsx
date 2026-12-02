@@ -44,11 +44,12 @@ const plugin = {
         })
         let output = ""
         const timer = setTimeout(() => { child.kill(); reject(Error("controller timeout")) }, 5000)
-        child.stdout.on("data", (part) => { output += part.toString(); if (output.length > 65536) child.kill() })
+        child.stdout.on("data", (part) => { output += part.toString(); if (Buffer.byteLength(output, "utf8") > 65536) child.kill() })
         child.on("error", (error) => { clearTimeout(timer); reject(error) })
         child.on("close", (code) => {
           clearTimeout(timer)
           try {
+            if (Buffer.byteLength(output, "utf8") > 65536) throw Error("controller response too large")
             const parsed = JSON.parse(output)
             if (code !== 0 || parsed.ok !== true || typeof parsed.result !== "object") throw Error("controller denied")
             resolve(parsed.result)
@@ -135,8 +136,9 @@ const plugin = {
             if (task !== pending.task) throw Error("session mismatch")
           })
           await transmitAction(pending)
-          setMessage("Recovered fixture action")
-        } catch { setMessage("Action pending; restart to retry") }
+          if (mounted) setMessage("Recovered fixture action")
+          void refreshEvents()
+        } catch { if (mounted) setMessage("Action pending; restart to retry") }
         finally { working = false }
       }
       onMount(() => { void retry() })
@@ -165,10 +167,11 @@ const plugin = {
             for (const key of options.excludedKeys) args.push("--excluded-key", key)
             const bundle = await callCli(args)
             const manifest = JSON.parse(Buffer.from(bundle.manifest, "base64").toString("utf8"))
-            if (manifest.body?.task !== task || typeof manifest.body?.subject !== "string") throw Error("packet mismatch")
-            setPacket(`Verified fixture packet at fetch: subject ${manifest.body.subject}\nTree ${manifest.body.tree}`)
+            if (manifest.body?.task !== task || typeof manifest.body?.subject !== "string" ||
+                typeof manifest.body?.tree !== "string") throw Error("packet mismatch")
+            if (mounted) setPacket(`Verified fixture packet at fetch: subject ${manifest.body.subject}\nTree ${manifest.body.tree}`)
             if (editor.plainText === text) editor.clear()
-            setMessage("Fixture packet verified")
+            if (mounted) setMessage("Fixture packet verified")
           } else if (op === "new") {
             if (await readPending(options.stateDir!)) throw Error("pending submission")
             const session = await api.client.session.create({})
@@ -180,11 +183,14 @@ const plugin = {
             const action = await persistAction(options.stateDir!, props.session, task, op, status.version, value)
             await transmitAction(action)
             if (editor.plainText === text) editor.clear()
-            setMessage(op === "cancel" ? "Fixture task canceled" : "Fixture steering recorded")
+            if (mounted) setMessage(op === "cancel" ? "Fixture task canceled" : "Fixture steering recorded")
+            void refreshEvents()
           }
         } catch {
-          if (op === "packet") setPacket("")
-          setMessage("Action pending or unavailable")
+          if (mounted) {
+            if (op === "packet") setPacket("")
+            setMessage("Action pending or unavailable")
+          }
         }
         finally { working = false }
       }

@@ -28,24 +28,38 @@ def main():
     replay.add_argument('--task', required=True)
     replay.add_argument('--cursor', type=int, required=True)
     action = operations.add_parser('action')
-    action.add_argument('--action', choices=('steer', 'cancel'), required=True)
+    action.add_argument('--action', choices=('steer', 'pause', 'cancel'), required=True)
     args = parser.parse_args()
-    if args.op == 'submit':
-        data = sys.stdin.buffer.read(65537) if args.request_stdin else args.request_json.encode('utf-8')
-        if len(data) > 65536:
-            print('fixture request too large', file=sys.stderr)
-            return 2
-        params = {'intent': args.intent, 'request': parse_json(data)}
-    elif args.op in ('status', 'fetch'):
-        params = {'task': args.task}
-    elif args.op == 'replay':
-        params = {'task': args.task, 'cursor': args.cursor}
-    else:
-        data = sys.stdin.buffer.read(65537)
-        if len(data) > 65536:
-            print('fixture request too large', file=sys.stderr)
-            return 2
-        params = parse_json(data)
+    trusted_builders = None
+    excluded_keys = None
+    try:
+        if args.op == 'submit':
+            data = sys.stdin.buffer.read(65537) if args.request_stdin else args.request_json.encode('utf-8')
+            if len(data) > 65536:
+                print('fixture request too large', file=sys.stderr)
+                return 2
+            params = {'intent': args.intent, 'request': parse_json(data)}
+        elif args.op == 'status':
+            params = {'task': args.task}
+        elif args.op == 'fetch':
+            builder_key = bytes.fromhex(args.builder_key)
+            excluded = tuple(bytes.fromhex(value) for value in args.excluded_key)
+            if len(builder_key) != 32 or any(len(key) != 32 for key in excluded):
+                raise ValueError('invalid fixture trust key')
+            trusted_builders = {args.builder_id: builder_key}
+            excluded_keys = excluded
+            params = {'task': args.task}
+        elif args.op == 'replay':
+            params = {'task': args.task, 'cursor': args.cursor}
+        else:
+            data = sys.stdin.buffer.read(65537)
+            if len(data) > 65536:
+                print('fixture request too large', file=sys.stderr)
+                return 2
+            params = parse_json(data)
+    except ValueError:
+        print('invalid fixture request', file=sys.stderr)
+        return 2
     operation = args.action if args.op == 'action' else args.op
     try:
         response = fixture_call(args.socket, {'version': args.version, 'op': operation, 'params': params})
@@ -56,8 +70,7 @@ def main():
         from forgeproof.delivery.verify_packet import verify_fixture_bundle
         try:
             verify_fixture_bundle(response['result'], expected_task=args.task, expected_recipient=args.recipient,
-                                  trusted_builders={args.builder_id: bytes.fromhex(args.builder_key)},
-                                  excluded_keys=tuple(bytes.fromhex(value) for value in args.excluded_key))
+                                  trusted_builders=trusted_builders, excluded_keys=excluded_keys)
         except (ValueError, KeyError, TypeError):
             print('fixture packet verification failed', file=sys.stderr)
             return 2

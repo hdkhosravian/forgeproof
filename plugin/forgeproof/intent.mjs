@@ -12,10 +12,14 @@ async function directory(path) {
   return absolute
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+const ACK_RE = /^ack-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.json$/
+
 function validate(record) {
   if (!record || Object.keys(record).sort().join(",") !== "intent,request,session" ||
-      typeof record.intent !== "string" || !/^[0-9a-f-]{36}$/.test(record.intent) ||
-      typeof record.session !== "string" || !record.session || typeof record.request !== "object" || !record.request ||
+      typeof record.intent !== "string" || !UUID_RE.test(record.intent) ||
+      typeof record.session !== "string" || !record.session || record.session.length > 512 ||
+      typeof record.request !== "object" || !record.request ||
       Object.keys(record.request).sort().join(",") !== "criteria,repository,route,scope,text" ||
       typeof record.request.text !== "string" || !record.request.text ||
       record.request.repository !== "fixture" || record.request.route !== "fake" ||
@@ -120,7 +124,7 @@ async function readPrivate(path) {
 
 function validAction(value, session) {
   if (!value || Object.keys(value).sort().join(",") !== "expected_version,intent,op,session,task,text" ||
-      value.session !== session || typeof value.intent !== "string" || !/^[0-9a-f-]{36}$/.test(value.intent) ||
+      value.session !== session || typeof value.intent !== "string" || !UUID_RE.test(value.intent) ||
       typeof value.task !== "string" || !/^[0-9a-f]{32}$/.test(value.task) ||
       !Number.isSafeInteger(value.expected_version) || value.expected_version < 0 ||
       !["steer", "cancel"].includes(value.op) || typeof value.text !== "string" ||
@@ -133,7 +137,7 @@ export async function lookupSession(path, session) {
   const { readdir } = await import("node:fs/promises")
   const matches = []
   for (const name of await readdir(root)) {
-    if (!/^ack-[0-9a-f-]{36}\.json$/.test(name)) continue
+    if (!ACK_RE.test(name)) continue
     const ack = await readPrivate(join(root, name))
     if (ack?.session === session && typeof ack.task === "string" && /^[0-9a-f]{32}$/.test(ack.task) &&
         typeof ack.intent === "string" && name === `ack-${ack.intent}.json`) matches.push(ack.task)

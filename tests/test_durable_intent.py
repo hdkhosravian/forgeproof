@@ -79,3 +79,24 @@ try { await m.lookupSession(root, "foreign"); process.exit(6); } catch { }
 '''
             subprocess.run(['node', '--input-type=module', '-e', script, MODULE, root], check=True)
             self.assertEqual(len(list(Path(root).glob('action-done-*.json'))), 1)
+
+    def test_rejects_malformed_uuid_and_oversized_session(self):
+        with tempfile.TemporaryDirectory() as root:
+            bad_pending = Path(root) / 'pending.json'
+            bad_pending.write_text(json.dumps({
+                'intent': '-' * 36, 'session': 's',
+                'request': {'repository': 'fixture', 'text': 'x', 'scope': ['next_integer.py'],
+                            'criteria': ['successor'], 'route': 'fake'},
+            }))
+            bad_pending.chmod(0o600)
+            script = '''
+const m = await import(process.argv[1]);
+const root = process.argv[2];
+let rejected = false;
+try { await m.readPending(root); } catch { rejected = true; }
+if (!rejected) process.exit(2);
+let longRejected = false;
+try { await m.persistPending(root, "s".repeat(513), "x"); } catch { longRejected = true; }
+if (!longRejected) process.exit(3);
+'''
+            subprocess.run(['node', '--input-type=module', '-e', script, MODULE, root], check=True)

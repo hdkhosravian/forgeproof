@@ -47,7 +47,7 @@ class TaskMapping:
         self._tasks = {task.task_id: (task.domain, task.prompt) for task in tasks}
         self._root = Path(root)
         if reuse and self._root.exists():
-            if self._root.is_symlink() or {p.name for p in self._root.iterdir()} != seen:
+            if self._root.is_symlink() or not self._root.is_dir() or {p.name for p in self._root.iterdir()} != seen:
                 raise ValueError("invalid existing source views")
             for task in tasks:
                 directory = self._root / task.task_id

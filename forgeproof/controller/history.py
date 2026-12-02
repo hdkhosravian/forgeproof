@@ -1,5 +1,6 @@
 """Atomic fixture task history and prospective contract transitions."""
 import hashlib
+import math
 
 from forgeproof.core.canonical import canonical_json, parse_json
 from forgeproof.storage.sqlite import StateConflict, compare_and_append_in_transaction, put_record, read_record
@@ -164,7 +165,9 @@ def _transition(controller, principal, task, intent, expected_version, change, a
             lifecycle = state.setdefault("lifecycle", {"status": "pending", "epoch": state["submission"]["epoch"],
                                                        "generation": 0, "deadline": None,
                                                        "max_actions": 0, "retired": []})
-            now = int(controller.clock())
+            now = controller.clock()
+            if type(now) not in (int, float) or not math.isfinite(now):
+                raise ValueError("invalid clock reading")
             may_continue = lifecycle["status"] in ("pending", "paused", "canceled")
             if lifecycle["status"] == "active" and lifecycle["deadline"] is not None:
                 may_continue = now >= deadline_seconds(lifecycle["deadline"])
@@ -193,6 +196,6 @@ def _transition(controller, principal, task, intent, expected_version, change, a
         return {"version": expected_version + 1, "sequence": sequence,
                 "contract_version": state["contract_version"], "plan_version": state["plan_version"]}
     except BaseException:
-        if manage_transaction:
+        if manage_transaction and db.in_transaction:
             db.execute("ROLLBACK")
         raise

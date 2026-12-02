@@ -116,7 +116,7 @@ def apply_and_check(repository, commit, patch, *, allowed_paths, protected_paths
     protected_keys = {target_key(path) for path in protected}
     for path in result.changed_paths:
         key = target_key(path)
-        if path not in allowed or any(key == item or key.startswith(item + "/") for item in protected_keys):
+        if path not in allowed or any(key == item or key.startswith(item + "/") or item.startswith(key + "/") for item in protected_keys):
             raise PatchRejected("changed path is outside write scope or protected")
         old, new = before.get(path), after.get(path)
         if old is not None and new is not None and old.mode != new.mode:

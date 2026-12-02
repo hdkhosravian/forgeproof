@@ -280,3 +280,90 @@ class FixtureDeliveryTest(unittest.TestCase):
         finally:
             server.terminate()
             server.communicate(timeout=5)
+
+    def test_scope_lifecycle_expiry_and_frontier_hold_delivery(self):
+        from forgeproof.delivery.eligibility import publish_fixture_packet
+        self.fx.db.execute('INSERT INTO fixture_evidence_state VALUES (?, 2, 1)', (self.fx.task,))
+        self.assertEqual(self.assess().status, 'HOLD_EVIDENCE_FRONTIER')
+        self.fx.db.execute('DELETE FROM fixture_evidence_state WHERE task=?', (self.fx.task,))
+        self.assertEqual(self.assess().status, 'READY_FIXTURE')
+        status = self.fx.service.status('alice', self.fx.task)
+        epoch = status['record']['body']['submission']['epoch']
+        continuation = self.fx.task_fixture.sign('owner', 'continuation', {
+            'task': self.fx.task, 'expected_version': status['version'], 'previous_epoch': epoch,
+            'epoch': 'epoch-2', 'deadline': '1970-01-01T00:30:00Z', 'max_actions': 5,
+        })
+        self.fx.service.clock = lambda: 1000
+        self.fx.service.continue_epoch('alice', self.fx.task, 'continue-1', status['version'], continuation)
+        self.assertEqual(self.assess(clock=lambda: 1234).status, 'READY_FIXTURE')
+        self.assertEqual(self.assess(clock=lambda: 1800).status, 'HOLD_EXPIRED')
+        self.fx.service.cancel('alice', self.fx.task, 'cancel-1', status['version'] + 1)
+        self.assertEqual(self.assess(clock=lambda: 1234).status, 'HOLD_LIFECYCLE')
+        with self.assertRaises(ValueError):
+            publish_fixture_packet(self.fx.service, 'alice', self.fx.task, 'bad-types',
+                recipients={'alice': 'reviewer'}, access_until=5000,
+                base_bundle=(fixtures.obligation_fixtures.ROOT / 'fixtures/reference/base.bundle').read_bytes(),
+                build_record=None, trusted_builders=self.builder_trust, excluded_builder_keys=(),
+                signed_plan=self.plan, observation=self.observation, store=self.fx.build.store,
+                drivers={'positive-driver': fixtures.DRIVER}, trusted_verifiers=self.fx.trust,
+                revoked=self.fx.revoked, excluded_verifier_keys=(),
+                repositories={'fixture': self.fx.build.repo}, clock=lambda: 1234)
+
+    def test_scope_exclusion_holds_and_publish_works_without_attempt_and_float_clock_reads(self):
+        from forgeproof.delivery.eligibility import publish_fixture_packet
+        from forgeproof.delivery.reads import read_fixture_packet
+        # Ensure publish_fixture_packet works when controller.attempt is None and patch is in store.
+        status = self.fx.service.status('alice', self.fx.task)
+        patch_digest = self.fx.build.store.seal(self.fx.build.store.stage(self.fx.task_fixture.proposal))
+        self.assertEqual(patch_digest, status['record']['body']['candidate']['patch'])
+        original_attempt = self.fx.service.attempt
+        self.fx.service.attempt = None
+        try:
+            result = publish_fixture_packet(self.fx.service, 'alice', self.fx.task, 'no-attempt-publish',
+                recipients={'alice': 'reviewer'}, access_until=5000,
+                base_bundle=(fixtures.obligation_fixtures.ROOT / 'fixtures/reference/base.bundle').read_bytes(),
+                build_record=self.build_record, trusted_builders=self.builder_trust, excluded_builder_keys=(),
+                signed_plan=self.plan, observation=self.observation, store=self.fx.build.store,
+                drivers={'positive-driver': fixtures.DRIVER}, trusted_verifiers=self.fx.trust,
+                revoked=self.fx.revoked, excluded_verifier_keys=(),
+                repositories={'fixture': self.fx.build.repo}, clock=lambda: 1234)
+            self.assertEqual(result, {'status': 'PUBLISHED_FIXTURE'})
+        finally:
+            self.fx.service.attempt = original_attempt
+        # Float clock (like time.time) is accepted; bool/NaN are rejected.
+        packet = read_fixture_packet(self.fx.db, self.fx.build.store, self.fx.task, 'reviewer',
+                                     authorize=lambda recipient, task: True, clock=lambda: 1235.75)
+        self.assertIn('manifest', packet)
+        for bad_now in (True, float('nan'), float('inf')):
+            with self.subTest(bad_now=bad_now), self.assertRaises(LookupError):
+                read_fixture_packet(self.fx.db, self.fx.build.store, self.fx.task, 'reviewer',
+                                    authorize=lambda recipient, task: True, clock=lambda now=bad_now: now)
+        # Scope amendment excluding next_integer.py yields HOLD_SCOPE.
+        wider_policy = self.fx.task_fixture.sign('owner', 'policy', {
+            'repository': 'fixture', 'scope': ['next_integer.py', 'other.py'], 'criteria': ['successor']
+        })
+        self.fx.service.policy = wider_policy
+        current_version = self.fx.service.status('alice', self.fx.task)['version']
+        amendment = self.fx.task_fixture.sign('owner', 'amendment', {
+            'task': self.fx.task, 'expected_version': current_version, 'expected_contract_version': 1,
+            'changes': {'scope': ['other.py']},
+        })
+        self.fx.service.amend('alice', self.fx.task, 'narrow-scope', current_version, amendment)
+        self.assertEqual(self.assess().status, 'HOLD_SCOPE')
+        # verify_fixture_bundle rejects oversized base64 fields and untriaged frontiers in manifest.
+        import base64
+        from forgeproof.core.canonical import canonical_json, parse_json
+        from forgeproof.delivery.verify_packet import verify_fixture_bundle
+        encoded = {key: base64.b64encode(value).decode('ascii') for key, value in packet.items()}
+        self.assertIn('subject', verify_fixture_bundle(encoded, expected_task=self.fx.task,
+            expected_recipient='reviewer', trusted_builders=self.builder_trust, excluded_keys=self.fx.excluded))
+        with self.assertRaises(ValueError):
+            verify_fixture_bundle({**encoded, 'subject': 'A' * 70000}, expected_task=self.fx.task,
+                expected_recipient='reviewer', trusted_builders=self.builder_trust, excluded_keys=self.fx.excluded)
+        altered = parse_json(packet['manifest'])
+        altered['body']['validity']['evidence_revision'] = 2
+        altered['body']['validity']['triaged_through'] = 1
+        with self.assertRaises(ValueError):
+            verify_fixture_bundle({**encoded, 'manifest': base64.b64encode(canonical_json(altered)).decode('ascii')},
+                expected_task=self.fx.task, expected_recipient='reviewer',
+                trusted_builders=self.builder_trust, excluded_keys=self.fx.excluded)

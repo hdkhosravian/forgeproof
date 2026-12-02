@@ -34,7 +34,8 @@ def commit_blob_effect(db, store, entity, expected_version, blob_digest, operati
         db.execute("COMMIT")
         return sequence
     except BaseException:
-        db.execute("ROLLBACK")
+        if db.in_transaction:
+            db.execute("ROLLBACK")
         raise
 
 

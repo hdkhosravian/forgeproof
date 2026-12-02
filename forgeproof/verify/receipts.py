@@ -185,7 +185,8 @@ def accept_fixture_receipt(db, receipt, obligation, *, trusted_verifiers, revoke
         db.execute("COMMIT")
         return True
     except BaseException:
-        db.execute("ROLLBACK")
+        if db.in_transaction:
+            db.execute("ROLLBACK")
         raise
 
 

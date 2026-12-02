@@ -203,3 +203,19 @@ class BuildBindingTest(unittest.TestCase):
             self.assertEqual(list(self.store.blobs.iterdir()), [])
         finally:
             session.close()
+
+    def test_reconstruct_rejects_string_paths(self):
+        from forgeproof.build.binding import reconstruct_fixture_build
+        session = self.start(self.patch)
+        try:
+            with self.assertRaises(ValueError):
+                reconstruct_fixture_build(session, self.store, repository=self.repo, commit=BASE,
+                                          patch=self.patch, allowed_paths="next_integer.py",
+                                          expected_environment=self.environment)
+            with self.assertRaises(ValueError):
+                reconstruct_fixture_build(session, self.store, repository=self.repo, commit=BASE,
+                                          patch=self.patch, allowed_paths={"next_integer.py"},
+                                          protected_paths="README.md",
+                                          expected_environment=self.environment)
+        finally:
+            session.close()

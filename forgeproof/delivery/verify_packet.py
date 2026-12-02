@@ -14,7 +14,8 @@ def verify_fixture_bundle(encoded, *, expected_task, expected_recipient, trusted
     if (type(encoded) is not dict or set(encoded) != names or
             type(expected_task) is not str or not expected_task or
             type(expected_recipient) is not str or not expected_recipient or
-            not isinstance(excluded_keys, (tuple, list)) or not excluded_keys):
+            not isinstance(excluded_keys, (tuple, list, set, frozenset)) or not excluded_keys or
+            any(type(value) is not str or len(value) > 65536 for value in encoded.values())):
         raise ValueError('invalid fixture bundle inputs')
     try:
         raw = {name: base64.b64decode(value, validate=True) for name, value in encoded.items()}
@@ -29,6 +30,9 @@ def verify_fixture_bundle(encoded, *, expected_task, expected_recipient, trusted
         build_canonical, build_digest = canonical_record(raw['build_record'])
         if (manifest['type'] != 'DeliveryManifest' or body['task'] != expected_task or
                 body['recipient'] != expected_recipient or validity['target_status'] != 'MATCHED_AT_OBSERVATION' or
+                type(validity.get('evidence_revision')) is not int or
+                validity.get('evidence_revision') != validity.get('triaged_through') or
+                not body['obligations'] or not body['receipts'] or
                 build_canonical != raw['build_record'] or build_digest != body['build'] or
                 hashlib.sha256(raw['base_bundle']).hexdigest() != 'f6ab5bbe3b47059501cdbf3d5c0460ef0e14f7e2109b6602b957b220e26550cd' or
                 hashlib.sha256(raw['base_bundle']).hexdigest() != validity['base_bundle_blob'] or

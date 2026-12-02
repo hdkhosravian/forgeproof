@@ -131,3 +131,12 @@ class SupervisedBuildTest(unittest.TestCase):
                     self.assertEqual(list(store.blobs.iterdir()), [])
                 finally:
                     session.close()
+
+    def test_rejects_string_path_collections(self):
+        with self.assertRaises(ValueError):
+            start_fixture_build(self.repo, BASE, self.patch, allowed_paths="next_integer.py",
+                                expected_environment=self.environment, output_parent=self.root)
+        with self.assertRaises(ValueError):
+            start_fixture_build(self.repo, BASE, self.patch, allowed_paths={"next_integer.py"},
+                                protected_paths="README.md",
+                                expected_environment=self.environment, output_parent=self.root)

@@ -20,7 +20,8 @@ def reconstruct_fixture_build(session, store, *, repository, commit, patch, allo
                               expected_environment, protected_paths=()):
     """Reapply independently supplied inputs and bind the actual sealed output."""
     if (not isinstance(session, FixtureBuildSession) or not isinstance(store, BlobStore) or
-            type(patch) is not bytes or type(expected_environment) is not FixtureEnvironment):
+            type(patch) is not bytes or type(expected_environment) is not FixtureEnvironment or
+            isinstance(allowed_paths, (str, bytes)) or isinstance(protected_paths, (str, bytes))):
         raise ValueError("invalid build binding inputs")
     if session.process.poll() is None:
         raise BuildFailure("builder writer is still running")

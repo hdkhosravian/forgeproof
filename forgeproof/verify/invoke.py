@@ -180,6 +180,13 @@ class FixtureVerifier:
                     pass
                 stdout, stderr = process.communicate()
                 reason = "driver-timeout"
+            finally:
+                if process.poll() is None:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    process.wait()
         except OSError:
             reason = "driver-unavailable"
         if code == 0 and stdout == b"PASS\n" and stderr == b"":

@@ -88,7 +88,9 @@ def compile_fixture_plan(plan, *, expected_task, expected_repository, expected_c
         verify_amendment(amendment, keys, owners, controllers)
         change = amendment.body
         if (type(change) is not dict or set(change) != {"task", "expected_version", "expected_contract_version", "changes"} or
-                change["task"] != expected_task or type(change["expected_contract_version"]) is not int or
+                change["task"] != expected_task or type(change["expected_version"]) is not int or
+                change["expected_version"] < 0 or type(change["expected_contract_version"]) is not int or
+                change["expected_contract_version"] < 1 or
                 expected_contract != f"contract-{change['expected_contract_version'] + 1}" or
                 type(change["changes"]) is not dict or set(change["changes"]) != {"criteria"} or
                 type(change["changes"]["criteria"]) is not list or

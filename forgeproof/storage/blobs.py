@@ -103,7 +103,7 @@ class BlobStore:
         if len(verified) != staged.length:
             raise BlobIntegrityError("sealed blob length mismatch")
         _sync_dir(self.blobs)
-        source.unlink()
+        source.unlink(missing_ok=True)
         _sync_dir(self.staging)
         return staged.digest
 

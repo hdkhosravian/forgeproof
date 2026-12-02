@@ -1,8 +1,10 @@
 """Owner-scoped Linux Unix transport for the offline controller fixture."""
 import os
 import socket
+import sqlite3
 import stat
 import struct
+import time
 from pathlib import Path
 
 from forgeproof.core.canonical import canonical_json, parse_json
@@ -19,12 +21,17 @@ def _directory(path, owner):
 
 
 def _peer_uid(connection):
-    return struct.unpack('3i', connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i')))[1]
+    return struct.unpack('iII', connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('iII')))[1]
 
 
-def _receive(connection):
+def _receive(connection, timeout=3.0):
     chunks = bytearray()
+    deadline = time.monotonic() + timeout
     while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('frame timeout')
+        connection.settimeout(remaining)
         part = connection.recv(min(4096, MAX_FRAME + 1 - len(chunks)))
         if not part:
             raise ValueError('incomplete frame')
@@ -73,13 +80,20 @@ class FixtureSocketServer:
         self.controller, self.principal, self.allowed_uid = controller, principal, allowed_uid
         self.packet_reader = packet_reader
         self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        bound = False
         try:
             self.socket.bind(str(self.path))
+            bound = True
             os.chmod(self.path, 0o600)
             self.identity = self.path.lstat().st_ino
             self.socket.listen(8)
         except BaseException:
             self.socket.close()
+            if bound:
+                try:
+                    self.path.unlink()
+                except OSError:
+                    pass
             raise
 
     def serve_once(self):
@@ -92,7 +106,7 @@ class FixtureSocketServer:
                 request = _receive(connection)
                 result = _dispatch(self.controller, self.principal, request, self.packet_reader)
                 _send(connection, {'ok': True, 'result': result})
-            except (ValueError, TypeError, LookupError, PermissionError, OSError):
+            except (ValueError, TypeError, LookupError, PermissionError, OSError, sqlite3.Error):
                 try:
                     _send(connection, {'ok': False, 'error': 'request denied'})
                 except OSError:

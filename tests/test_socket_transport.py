@@ -151,3 +151,31 @@ class FixtureCliTest(unittest.TestCase):
         self.assertEqual(state['history'][0]['text'], 'line one\nline two')
         self.assertEqual(state['lifecycle']['status'], 'canceled')
         self.assertEqual(snapshot['result']['version'], 2)
+
+    def test_pause_action_malformed_json_and_fetch_key_validation(self):
+        import json
+        import subprocess
+        import sys
+        request = {'repository': 'fixture', 'text': 'repair', 'scope': ['next_integer.py'],
+                   'criteria': ['successor'], 'route': 'fake'}
+        _, submitted = self.cli('submit', '--intent', 'pause-task', '--request-json', json.dumps(request))
+        task = submitted['result']['task']
+        pause = {'task': task, 'intent': 'pause-1', 'expected_version': 0}
+        cmd = [sys.executable, '-m', 'forgeproof.transport.cli', '--socket', str(self.path), 'action', '--action', 'pause']
+        paused = subprocess.run(cmd, input=json.dumps(pause).encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        self.assertEqual(paused.returncode, 0)
+        self.assertTrue(json.loads(paused.stdout)['ok'])
+        _, snapshot = self.cli('status', '--task', task)
+        self.assertEqual(snapshot['result']['record']['body']['lifecycle']['status'], 'paused')
+        bad_json = subprocess.run([sys.executable, '-m', 'forgeproof.transport.cli', '--socket', str(self.path),
+                                   'submit', '--intent', 'bad', '--request-json', '{"a":1,"a":2}'],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        self.assertEqual(bad_json.returncode, 2)
+        self.assertNotIn(b'Traceback', bad_json.stderr)
+        bad_key = subprocess.run([sys.executable, '-m', 'forgeproof.transport.cli', '--socket', str(self.path / 'unused.sock'),
+                                  'fetch', '--task', task, '--recipient', 'alice',
+                                  '--builder-id', 'builder', '--builder-key', 'not-hex',
+                                  '--excluded-key', '00' * 32],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        self.assertEqual(bad_key.returncode, 2)
+        self.assertIn(b'invalid fixture request', bad_key.stderr)

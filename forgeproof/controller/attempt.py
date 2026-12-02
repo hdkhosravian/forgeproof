@@ -1,5 +1,6 @@
 """One deterministic synthetic proposal for the pinned reference fixture."""
 import hashlib
+import math
 import uuid
 
 from forgeproof.authority.policy import SignedDocument, signing_bytes, verify_admission, verify_fixture_grant, verify_policy
@@ -71,8 +72,11 @@ class FakeAttempt:
             lifecycle = state.setdefault("lifecycle", {"status": "pending", "epoch": state["submission"]["epoch"],
                                                        "generation": 0, "deadline": None,
                                                        "max_actions": 0, "retired": []})
-            if lifecycle["status"] not in ("pending", "active") or (lifecycle["status"] == "active" and
-                    int(controller.clock()) >= deadline_seconds(lifecycle["deadline"])):
+            if lifecycle["status"] == "active":
+                now = controller.clock()
+                if type(now) not in (int, float) or not math.isfinite(now) or now >= deadline_seconds(lifecycle["deadline"]):
+                    raise ValueError("task is not eligible for fake attempt")
+            elif lifecycle["status"] != "pending":
                 raise ValueError("task is not eligible for fake attempt")
             binding = resolve_binding(task, lifecycle["epoch"], state["submission"]["release"], "solver",
                                       {"solver": state["submission"]["route"]})
@@ -96,5 +100,6 @@ class FakeAttempt:
             db.execute("COMMIT")
             return candidate
         except BaseException:
-            db.execute("ROLLBACK")
+            if db.in_transaction:
+                db.execute("ROLLBACK")
             raise

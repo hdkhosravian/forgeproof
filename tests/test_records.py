@@ -46,3 +46,17 @@ class RecordIdentityTest(unittest.TestCase):
             invalid = {**lease, "body": {**lease["body"], field: value}}
             with self.subTest(field=field, value=value), self.assertRaises(ValueError):
                 canonical_record(json.dumps(invalid).encode())
+
+    def test_bounds_on_blob_length_and_state_versions(self):
+        blob = {"type": "BlobReference", "version": 1,
+                "body": {"entity": "task-1", "blob": "a" * 64, "length": 0}}
+        canonical_record(json.dumps(blob).encode())
+        with self.assertRaises(ValueError):
+            canonical_record(json.dumps({**blob, "body": {**blob["body"], "length": -1}}).encode())
+        state = {"type": "TaskState", "version": 1,
+                 "body": {"task": "t", "submission": {}, "scope": ["a"], "criteria": ["c"],
+                          "contract_version": 1, "plan_version": 1, "history": []}}
+        canonical_record(json.dumps(state).encode())
+        for field, value in (("contract_version", 0), ("contract_version", -1), ("plan_version", 0)):
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                canonical_record(json.dumps({**state, "body": {**state["body"], field: value}}).encode())

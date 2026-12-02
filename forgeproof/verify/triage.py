@@ -71,7 +71,8 @@ def ingest_fixture_diagnostic(controller, principal, document, obligation, *, st
         db.execute('COMMIT')
         return {'disposition': disposition, 'revision': revision, 'credit': 0}
     except BaseException:
-        db.execute('ROLLBACK')
+        if db.in_transaction:
+            db.execute('ROLLBACK')
         raise
 
 
@@ -82,9 +83,13 @@ def assess_fixture_eligibility(controller, principal, obligation, *, trusted_ver
     open_fixture_criteria([obligation], [])
     if obligation.contract != f"contract-{state['contract_version']}" or obligation.plan != f"plan-{state['plan_version']}" or obligation.criterion not in state['criteria']:
         return 'STALE_PLAN'
+    frontier = db.execute("SELECT revision, triaged_through FROM fixture_evidence_state WHERE task=?", (obligation.task,)).fetchone()
+    if frontier is not None and frontier[0] != frontier[1]:
+        return 'HOLD_EVIDENCE_FRONTIER'
     if db.execute("SELECT 1 FROM fixture_diagnostics WHERE task=? AND subject=? AND disposition='CONTRADICTION_PENDING'", (obligation.task, obligation.subject_digest)).fetchone():
         return 'HOLD_CONTRADICTION'
-    count = count_fixture_receipts(db, obligation, trusted_verifiers=trusted_verifiers, revoked=revoked, excluded_keys=excluded_keys)
+    excluded = tuple(excluded_keys) + tuple(controller.keys[n] for n in controller.owners | controller.controllers if n in controller.keys)
+    count = count_fixture_receipts(db, obligation, trusted_verifiers=trusted_verifiers, revoked=revoked, excluded_keys=excluded)
     return 'COVERED' if count >= obligation.repetitions else 'OPEN'
 
 
@@ -95,7 +100,8 @@ def approve_fixture_requirement(controller, principal, intent, expected_version,
     from forgeproof.controller.history import amend
     from .obligations import compile_fixture_plan
 
-    if not _identifier(diagnostic_id) or not isinstance(amendment, SignedDocument) or not isinstance(plan, SignedDocument):
+    if (not _identifier(diagnostic_id) or type(expected_version) is not int or expected_version < 0 or
+            not isinstance(amendment, SignedDocument) or not isinstance(plan, SignedDocument)):
         raise ValueError('invalid approval')
     if type(amendment.signature) is not bytes or type(plan.signature) is not bytes:
         raise ValueError('invalid approval signatures')
@@ -144,5 +150,6 @@ def approve_fixture_requirement(controller, principal, intent, expected_version,
         db.execute('COMMIT')
         return result
     except BaseException:
-        db.execute('ROLLBACK')
+        if db.in_transaction:
+            db.execute('ROLLBACK')
         raise

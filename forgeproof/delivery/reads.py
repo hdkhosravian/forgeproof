@@ -1,5 +1,6 @@
 """Locally scoped fixture packet reads; not a witnessed production mailbox."""
 import hashlib
+import math
 import uuid
 
 from forgeproof.core.canonical import parse_json
@@ -25,7 +26,8 @@ def withdraw_fixture_packet(controller, principal, task, *, reason):
             db.execute('INSERT INTO fixture_withdrawals VALUES (?, ?, ?)', (task, principal, reason))
         db.execute('COMMIT')
     except BaseException:
-        db.execute('ROLLBACK')
+        if db.in_transaction:
+            db.execute('ROLLBACK')
         raise
 
 
@@ -51,7 +53,7 @@ def read_fixture_packet(db, store, task, recipient, *, authorize, clock, max_tot
         validity = body['validity']
         now = clock()
         if (canonical != raw or manifest['type'] != 'DeliveryManifest' or body['task'] != task or body['recipient'] != recipient or
-                type(now) is not int or type(validity.get('access_until')) is not int or
+                type(now) not in (int, float) or not math.isfinite(now) or type(validity.get('access_until')) is not int or
                 now < 0 or now >= validity['access_until']):
             raise LookupError('packet unavailable')
         base = store.read(validity['base_bundle_blob'])
@@ -65,9 +67,10 @@ def read_fixture_packet(db, store, task, recipient, *, authorize, clock, max_tot
         if max_total is not None and (type(max_total) is not int or max_total < 0 or sum(map(len, (raw, base, patch, build, subject))) > max_total):
             raise ValueError('fixture packet exceeds transport limit')
         db.execute('INSERT INTO fixture_read_grants VALUES (?, ?, ?, ?, ?)',
-                   (uuid.uuid4().hex, task, recipient, now, row[1]))
+                   (uuid.uuid4().hex, task, recipient, int(now), row[1]))
         db.execute('COMMIT')
         return {'manifest': raw, 'base_bundle': base, 'patch': patch, 'build_record': build, 'subject': subject}
     except BaseException:
-        db.execute('ROLLBACK')
+        if db.in_transaction:
+            db.execute('ROLLBACK')
         raise

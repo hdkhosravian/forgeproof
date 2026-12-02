@@ -126,7 +126,8 @@ def open_store(path):
                 raise ValueError("dangling record reference")
             connection.execute("COMMIT")
         except BaseException:
-            connection.execute("ROLLBACK")
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
             raise
         return connection
     except BaseException:
@@ -220,5 +221,6 @@ def compare_and_append(connection, entity, expected_version, record_digest, oper
         connection.execute("COMMIT")
         return sequence
     except BaseException:
-        connection.execute("ROLLBACK")
+        if connection.in_transaction:
+            connection.execute("ROLLBACK")
         raise

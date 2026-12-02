@@ -70,3 +70,26 @@ class PolicyTest(unittest.TestCase):
             admit(policy, None, aliased, {"owner"}, {"controller"}, self.body,
                   "controller", lambda data: calls.append(data))
         self.assertEqual(calls, [])
+
+    def test_rejects_malformed_document_and_duplicate_criteria(self):
+        from forgeproof.authority.policy import verify_admission
+        with self.assertRaises(ValueError):
+            verify_policy(None, None, self.keys, {"owner"})
+        with self.assertRaises(ValueError):
+            verify_policy(SignedDocument(self.body, "owner", "not-bytes"), None, self.keys, {"owner"})
+        with self.assertRaises(ValueError):
+            verify_policy(SignedDocument(self.body, ["unhashable"], bytes(64)), None, self.keys, {"owner"})
+        with self.assertRaises(ValueError):
+            verify_admission(SignedDocument(["not-dict"], "controller", bytes(64)), self.keys, {"owner"}, {"controller"})
+        duplicated = {**self.body, "criteria": ["successor", "successor"]}
+        with self.assertRaises(ValueError):
+            verify_policy(self.signed("owner", "policy", duplicated), None, self.keys, {"owner"})
+        # A second controller cannot sign a delegated policy admitted by the first controller.
+        other_priv = Ed25519PrivateKey.from_private_bytes(bytes([9]) * 32)
+        other_pub = other_priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        keys = {**self.keys, "controller-2": other_pub}
+        grant = self.signed("owner", "delegation", {**self.body, "delegate": "controller-2"})
+        delegated = SignedDocument(self.body, "controller-2", other_priv.sign(signing_bytes("policy", self.body)))
+        with self.assertRaises(ValueError):
+            admit(delegated, grant, keys, {"owner"}, {"controller", "controller-2"},
+                  self.body, "controller", self.private["controller"].sign)
