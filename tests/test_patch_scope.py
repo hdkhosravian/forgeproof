@@ -50,6 +50,8 @@ class AdversarialPatchTest(unittest.TestCase):
         (self.repo / "allowed.bin").write_bytes(b"\0original\xff")
         (self.repo / "allowed.txt").write_text("allowed\n", encoding="utf-8")
         (self.repo / "protected.txt").write_text("protected\n", encoding="utf-8")
+        (self.repo / "allowed-exec").write_text("executable\n", encoding="utf-8")
+        (self.repo / "allowed-exec").chmod(0o755)
         self.git("add", "--all")
         self.git("commit", "-qm", "base")
         self.base = self.git("rev-parse", "HEAD").strip().decode()
@@ -115,3 +117,10 @@ class AdversarialPatchTest(unittest.TestCase):
         patch = self.patch()
         with self.assertRaises(PatchRejected):
             apply_and_check(self.repo, self.base, patch, allowed_paths={"allowed.bin"})
+
+    def test_executable_rename_cannot_hide_a_mode_change(self):
+        (self.repo / "allowed-exec").rename(self.repo / "moved.txt")
+        (self.repo / "moved.txt").chmod(0o644)
+        patch = self.patch()
+        with self.assertRaises(PatchRejected):
+            apply_and_check(self.repo, self.base, patch, allowed_paths={"allowed-exec", "moved.txt"})

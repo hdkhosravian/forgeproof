@@ -111,6 +111,8 @@ def apply_and_check(repository, commit, patch, *, allowed_paths, protected_paths
             raise PatchRejected("file mode change is not authorized")
         if old is None and new is not None and new.mode != "100644":
             raise PatchRejected("new executable is not authorized")
+        if old is not None and new is None and old.mode == "100755":
+            raise PatchRejected("removing an executable is not authorized")
     if not result.changed_paths:
         raise PatchRejected("patch has no effective change")
     return result
