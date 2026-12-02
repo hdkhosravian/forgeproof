@@ -58,7 +58,7 @@ Forgeproof will support configurable model deployments and a workflow that can c
 4. **Managed execution.** Qualify an explicitly authorized programmable route before unattended calls.
 5. **Broader capability.** Add a second deployment, bounded search, and reviewed learning releases through separate gates.
 
-Start with [the implementation tasks](docs/implementation-tasks.md). The [engineering specification](docs/specification.md) defines the intended contracts, boundaries, and release criteria. The [ADR index](docs/adr/README.md) records important architectural choices.
+Start with the [engineering specification](docs/specification.md) for product requirements or the [architecture map](docs/architecture/README.md) for component boundaries and diagrams. Pick one row from the [implementation backlog](docs/implementation-tasks.md) and use the [implementation guide](docs/implementation-guide.md) to turn it into a small assignment with observable checks. The [ADR index](docs/adr/README.md) records the decisions under review.
 
 ## Working on Forgeproof
 

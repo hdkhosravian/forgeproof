@@ -1,6 +1,6 @@
 # Working on Forgeproof
 
-Forgeproof is an AI-assisted engineering system for producing independently verified software changes. Start with the requested task, [implementation backlog](docs/implementation-tasks.md), relevant [specification](docs/specification.md), and applicable [ADRs](docs/adr/README.md). The application is in early development.
+Forgeproof is an AI-assisted engineering system for producing independently verified software changes. Find the requested row in the [implementation backlog](docs/implementation-tasks.md). Use the [implementation guide](docs/implementation-guide.md) and [architecture map](docs/architecture/README.md) to find the relevant [specification](docs/specification.md), [ADRs](docs/adr/README.md), and [acceptance fixtures](docs/acceptance-fixtures.md).
 
 ## Working agreement
 
@@ -12,7 +12,7 @@ Forgeproof is an AI-assisted engineering system for producing independently veri
 - Add a focused regression test when behavior or a meaningful failure mode changes. Exercise normal entry points and negative cases. Run available checks and report what was not verified.
 - Keep changes readable and reviewable. Avoid speculative features, hidden configuration, broad refactors, and unnecessary dependencies. Record consequential architectural decisions as proposed ADRs and retain superseded history.
 - For experiments, freeze hypotheses, dataset splits, versions, metrics, and stopping rules before confirmatory results. Protect holdouts and report uncertainty, failures, and total cost. Treat generated material as untrusted.
-- Use `.claude/skills/implement-task` for implementation, `review-boundaries` for security and recovery changes, and `research-experiment` for evaluation work when relevant. Any agent can read these workflow instructions. Claude discovers their `SKILL.md` files.
+- Load one relevant workflow from [.claude/skills](.claude/skills). Use `define-task-contract` to scope a task, `implement-task` to implement it, `verify-delivery` for evidence, `rehearse-recovery` for failure drills, `qualify-model-route` for providers, `review-boundaries` for boundary changes, `research-experiment` for evaluation, and `prepare-handoff` before compaction or transfer.
 - Use context deliberately. Search narrowly, read the relevant section rather than entire documents, and retain task IDs, decisions, pending effects, test results, and file paths when compacting. Preserve requirements and unresolved risks.
 
 Run `python3 scripts/check_docs.py` for repository documentation changes. As code lands, use its documented formatter, linter, type checker, and tests. Do not claim a planned tool or release gate has passed without evidence.

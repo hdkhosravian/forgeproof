@@ -1,5 +1,7 @@
 # Forgeproof Engineering Specification v1
 
+The [architecture map](architecture/README.md) provides component views, decision references, and implementation checks for this specification.
+
 Forgeproof turns an authorized request in stock OpenCode into a review packet for one owned repository. The packet contains a patch that reconstructs the tested source tree, the exact artifact an independent verifier ran, and criterion-level evidence. Haiku is the first live model. The program expands to a second deployment, deeper search and reusable skills through separate release gates.
 
 This is the v1 engineering baseline. It supersedes the implementation order and conflicting requirements in v0.9. Retain the original acceptance fixtures and F01–F14 product requirements as the regression inventory. Apply the scope and interpretations below when a historical fixture assumes a capability outside the current slice.
