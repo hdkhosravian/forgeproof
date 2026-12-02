@@ -33,9 +33,9 @@ def keys():
     return private, {name: public(key) for name, key in private.items()}
 
 
-def seed(root, task):
+def seed(root, task, *, negatives=False):
     root = Path(root)
-    repo = root / 'independent-builder.git'
+    repo = root / ('independent-builder-' + task + '.git')
     subprocess.run(['git', 'clone', '-q', '--bare', '-b', 'main',
                     str(ROOT / 'fixtures/reference/base.bundle'), str(repo)], check=True)
     private, public_keys = keys()
@@ -79,12 +79,54 @@ def seed(root, task):
             delegation=None, keys=public_keys, owners={'owner'}, controllers={'controller'}, controller='controller',
             sign=private['controller'].sign, release='offline-fixture', fixture_grant=grant,
             attempt=FakeAttempt(store, FakeGateway(), patch))
-        outcome = publish_fixture_packet(controller, 'fixture-owner', task, 'packet-' + task,
-            recipients={'fixture-owner': 'fixture-owner'}, access_until=int(time.time()) + 3600,
+        args = dict(recipients={'fixture-owner': 'fixture-owner'}, access_until=int(time.time()) + 3600,
             base_bundle=(ROOT / 'fixtures/reference/base.bundle').read_bytes(), build_record=build,
             trusted_builders={'builder': public_keys['builder']}, excluded_builder_keys=(), signed_plan=plan,
             observation=observation, store=store, drivers={'positive': DRIVER}, trusted_verifiers=trust,
             revoked=set(), excluded_verifier_keys=(), repositories={'fixture': repo}, clock=lambda: int(time.time()))
+        def publish(**changes):
+            return publish_fixture_packet(controller, 'fixture-owner', task, 'packet-' + task, **{**args, **changes})
+        if negatives:
+            from dataclasses import replace
+            from forgeproof.build.fixture import BuildFailure
+            from forgeproof.verify.triage import ingest_fixture_diagnostic
+            # Reusing the same output path with different sealed bytes must not bind
+            # to the previously signed BuildRecord and receipt.
+            changed = store.seal(store.stage(b'changed synthetic artifact'))
+            altered = replace(observation, sealed_blob=changed, artifact_sha256=changed, source_sha256=changed)
+            assert publish(observation=altered) == {'status': 'HOLD_SUBJECT'}
+            # A build under a scope excluding the only changed path must fail
+            # before a builder can sign or a packet can be published.
+            wrong_scope = start_fixture_build(repo, BASE, patch, allowed_paths={'other.txt'},
+                expected_environment=environment, output_parent=root)
+            try:
+                assert wrong_scope.wait() != 0
+                try:
+                    capture_fixture_build(wrong_scope, store)
+                    raise AssertionError('out-of-scope build was captured')
+                except BuildFailure:
+                    pass
+            finally:
+                wrong_scope.close()
+            evidence_blob = store.seal(store.stage(b'synthetic contradiction evidence'))
+            def diagnostic(identity, kind):
+                body = {'id': identity, 'task': task, 'subject': issued.obligation.subject_digest,
+                        'criterion': issued.obligation.criterion, 'kind': kind,
+                        'definition': issued.obligation.definition_digest, 'evidence': evidence_blob}
+                return signed('verifier', 'diagnostic', body)
+            common = dict(store=store, trusted_verifiers=trust, revoked=set(), excluded_keys=excluded)
+            irrelevant = ingest_fixture_diagnostic(controller, 'fixture-owner', diagnostic('spurious', 'irrelevant'),
+                                                   issued.obligation, **common)
+            assert irrelevant['disposition'] == 'IRRELEVANT_CLOSED'
+            contradiction = ingest_fixture_diagnostic(controller, 'fixture-owner', diagnostic('contradiction', 'contradiction'),
+                                                      issued.obligation, **common)
+            assert contradiction['disposition'] == 'CONTRADICTION_PENDING'
+            assert publish() == {'status': 'HOLD_CONTRADICTION'}
+            assert db.execute('SELECT COUNT(*) FROM fixture_packets WHERE task=?', (task,)).fetchone()[0] == 0
+            assert db.execute('SELECT COUNT(*) FROM fixture_read_grants WHERE task=?', (task,)).fetchone()[0] == 0
+            assert db.execute("SELECT COUNT(*) FROM outbox o JOIN events e ON e.sequence=o.event_sequence WHERE e.entity=? AND o.notification_key LIKE 'fixture-packet:%'", (task,)).fetchone()[0] == 0
+            return {'subject': observation.sealed_blob, 'tree': observation.product_tree, 'keys': public_keys}
+        outcome = publish()
         if outcome != {'status': 'PUBLISHED_FIXTURE'}:
             raise RuntimeError('packet fixture held: ' + str(outcome))
         return {'subject': observation.sealed_blob, 'tree': observation.product_tree, 'keys': public_keys}
