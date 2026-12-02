@@ -51,6 +51,12 @@ def assess_fixture_packet(controller, principal, task, *, build_record, trusted_
             observation=observation, store=store, approved_amendment=approved_amendment)
         if {item.criterion for item in obligations} != set(state['criteria']):
             return FixtureDecision('HOLD_PLAN')
+        if state['plan_version'] > 1:
+            from forgeproof.core.canonical import canonical_json
+            stored = db.execute('SELECT plan_digest, body, signer, signature FROM fixture_plans WHERE task=? AND plan_version=?',
+                                (task, state['plan_version'])).fetchone()
+            if stored != (obligations[0].plan_digest, canonical_json(signed_plan.body), signed_plan.signer, signed_plan.signature):
+                return FixtureDecision('HOLD_PLAN')
         if db.execute("SELECT 1 FROM fixture_diagnostics WHERE task=? AND subject=? AND disposition='CONTRADICTION_PENDING'", (task, subject['sha256'])).fetchone():
             return FixtureDecision('HOLD_CONTRADICTION')
         verifier_exclusions = tuple(excluded_verifier_keys) + tuple(controller.keys[n] for n in controller.owners | controller.controllers if n in controller.keys) + tuple(trusted_builders.values())
