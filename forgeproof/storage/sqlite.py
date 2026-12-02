@@ -1,7 +1,7 @@
 """Versioned local SQLite projection schema."""
 import sqlite3
 
-CURRENT_VERSION = 7
+CURRENT_VERSION = 8
 
 
 def open_store(path):
@@ -53,6 +53,12 @@ def open_store(path):
                 connection.execute("CREATE TABLE fixture_receipts (invocation TEXT PRIMARY KEY, challenge TEXT NOT NULL UNIQUE, task TEXT NOT NULL REFERENCES states(entity), criterion TEXT NOT NULL, digest TEXT NOT NULL UNIQUE, canonical BLOB NOT NULL, signer TEXT NOT NULL, signature BLOB NOT NULL, observation BLOB NOT NULL)")
                 connection.execute("PRAGMA user_version = 7")
                 version = 7
+            if version == 7:
+                connection.execute("CREATE TABLE fixture_evidence_state (task TEXT PRIMARY KEY REFERENCES states(entity), revision INTEGER NOT NULL, triaged_through INTEGER NOT NULL)")
+                connection.execute("CREATE TABLE fixture_diagnostics (task TEXT NOT NULL REFERENCES states(entity), diagnostic_id TEXT NOT NULL, fingerprint TEXT NOT NULL, semantic TEXT NOT NULL, subject TEXT NOT NULL, criterion TEXT NOT NULL, kind TEXT NOT NULL, disposition TEXT NOT NULL, revision INTEGER NOT NULL, body BLOB NOT NULL, signer TEXT NOT NULL, signature BLOB NOT NULL, approval_fingerprint TEXT, approval_result BLOB, PRIMARY KEY(task, diagnostic_id), UNIQUE(task, revision))")
+                connection.execute("CREATE TABLE fixture_plans (task TEXT NOT NULL REFERENCES states(entity), plan_version INTEGER NOT NULL, plan_digest TEXT NOT NULL, body BLOB NOT NULL, signer TEXT NOT NULL, signature BLOB NOT NULL, PRIMARY KEY(task, plan_version))")
+                connection.execute("PRAGMA user_version = 8")
+                version = 8
             if version != CURRENT_VERSION:
                 raise ValueError("unsupported schema version")
             foreign_keys = {(row[3], row[2], row[4]) for row in
@@ -96,6 +102,10 @@ def open_store(path):
                 ).fetchone()
                 if unique is None:
                     raise ValueError("missing receipt uniqueness constraint")
+            for table in ("fixture_evidence_state", "fixture_diagnostics", "fixture_plans"):
+                constraints = {(row[3], row[2], row[4]) for row in connection.execute(f"PRAGMA foreign_key_list({table})")}
+                if constraints != {("task", "states", "entity")}:
+                    raise ValueError("invalid fixture evidence schema")
             if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise ValueError("dangling record reference")
             connection.execute("COMMIT")
