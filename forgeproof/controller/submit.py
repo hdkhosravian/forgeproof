@@ -147,3 +147,8 @@ class SubmitController:
         """Append ordinary, non-authoritative steering text."""
         from .history import steer
         return steer(self, principal, task, intent, expected_version, text)
+
+    def amend(self, principal, task, intent, expected_version, document):
+        """Apply an owner-signed prospective amendment."""
+        from .history import amend
+        return amend(self, principal, task, intent, expected_version, document)

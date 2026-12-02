@@ -159,3 +159,80 @@ class SubmitTest(unittest.TestCase):
         self.assertEqual(snapshot["record"]["body"]["history"][0]["text"], "Please inspect the issue")
         self.assertEqual(snapshot["record"]["body"]["scope"], ["next_integer.py"])
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 2)
+
+    def test_signed_amendments_change_only_affected_versions(self):
+        policy = {"repository": "fixture", "scope": ["next_integer.py", "notes.txt"], "criteria": ["successor"]}
+        self.service.policy = SignedDocument(policy, "owner", self.private["owner"].sign(signing_bytes("policy", policy)))
+        request = {**self.request, "scope": ["next_integer.py", "notes.txt"]}
+        task = self.service.submit("alice", "submit", request)["task"]
+        def signed(body, who="owner"):
+            return SignedDocument(body, who, self.private[who].sign(signing_bytes("amendment", body)))
+        body = {"task": task, "expected_version": 0, "expected_contract_version": 1,
+                "changes": {"scope": ["next_integer.py"]}}
+        approval = signed(body)
+        result = self.service.amend("alice", task, "amend-1", 0, approval)
+        self.assertEqual((result["version"], result["contract_version"], result["plan_version"]), (1, 2, 1))
+        self.assertEqual(self.service.amend("alice", task, "amend-1", 0, approval), result)
+        altered = {**body, "changes": {"scope": ["notes.txt"]}}
+        with self.assertRaises(StateConflict):
+            self.service.amend("alice", task, "amend-1", 0, signed(altered))
+        criteria = {"task": task, "expected_version": 1, "expected_contract_version": 2,
+                    "changes": {"criteria": ["successor", "boundary"]}}
+        result2 = self.service.amend("alice", task, "amend-2", 1, signed(criteria))
+        self.assertEqual((result2["version"], result2["contract_version"], result2["plan_version"]), (2, 3, 2))
+        state = self.service.status("alice", task)["record"]["body"]
+        self.assertEqual(state["scope"], ["next_integer.py"])
+        self.assertEqual(state["criteria"], ["successor", "boundary"])
+        self.assertEqual(len(state["history"]), 2)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 3)
+
+    def test_amendment_denials_leave_state_unchanged(self):
+        task = self.service.submit("alice", "submit", self.request)["task"]
+        body = {"task": task, "expected_version": 0, "expected_contract_version": 1,
+                "changes": {"criteria": ["new"]}}
+        def signed(value, who="owner"):
+            return SignedDocument(value, who, self.private[who].sign(signing_bytes("amendment", value)))
+        widened = {**body, "changes": {"scope": ["private.py"]}}
+        stale = {**body, "expected_contract_version": 0}
+        tampered = SignedDocument({**body, "changes": {"criteria": ["evil"]}}, "owner", signed(body).signature)
+        for document in (signed(body, "controller"), signed(widened), signed(stale), tampered):
+            with self.subTest(document=document), self.assertRaises(ValueError):
+                self.service.amend("alice", task, "amend", 0, document)
+        with self.assertRaises(LookupError):
+            self.service.amend("mallory", task, "amend", 0, signed(body))
+        self.assertEqual(self.service.status("alice", task)["version"], 0)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 1)
+
+    def test_competing_signed_amendments_commit_once(self):
+        import concurrent.futures
+        import threading
+
+        task = self.service.submit("alice", "submit", self.request)["task"]
+        path = Path(self.temp.name) / "projection.db"
+        barrier = threading.Barrier(2, timeout=5)
+        def writer(name):
+            db = open_store(path)
+            try:
+                service = SubmitController(db, repositories=self.service.repositories, policy=self.service.policy,
+                                           delegation=None, keys=self.service.keys, owners=self.service.owners,
+                                           controllers=self.service.controllers, controller="controller",
+                                           sign=self.private["controller"].sign, release="r1")
+                body = {"task": task, "expected_version": 0, "expected_contract_version": 1,
+                        "changes": {"criteria": [name]}}
+                document = SignedDocument(body, "owner", self.private["owner"].sign(signing_bytes("amendment", body)))
+                barrier.wait()
+                try:
+                    service.amend("alice", task, name, 0, document)
+                    return "committed"
+                except StateConflict:
+                    return "conflict"
+            finally:
+                db.close()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(writer, value) for value in ("one", "two")]
+            results = [future.result(timeout=10) for future in futures]
+        self.assertEqual(sorted(results), ["committed", "conflict"])
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 2)
+        snapshot = self.service.status("alice", task)
+        self.assertEqual(snapshot["version"], 1)
+        self.assertEqual((snapshot["record"]["body"]["contract_version"], snapshot["record"]["body"]["plan_version"]), (2, 2))

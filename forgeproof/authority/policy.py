@@ -15,7 +15,7 @@ class SignedDocument:
 
 
 def signing_bytes(purpose, body):
-    if purpose not in ("delegation", "policy", "admission"):
+    if purpose not in ("delegation", "policy", "admission", "amendment"):
         raise ValueError("unsupported signature purpose")
     return b"forgeproof.signature.v1\0" + purpose.encode("ascii") + b"\0" + canonical_json(body)
 
@@ -96,3 +96,12 @@ def admit(policy, delegation, keys, owners, controllers, request, controller, si
     document = SignedDocument(body, controller, sign(signing_bytes("admission", body)))
     _verify(document, "admission", keys, controllers)
     return document
+
+
+def verify_amendment(document, keys, owners, controllers):
+    """Verify an owner amendment with keys disjoint from controller authority."""
+    if not isinstance(document, SignedDocument) or type(document.body) is not dict:
+        raise ValueError("invalid amendment")
+    if type(document.signer) is not str or document.signer not in keys or any(keys.get(name) == keys[document.signer] for name in controllers):
+        raise ValueError("controller cannot authorize amendment")
+    _verify(document, "amendment", keys, owners)

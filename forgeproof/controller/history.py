@@ -30,6 +30,19 @@ def steer(controller, principal, task, intent, expected_version, text):
                        {"kind": "text", "text": text}, None)
 
 
+def amend(controller, principal, task, intent, expected_version, document):
+    """Apply an owner-signed scope or criteria amendment prospectively."""
+    from forgeproof.authority.policy import SignedDocument
+
+    if not isinstance(document, SignedDocument) or type(document.signature) is not bytes:
+        raise ValueError("invalid amendment")
+    body = parse_json(canonical_json(document.body))
+    signed = SignedDocument(body, document.signer, document.signature)
+    change = {"kind": "amendment", "text": "signed amendment", "body": body,
+              "signer": signed.signer, "signature": signed.signature.hex()}
+    return _transition(controller, principal, task, intent, expected_version, change, signed)
+
+
 def _transition(controller, principal, task, intent, expected_version, change, amendment):
     if (type(principal) is not str or not principal or type(task) is not str or not task or
             type(intent) is not str or not intent or type(expected_version) is not int or
@@ -42,6 +55,13 @@ def _transition(controller, principal, task, intent, expected_version, change, a
     db.execute("BEGIN IMMEDIATE")
     try:
         evidence = parse_json(controller._authorized_row(principal, task)[0])
+        approved = None
+        if amendment is not None:
+            from forgeproof.authority.policy import verify_amendment, verify_policy
+            verify_amendment(amendment, controller.keys, controller.owners, controller.controllers)
+            approved = verify_policy(controller.policy, controller.delegation, controller.keys, controller.owners)
+            if approved["repository"] != evidence["admission"]["body"]["request"]["repository"]:
+                raise ValueError("amendment policy repository mismatch")
         existing = db.execute("SELECT sequence, entity, expected_version, record_digest FROM events WHERE operation_key=?", (op,)).fetchone()
         if existing:
             previous = parse_json(read_record(db, existing[3]))
@@ -56,8 +76,32 @@ def _transition(controller, principal, task, intent, expected_version, change, a
         if row is None or row[0] != expected_version:
             raise StateConflict("stale or missing state")
         state = _initial_state(controller, task, parse_json(read_record(db, row[1])), evidence)
-        state["history"].append({"actor": principal, "kind": change["kind"], "text": change["text"],
-                                 "fingerprint": fingerprint})
+        event = {"actor": principal, "kind": change["kind"], "text": change["text"],
+                 "fingerprint": fingerprint}
+        if amendment is not None:
+            body = amendment.body
+            if (set(body) != {"task", "expected_version", "expected_contract_version", "changes"} or
+                    body["task"] != task or type(body["expected_version"]) is not int or
+                    body["expected_version"] != expected_version or
+                    type(body["expected_contract_version"]) is not int or
+                    body["expected_contract_version"] != state["contract_version"] or
+                    type(body["changes"]) is not dict or len(body["changes"]) != 1):
+                raise ValueError("invalid or stale amendment")
+            field, values = next(iter(body["changes"].items()))
+            if (field not in ("scope", "criteria") or type(values) is not list or not values or
+                    any(type(value) is not str or not value for value in values) or len(set(values)) != len(values)):
+                raise ValueError("invalid amendment values")
+            if field == "scope" and not set(values).issubset(approved["scope"]):
+                raise ValueError("scope exceeds repository policy")
+            if values == state[field]:
+                raise ValueError("amendment makes no change")
+            state[field] = values
+            state["contract_version"] += 1
+            if field == "criteria":
+                state["plan_version"] += 1
+            event["approval"] = {"body": body, "signer": amendment.signer,
+                                 "signature": amendment.signature.hex()}
+        state["history"].append(event)
         raw = canonical_json({"type": "TaskState", "version": 1, "body": state})
         digest = put_record(db, raw)
         sequence = compare_and_append_in_transaction(db, task, expected_version, digest, op)
