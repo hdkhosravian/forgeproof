@@ -32,3 +32,13 @@ class TaskMappingTest(unittest.TestCase):
                 with self.subTest(task=task), self.assertRaises(ValueError):
                     TaskMapping(root, [task])
                 self.assertFalse(root.exists())
+
+    def test_existing_view_must_match_exactly(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "views"
+            tasks = [TaskInput("task-1", "fixture", "work", {"file.txt": b"safe"})]
+            TaskMapping(root, tasks)
+            self.assertEqual(TaskMapping(root, tasks, reuse=True).tasks(), ["task-1"])
+            (root / "task-1" / "file.txt").write_bytes(b"changed")
+            with self.assertRaises(ValueError):
+                TaskMapping(root, tasks, reuse=True)

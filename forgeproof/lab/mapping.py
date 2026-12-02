@@ -23,7 +23,7 @@ class TaskInput:
 class TaskMapping:
     """The task/domain/source subset of Harness²'s BenchmarkAdapter protocol."""
 
-    def __init__(self, root, tasks):
+    def __init__(self, root, tasks, *, reuse=False):
         tasks = tuple(tasks)
         seen = set()
         for task in tasks:
@@ -46,12 +46,25 @@ class TaskMapping:
         self.spec = SourceViewSpec()
         self._tasks = {task.task_id: (task.domain, task.prompt) for task in tasks}
         self._root = Path(root)
-        self._root.mkdir()
-        for task in tasks:
-            directory = self._root / task.task_id
-            directory.mkdir()
-            for name, data in sorted(task.files.items()):
-                (directory / name).write_bytes(data)
+        if reuse and self._root.exists():
+            if self._root.is_symlink() or {p.name for p in self._root.iterdir()} != seen:
+                raise ValueError("invalid existing source views")
+            for task in tasks:
+                directory = self._root / task.task_id
+                if (directory.is_symlink() or not directory.is_dir() or
+                        {p.name for p in directory.iterdir()} != set(task.files)):
+                    raise ValueError("invalid existing task view")
+                for name, data in task.files.items():
+                    path = directory / name
+                    if path.is_symlink() or not path.is_file() or path.read_bytes() != data:
+                        raise ValueError("changed source view")
+        else:
+            self._root.mkdir()
+            for task in tasks:
+                directory = self._root / task.task_id
+                directory.mkdir()
+                for name, data in sorted(task.files.items()):
+                    (directory / name).write_bytes(data)
 
     def tasks(self, split="all"):
         if split != "all":
