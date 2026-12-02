@@ -191,7 +191,8 @@ def install(config_path, binary_path):
         hashes['bin/forgeproof-fixture'] = _hash(stage / 'bin/forgeproof-fixture')
         entry = [str(destination / 'plugin/tui.tsx'), {'socket': str(data_root / 'run/controller.sock'),
             'stateDir': str(data_root / 'state'), 'python': python, 'pythonpath': str(destination)}]
-        manifest = {'version': 1, 'files': hashes, 'plugin': entry, 'python': python, 'python_sha256': _hash(Path(python).resolve())}
+        manifest = {'version': 1, 'files': hashes, 'plugin': entry, 'python': python, 'python_sha256': _hash(Path(python).resolve()),
+                    'plugin_was_present': 'plugin' in settings}
         _write_atomic(stage, 'manifest.json', canonical_json(manifest))
         # Sync every populated directory before publishing the staged tree.
         for path in sorted((p for p in stage.rglob('*') if p.is_dir()), key=lambda p: len(p.parts), reverse=True):
@@ -214,8 +215,8 @@ def inspect(config_path, *, require_plugin=True, allow_missing=False):
     root = config / NAME
     _directory(root)
     manifest = parse_json(_read(root / 'manifest.json'))
-    if (type(manifest) is not dict or set(manifest) != {'version', 'files', 'plugin', 'python', 'python_sha256'} or
-            manifest['version'] != 1 or type(manifest['files']) is not dict or
+    if (type(manifest) is not dict or set(manifest) != {'version', 'files', 'plugin', 'python', 'python_sha256', 'plugin_was_present'} or
+            manifest['version'] != 1 or type(manifest['files']) is not dict or type(manifest['plugin_was_present']) is not bool or
             manifest['files'].get('bin/opencode') != BINARY_SHA256 or
             type(manifest['python']) is not str or not Path(manifest['python']).is_absolute() or
             _hash(Path(manifest['python']).resolve()) != manifest['python_sha256']):
@@ -286,6 +287,8 @@ def rollback(config_path):
         remaining = [item for item in plugins if item != manifest['plugin']]
         if remaining:
             settings['plugin'] = remaining
+        elif manifest['plugin_was_present']:
+            settings['plugin'] = []
         else:
             settings.pop('plugin', None)
         _write_atomic(config, 'tui.json', canonical_json(settings))

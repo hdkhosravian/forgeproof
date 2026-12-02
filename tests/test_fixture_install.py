@@ -91,6 +91,13 @@ class FixtureInstallTest(unittest.TestCase):
         self.assertEqual(installer.rollback(self.config)['status'], 'removed-fixture')
         self.assertEqual(json.loads((self.config / 'tui.json').read_text()), self.initial)
 
+    def test_preexisting_empty_plugin_setting_is_preserved(self):
+        settings = {**self.initial, 'plugin': []}
+        (self.config / 'tui.json').write_text(json.dumps(settings))
+        installer.install(self.config, self.binary)
+        installer.rollback(self.config)
+        self.assertEqual(json.loads((self.config / 'tui.json').read_text()), settings)
+
     def test_install_is_private_under_permissive_umask(self):
         import os
         previous = os.umask(0o022)
