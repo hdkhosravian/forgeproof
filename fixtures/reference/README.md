@@ -12,3 +12,5 @@ This is a synthetic local fixture for development, not an authorization to acces
 Reconstruct and inspect with `git clone -b main fixtures/reference/base.bundle /tmp/forgeproof-reference` from the Forgeproof root, then `git -C /tmp/forgeproof-reference rev-parse HEAD`. Use a fresh destination. T002 owns the independently controlled driver and negative and positive controls.
 
 `python fixtures/reference/export_solver.py DESTINATION` creates a fresh solver view containing exactly the base source and this public contract. It rejects an existing destination. The verifier fixture store is separately controlled and must not be made available to the solver. Export alone does not provide operating-system isolation; the later runtime must prevent access to the full repository, the verifier store and ambient network. Human review remains pending.
+
+`fake-proposal.patch` is a public synthetic non-solving candidate used for the offline attempt. It changes only descriptive text and intentionally leaves the reference defect in place; it is not the verifier's known fix or an acceptance oracle.

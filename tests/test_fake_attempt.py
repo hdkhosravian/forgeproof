@@ -72,3 +72,76 @@ class FakeAttemptTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.service.submit("alice", "other", self.request)
         self.assertEqual(self.gateway.dispatch_count, 0)
+
+    def test_normal_submit_produces_one_candidate_and_replays(self):
+        self.service.attempt = self.attempt
+        result = self.service.submit("alice", "submit", self.request)
+        self.assertEqual(result["candidate"]["patch"], hashlib.sha256(self.proposal).hexdigest())
+        self.assertEqual(self.store.read(result["candidate"]["patch"]), self.proposal)
+        self.assertEqual(self.service.submit("alice", "submit", self.request), result)
+        self.assertEqual(self.gateway.dispatch_count, 1)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM candidates").fetchone()[0], 1)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 2)
+
+    def test_unsupported_mode_is_denied_before_submission_and_attempt(self):
+        self.service.attempt = self.attempt
+        with self.assertRaises(ValueError):
+            self.service.submit("alice", "submit", self.request, mode="high")
+        self.assertEqual(self.gateway.dispatch_count, 0)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM submissions").fetchone()[0], 0)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM candidates").fetchone()[0], 0)
+
+    def test_retry_after_post_submit_failure_completes_original_task(self):
+        class Interrupted:
+            def create(self, controller, principal, task):
+                raise RuntimeError("simulated interruption after submit")
+        self.service.attempt = Interrupted()
+        with self.assertRaisesRegex(RuntimeError, "simulated interruption"):
+            self.service.submit("alice", "submit", self.request)
+        row = self.db.execute("SELECT task_id FROM submissions").fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM candidates").fetchone()[0], 0)
+        self.service.attempt = self.attempt
+        result = self.service.submit("alice", "submit", self.request)
+        self.assertEqual(result["task"], row[0])
+        self.assertEqual(self.gateway.dispatch_count, 1)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM candidates").fetchone()[0], 1)
+
+    def test_corrupt_candidate_is_not_returned_on_retry(self):
+        import os
+        from forgeproof.storage.blobs import BlobIntegrityError
+
+        self.service.attempt = self.attempt
+        result = self.service.submit("alice", "submit", self.request)
+        blob = self.store.blobs / result["candidate"]["patch"]
+        os.chmod(blob, 0o600)
+        blob.write_bytes(b"corrupt")
+        with self.assertRaises(BlobIntegrityError):
+            self.service.submit("alice", "submit", self.request)
+        self.assertEqual(self.gateway.dispatch_count, 1)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM candidates").fetchone()[0], 1)
+
+    def test_concurrent_duplicate_submit_creates_one_candidate(self):
+        import concurrent.futures
+        import threading
+
+        path = Path(self.temp.name) / "state.db"
+        barrier = threading.Barrier(2, timeout=5)
+        def submit():
+            db = open_store(path)
+            try:
+                service = SubmitController(db, repositories=self.service.repositories, policy=self.service.policy,
+                                           delegation=None, keys=self.service.keys, owners=self.service.owners,
+                                           controllers=self.service.controllers, controller="controller",
+                                           sign=self.private["controller"].sign, release="r1",
+                                           fixture_grant=self.grant, attempt=self.attempt)
+                barrier.wait()
+                return service.submit("alice", "same", self.request)
+            finally:
+                db.close()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            results = [future.result(timeout=10) for future in [pool.submit(submit), pool.submit(submit)]]
+        self.assertEqual(results[0], results[1])
+        self.assertEqual(self.gateway.dispatch_count, 1)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM submissions").fetchone()[0], 1)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM candidates").fetchone()[0], 1)
