@@ -66,3 +66,50 @@ class GitTreeTest(unittest.TestCase):
         for commit in (linked, submodule, missing, noncanonical_mode):
             with self.subTest(commit=commit), self.assertRaises(TreeRejected):
                 inspect_tree(self.repo, commit)
+
+    def test_lfs_pointer_and_legacy_pointer_rejected(self):
+        for version in (b"https://git-lfs.github.com/spec/v1", b"https://hawser.github.com/spec/v1"):
+            pointer = b"version " + version + b"\noid sha256:" + b"a" * 64 + b"\nsize 12\n"
+            oid = self.git("hash-object", "-w", "--stdin", data=pointer).strip().decode()
+            commit = self.commit([("100644", "blob", oid, b"large.bin")])
+            with self.subTest(version=version), self.assertRaises(TreeRejected):
+                inspect_tree(self.repo, commit)
+        empty = self.git("hash-object", "-w", "--stdin", data=b"").strip().decode()
+        self.assertEqual(inspect_tree(self.repo, self.commit([("100644", "blob", empty, b"empty")]))[0].oid, empty)
+
+    def test_duplicate_raw_names_and_unicode_normalization_collision(self):
+        raw = b"".join(b"100644 duplicate\0" + bytes.fromhex(self.blob) for _ in range(2))
+        tree = self.git("hash-object", "-t", "tree", "-w", "--stdin", "--literally", data=raw).strip().decode()
+        commit = self.git("commit-tree", tree, data=b"duplicate\n").strip().decode()
+        with self.assertRaises(TreeRejected):
+            inspect_tree(self.repo, commit)
+        commit = self.commit([("100644", "blob", self.blob, "é".encode()),
+                              ("100644", "blob", self.blob, "e\u0301".encode())])
+        with self.assertRaises(TreeRejected):
+            inspect_tree(self.repo, commit)
+
+    def test_tree_mode_pointing_at_non_tree_rejected(self):
+        raw = b"40000 directory\0" + bytes.fromhex(self.blob)
+        tree = self.git("hash-object", "-t", "tree", "-w", "--stdin", "--literally", data=raw).strip().decode()
+        commit = self.git("commit-tree", tree, data=b"bad type\n").strip().decode()
+        with self.assertRaises(TreeRejected):
+            inspect_tree(self.repo, commit)
+
+    def test_corrupt_blob_object_cannot_reuse_pinned_identity(self):
+        import zlib
+
+        commit = self.commit([("100644", "blob", self.blob, b"file")])
+        object_path = self.repo / "objects" / self.blob[:2] / self.blob[2:]
+        object_path.chmod(0o600)
+        object_path.write_bytes(zlib.compress(b"blob 5\0wrong"))
+        with self.assertRaises(TreeRejected):
+            inspect_tree(self.repo, commit)
+
+    def test_reference_bundle_base_without_checkout(self):
+        bundle = Path(__file__).resolve().parents[1] / "fixtures/reference/base.bundle"
+        bare = self.root / "reference.git"
+        subprocess.run(["git", "clone", "-q", "--bare", "-b", "main", str(bundle), str(bare)], check=True)
+        commit = "82f1f82aa01f327051c621e6bbb4ac0d36a72791"
+        manifest = inspect_tree(bare, commit)
+        self.assertEqual([(entry.path, entry.mode) for entry in manifest], [("next_integer.py", "100644")])
+        self.assertFalse((bare / "next_integer.py").exists())
