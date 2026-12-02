@@ -142,11 +142,43 @@ class HomeComposerPtyTest(unittest.TestCase):
                 processes.append((process, master))
                 wait_for(process, master, lambda output: not (state / 'pending.json').exists() and
                          bool(list(state.glob('ack-*.json'))))
-                wait_for(process, master, lambda output: b'unavailable' in output, timeout=20)
+                wait_for(process, master, lambda output: b'Choose an action' in output, timeout=20)
                 ack = json.loads(next(state.glob('ack-*.json')).read_text())
                 self.assertEqual((ack['intent'], ack['session']), (pending['intent'], pending['session']))
                 with sqlite3.connect(root / 'controller.db') as db:
                     self.assertEqual(db.execute('SELECT COUNT(*) FROM submissions').fetchone()[0], 1)
+                # Bracketed multiline paste is text, not an attachment or native prompt.
+                time.sleep(0.3)
+                os.write(master, b"\x1b[200~/steer first line\nsecond line\x1b[201~\r\r")
+                def version_of(task):
+                    with sqlite3.connect(root / 'controller.db') as db:
+                        row = db.execute('SELECT version FROM states WHERE entity=?', (task,)).fetchone()
+                        return row[0] if row else -1
+                wait_for(process, master, lambda output: version_of(ack['task']) == 1, timeout=15)
+                with sqlite3.connect(root / 'controller.db') as db:
+                    raw = db.execute('SELECT r.canonical FROM states s JOIN records r ON r.digest=s.record_digest WHERE s.entity=?', (ack['task'],)).fetchone()[0]
+                    self.assertEqual(json.loads(raw)['body']['history'][0]['text'], 'first line\nsecond line')
+                wait_for(process, master, lambda output: len(list(state.glob('action-done-*.json'))) >= 1, timeout=10)
+                time.sleep(0.4)
+                os.write(master, b'/new a second task\r')
+                wait_for(process, master, lambda output: len(list(state.glob('ack-*.json'))) == 2, timeout=20)
+                wait_for(process, master, lambda output: b'Choose an action' in output, timeout=20)
+                second = next(json.loads(path.read_text()) for path in state.glob('ack-*.json') if json.loads(path.read_text())['task'] != ack['task'])
+                time.sleep(0.3)
+                os.write(master, b'/cancel\r')
+                wait_for(process, master, lambda output: version_of(second['task']) == 1, timeout=15)
+                self.assertEqual(version_of(ack['task']), 1)
+                with sqlite3.connect(root / 'controller.db') as db:
+                    raw = db.execute('SELECT r.canonical FROM states s JOIN records r ON r.digest=s.record_digest WHERE s.entity=?', (second['task'],)).fetchone()[0]
+                    self.assertEqual(json.loads(raw)['body']['lifecycle']['status'], 'canceled')
+                    self.assertEqual(db.execute('SELECT COUNT(*) FROM submissions').fetchone()[0], 2)
+                wait_for(process, master, lambda output: len(list(state.glob('action-done-*.json'))) >= 2, timeout=10)
+                time.sleep(0.4)
+                os.write(master, b'\x1b[200~\x00\x1b[201~')
+                wait_for(process, master, lambda output: b'attachment' in output, timeout=10)
+                os.write(master, b'/attach forbidden.png\r')
+                time.sleep(0.3)
+                self.assertEqual(version_of(second['task']), 1)
                 with sqlite3.connect(root / 'xdg-data/opencode/opencode.db') as db:
                     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                     self.assertIn('message', tables)
