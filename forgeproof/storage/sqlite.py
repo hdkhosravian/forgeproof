@@ -1,7 +1,7 @@
 """Versioned local SQLite projection schema."""
 import sqlite3
 
-CURRENT_VERSION = 4
+CURRENT_VERSION = 5
 
 
 def open_store(path):
@@ -39,6 +39,11 @@ def open_store(path):
                 connection.execute("CREATE TABLE submissions (principal TEXT NOT NULL, intent TEXT NOT NULL, fingerprint TEXT NOT NULL, task_id TEXT NOT NULL REFERENCES states(entity), response BLOB NOT NULL, evidence BLOB NOT NULL, PRIMARY KEY(principal, intent))")
                 connection.execute("PRAGMA user_version = 4")
                 version = 4
+            if version == 4:
+                connection.execute("CREATE TABLE blob_refs (event_sequence INTEGER PRIMARY KEY REFERENCES events(sequence), blob_digest TEXT NOT NULL, length INTEGER NOT NULL CHECK(length >= 0))")
+                connection.execute("CREATE TABLE outbox (event_sequence INTEGER PRIMARY KEY REFERENCES events(sequence), notification_key TEXT NOT NULL UNIQUE, blob_digest TEXT NOT NULL, delivered INTEGER NOT NULL DEFAULT 0 CHECK(delivered IN (0,1)))")
+                connection.execute("PRAGMA user_version = 5")
+                version = 5
             if version != CURRENT_VERSION:
                 raise ValueError("unsupported schema version")
             foreign_keys = {(row[3], row[2], row[4]) for row in
@@ -59,6 +64,16 @@ def open_store(path):
             submission_fks = {(row[3], row[2], row[4]) for row in connection.execute("PRAGMA foreign_key_list(submissions)")}
             if submission_fks != {("task_id", "states", "entity")}:
                 raise ValueError("invalid submission schema")
+            for table in ("blob_refs", "outbox"):
+                constraints = {(row[3], row[2], row[4]) for row in connection.execute(f"PRAGMA foreign_key_list({table})")}
+                if constraints != {("event_sequence", "events", "sequence")}:
+                    raise ValueError("invalid blob or outbox schema")
+            unique_notice = connection.execute(
+                "SELECT 1 FROM pragma_index_list('outbox') AS i JOIN pragma_index_info(i.name) AS c "
+                "WHERE i.\"unique\" = 1 GROUP BY i.name HAVING count(*) = 1 AND max(c.name) = 'notification_key'"
+            ).fetchone()
+            if unique_notice is None:
+                raise ValueError("missing notification key constraint")
             if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise ValueError("dangling record reference")
             connection.execute("COMMIT")
@@ -76,7 +91,9 @@ def put_record(connection, raw):
     from forgeproof.core.records import canonical_record
 
     canonical, digest = canonical_record(raw)
-    connection.execute("INSERT INTO records (digest, canonical) VALUES (?, ?)", (digest, canonical))
+    connection.execute("INSERT INTO records (digest, canonical) VALUES (?, ?) ON CONFLICT(digest) DO NOTHING", (digest, canonical))
+    if read_record(connection, digest) != canonical:
+        raise ValueError("record identity conflict")
     return digest
 
 
