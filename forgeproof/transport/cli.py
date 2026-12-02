@@ -21,6 +21,8 @@ def main():
     replay = operations.add_parser('replay')
     replay.add_argument('--task', required=True)
     replay.add_argument('--cursor', type=int, required=True)
+    action = operations.add_parser('action')
+    action.add_argument('--action', choices=('steer', 'cancel'), required=True)
     args = parser.parse_args()
     if args.op == 'submit':
         data = sys.stdin.buffer.read(65537) if args.request_stdin else args.request_json.encode('utf-8')
@@ -30,10 +32,17 @@ def main():
         params = {'intent': args.intent, 'request': parse_json(data)}
     elif args.op == 'status':
         params = {'task': args.task}
-    else:
+    elif args.op == 'replay':
         params = {'task': args.task, 'cursor': args.cursor}
+    else:
+        data = sys.stdin.buffer.read(65537)
+        if len(data) > 65536:
+            print('fixture request too large', file=sys.stderr)
+            return 2
+        params = parse_json(data)
+    operation = args.action if args.op == 'action' else args.op
     try:
-        response = fixture_call(args.socket, {'version': args.version, 'op': args.op, 'params': params})
+        response = fixture_call(args.socket, {'version': args.version, 'op': operation, 'params': params})
     except (OSError, ValueError, PermissionError):
         print('fixture controller unavailable', file=sys.stderr)
         return 2

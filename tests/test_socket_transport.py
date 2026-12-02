@@ -126,3 +126,28 @@ class FixtureCliTest(unittest.TestCase):
         self.assertTrue(result is None or result['ok'] is False)
         with sqlite3.connect(self.db) as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM submissions').fetchone()[0], 0)
+
+    def test_stdin_action_replays_once_and_cancel_is_scoped(self):
+        import json
+        import subprocess
+        import sys
+        request = {'repository': 'fixture', 'text': 'repair', 'scope': ['next_integer.py'],
+                   'criteria': ['successor'], 'route': 'fake'}
+        _, submitted = self.cli('submit', '--intent', 'session-action', '--request-json', json.dumps(request))
+        task = submitted['result']['task']
+        def action(kind, params):
+            cmd = [sys.executable, '-m', 'forgeproof.transport.cli', '--socket', str(self.path), 'action', '--action', kind]
+            result = subprocess.run(cmd, input=json.dumps(params).encode(), stdout=subprocess.PIPE, check=False)
+            return result.returncode, json.loads(result.stdout)
+        steer = {'task': task, 'intent': 'steer-1', 'expected_version': 0, 'text': 'line one\nline two'}
+        code, first = action('steer', steer)
+        self.assertEqual(code, 0)
+        self.assertEqual(action('steer', steer), (0, first))
+        cancel = {'task': task, 'intent': 'cancel-1', 'expected_version': 1}
+        self.assertEqual(action('cancel', cancel)[0], 0)
+        code, snapshot = self.cli('status', '--task', task)
+        self.assertEqual(code, 0)
+        state = snapshot['result']['record']['body']
+        self.assertEqual(state['history'][0]['text'], 'line one\nline two')
+        self.assertEqual(state['lifecycle']['status'], 'canceled')
+        self.assertEqual(snapshot['result']['version'], 2)
