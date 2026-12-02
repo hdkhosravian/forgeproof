@@ -142,3 +142,20 @@ class SubmitTest(unittest.TestCase):
         with self.assertRaisesRegex(LookupError, "task unavailable"):
             self.service.replay("mallory", task, 0)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 4)
+
+    def test_ordinary_steering_appends_history_without_contract_change(self):
+        result = self.service.submit("alice", "submit", self.request)
+        task = result["task"]
+        update = self.service.steer("alice", task, "steer-1", 0, "Please inspect the issue")
+        self.assertEqual((update["version"], update["contract_version"], update["plan_version"]), (1, 1, 1))
+        self.assertEqual(self.service.steer("alice", task, "steer-1", 0, "Please inspect the issue"), update)
+        with self.assertRaises(StateConflict):
+            self.service.steer("alice", task, "steer-1", 0, "different")
+        with self.assertRaises(StateConflict):
+            self.service.steer("alice", task, "steer-2", 0, "stale")
+        with self.assertRaises(LookupError):
+            self.service.steer("mallory", task, "steer-3", 1, "foreign")
+        snapshot = self.service.status("alice", task)
+        self.assertEqual(snapshot["record"]["body"]["history"][0]["text"], "Please inspect the issue")
+        self.assertEqual(snapshot["record"]["body"]["scope"], ["next_integer.py"])
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 2)

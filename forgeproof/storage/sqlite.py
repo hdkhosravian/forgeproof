@@ -116,35 +116,42 @@ def initialize_state(connection, entity, record_digest):
                        (entity, record_digest))
 
 
-def compare_and_append(connection, entity, expected_version, record_digest, operation_key):
-    """Atomically advance one state and append an ordered event, or replay its result."""
+def compare_and_append_in_transaction(connection, entity, expected_version, record_digest, operation_key):
+    """Apply a CAS inside an already active transaction; caller commits or rolls back."""
     _require_foreign_keys(connection)
+    if not connection.in_transaction:
+        raise ValueError("active transaction required")
     if (type(entity) is not str or not entity or type(operation_key) is not str or not operation_key or
             type(record_digest) is not str or not record_digest or type(expected_version) is not int or
             expected_version < 0 or expected_version >= 2**53 - 1):
         raise ValueError("invalid transition")
+    existing = connection.execute(
+        "SELECT sequence, entity, expected_version, record_digest FROM events WHERE operation_key = ?",
+        (operation_key,),
+    ).fetchone()
+    if existing:
+        if existing[1:] != (entity, expected_version, record_digest):
+            raise StateConflict("operation key reused with changed transition")
+        return existing[0]
+    updated = connection.execute(
+        "UPDATE states SET version = version + 1, record_digest = ? WHERE entity = ? AND version = ?",
+        (record_digest, entity, expected_version),
+    )
+    if updated.rowcount != 1:
+        raise StateConflict("stale or missing state")
+    event = connection.execute(
+        "INSERT INTO events(entity, expected_version, version, record_digest, operation_key) VALUES (?, ?, ?, ?, ?)",
+        (entity, expected_version, expected_version + 1, record_digest, operation_key),
+    )
+    return event.lastrowid
+
+
+def compare_and_append(connection, entity, expected_version, record_digest, operation_key):
+    """Atomically advance one state and append an ordered event, or replay its result."""
+    _require_foreign_keys(connection)
     connection.execute("BEGIN IMMEDIATE")
     try:
-        existing = connection.execute(
-            "SELECT sequence, entity, expected_version, record_digest FROM events WHERE operation_key = ?",
-            (operation_key,),
-        ).fetchone()
-        if existing:
-            if existing[1:] != (entity, expected_version, record_digest):
-                raise StateConflict("operation key reused with changed transition")
-            connection.execute("COMMIT")
-            return existing[0]
-        updated = connection.execute(
-            "UPDATE states SET version = version + 1, record_digest = ? WHERE entity = ? AND version = ?",
-            (record_digest, entity, expected_version),
-        )
-        if updated.rowcount != 1:
-            raise StateConflict("stale or missing state")
-        event = connection.execute(
-            "INSERT INTO events(entity, expected_version, version, record_digest, operation_key) VALUES (?, ?, ?, ?, ?)",
-            (entity, expected_version, expected_version + 1, record_digest, operation_key),
-        )
-        sequence = event.lastrowid
+        sequence = compare_and_append_in_transaction(connection, entity, expected_version, record_digest, operation_key)
         connection.execute("COMMIT")
         return sequence
     except BaseException:

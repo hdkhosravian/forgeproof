@@ -142,3 +142,8 @@ class SubmitController:
         except BaseException:
             db.execute("ROLLBACK")
             raise
+
+    def steer(self, principal, task, intent, expected_version, text):
+        """Append ordinary, non-authoritative steering text."""
+        from .history import steer
+        return steer(self, principal, task, intent, expected_version, text)
