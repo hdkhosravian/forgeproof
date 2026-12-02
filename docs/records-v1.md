@@ -1,0 +1,7 @@
+# Canonical records v1
+
+`forgeproof.core.records.canonical_record` accepts a UTF-8 JSON envelope with exactly `type`, `version` and `body`, validates its declared top-level schema, and returns canonical bytes and a SHA-256 identity. Identity is `SHA256(b"forgeproof.record\\0" + canonical_envelope)`, with type and version inside the envelope. Identity is not a signature, authorization, semantic validation, or evidence of independently witnessed issuance. Individual owning boundaries must validate nested structures, references, policy, timestamps beyond the declared fields, and authority before use.
+
+The supported canonical JSON subset excludes floating-point values and integers outside ±(2^53−1); larger counters are decimal strings. Duplicate keys, invalid UTF-8 or Unicode, unknown types and versions, and unexpected top-level record fields are rejected. Object keys sort by UTF-16 code units and strings preserve Unicode without normalization, as required by [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785). The strict subset avoids version-sensitive floating-point serialization. Canonicalization does not confer trust on nested data. The field contracts are initial v1 wire profiles and future changes require versioning and compatibility review.
+
+Run `python -m unittest discover -s tests`. The fixed vector in `tests/test_records.py` pins exact canonical bytes and digest. `tests/test_canonical.py` covers ordering, UTF-16 ordering and malformed inputs.
