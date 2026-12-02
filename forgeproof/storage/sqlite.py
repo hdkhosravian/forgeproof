@@ -41,6 +41,17 @@ def open_store(path):
                             connection.execute("PRAGMA foreign_key_list(record_refs)")}
             if foreign_keys != {("source", "records", "digest"), ("target", "records", "digest")}:
                 raise ValueError("invalid reference schema")
+            state_fks = {(row[3], row[2], row[4]) for row in connection.execute("PRAGMA foreign_key_list(states)")}
+            event_fks = {(row[3], row[2], row[4]) for row in connection.execute("PRAGMA foreign_key_list(events)")}
+            if (state_fks != {("record_digest", "records", "digest")} or
+                    event_fks != {("record_digest", "records", "digest"), ("entity", "states", "entity")}):
+                raise ValueError("invalid state or event schema")
+            unique_key = connection.execute(
+                "SELECT 1 FROM pragma_index_list('events') AS i JOIN pragma_index_info(i.name) AS c "
+                "WHERE i.\"unique\" = 1 GROUP BY i.name HAVING count(*) = 1 AND max(c.name) = 'operation_key'"
+            ).fetchone()
+            if unique_key is None:
+                raise ValueError("missing operation key constraint")
             if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise ValueError("dangling record reference")
             connection.execute("COMMIT")
