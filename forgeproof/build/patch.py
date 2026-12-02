@@ -71,3 +71,46 @@ def _apply_patch(repository, commit, patch, *, case_sensitive=True):
     after = {entry.path: (entry.mode, entry.oid) for entry in final_entries if entry.mode != "040000"}
     changed = tuple(sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path)))
     return AppliedPatch(base_tree, final_tree, hashlib.sha256(patch).hexdigest(), base_entries, final_entries, changed)
+
+
+def apply_and_check(repository, commit, patch, *, allowed_paths, protected_paths=(), case_sensitive=True):
+    """Apply the exact patch and enforce every changed endpoint against scope."""
+    import unicodedata
+    from .tree import _path
+
+    def validate(paths):
+        if isinstance(paths, (str, bytes)):
+            raise PatchRejected("path policy must be a collection")
+        try:
+            result = set(paths)
+            if any(type(path) is not str or _path(path.encode("utf-8")) != path for path in result):
+                raise PatchRejected("invalid scope path")
+            return result
+        except (TypeError, UnicodeError, TreeRejected) as exc:
+            raise PatchRejected("invalid scope path") from exc
+
+    allowed = validate(allowed_paths)
+    protected = validate(protected_paths)
+    if not allowed:
+        raise PatchRejected("empty write scope")
+    result = _apply_patch(repository, commit, patch, case_sensitive=case_sensitive)
+    before = {entry.path: entry for entry in result.base_entries if entry.mode != "040000"}
+    after = {entry.path: entry for entry in result.final_entries if entry.mode != "040000"}
+
+    def target_key(path):
+        normalized = unicodedata.normalize("NFC", path)
+        return normalized if case_sensitive else normalized.casefold()
+
+    protected_keys = {target_key(path) for path in protected}
+    for path in result.changed_paths:
+        key = target_key(path)
+        if path not in allowed or any(key == item or key.startswith(item + "/") for item in protected_keys):
+            raise PatchRejected("changed path is outside write scope or protected")
+        old, new = before.get(path), after.get(path)
+        if old is not None and new is not None and old.mode != new.mode:
+            raise PatchRejected("file mode change is not authorized")
+        if old is None and new is not None and new.mode != "100644":
+            raise PatchRejected("new executable is not authorized")
+    if not result.changed_paths:
+        raise PatchRejected("patch has no effective change")
+    return result
