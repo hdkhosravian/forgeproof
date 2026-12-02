@@ -1,7 +1,7 @@
 """Versioned local SQLite projection schema."""
 import sqlite3
 
-CURRENT_VERSION = 5
+CURRENT_VERSION = 6
 
 
 def open_store(path):
@@ -44,6 +44,10 @@ def open_store(path):
                 connection.execute("CREATE TABLE outbox (event_sequence INTEGER PRIMARY KEY REFERENCES events(sequence), notification_key TEXT NOT NULL UNIQUE, blob_digest TEXT NOT NULL, delivered INTEGER NOT NULL DEFAULT 0 CHECK(delivered IN (0,1)))")
                 connection.execute("PRAGMA user_version = 5")
                 version = 5
+            if version == 5:
+                connection.execute("CREATE TABLE candidates (task TEXT PRIMARY KEY REFERENCES states(entity), candidate TEXT NOT NULL UNIQUE, event_sequence INTEGER NOT NULL UNIQUE REFERENCES blob_refs(event_sequence), patch TEXT NOT NULL, base TEXT NOT NULL, native_response TEXT NOT NULL)")
+                connection.execute("PRAGMA user_version = 6")
+                version = 6
             if version != CURRENT_VERSION:
                 raise ValueError("unsupported schema version")
             foreign_keys = {(row[3], row[2], row[4]) for row in
@@ -74,6 +78,9 @@ def open_store(path):
             ).fetchone()
             if unique_notice is None:
                 raise ValueError("missing notification key constraint")
+            candidate_fks = {(row[3], row[2], row[4]) for row in connection.execute("PRAGMA foreign_key_list(candidates)")}
+            if candidate_fks != {("task", "states", "entity"), ("event_sequence", "blob_refs", "event_sequence")}:
+                raise ValueError("invalid candidate schema")
             if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise ValueError("dangling record reference")
             connection.execute("COMMIT")

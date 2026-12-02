@@ -15,7 +15,7 @@ class SignedDocument:
 
 
 def signing_bytes(purpose, body):
-    if purpose not in ("delegation", "policy", "admission", "amendment", "continuation"):
+    if purpose not in ("delegation", "policy", "admission", "amendment", "continuation", "fixture_grant"):
         raise ValueError("unsupported signature purpose")
     return b"forgeproof.signature.v1\0" + purpose.encode("ascii") + b"\0" + canonical_json(body)
 
@@ -114,3 +114,39 @@ def verify_continuation(document, keys, owners, controllers):
     if type(document.signer) is not str or document.signer not in keys or any(keys.get(name) == keys[document.signer] for name in controllers):
         raise ValueError("controller cannot authorize continuation")
     _verify(document, "continuation", keys, owners)
+
+
+def verify_fixture_grant(document, keys, owners, controllers, policy, request):
+    """Verify the synthetic repository base and source scope under an owner key."""
+    import re
+
+    if not isinstance(document, SignedDocument) or type(document.body) is not dict:
+        raise ValueError("invalid fixture grant")
+    if type(document.signer) is not str or document.signer not in keys or any(keys.get(name) == keys[document.signer] for name in controllers):
+        raise ValueError("controller cannot authorize fixture grant")
+    body = document.body
+    if (set(body) != {"repository", "base", "ref", "target", "read_scope", "write_scope"} or
+            type(body["repository"]) is not str or body["repository"] != request["repository"] or
+            body["repository"] != policy["repository"] or type(body["base"]) is not str or
+            not re.fullmatch(r"[0-9a-f]{40}", body["base"], re.ASCII) or
+            type(body["ref"]) is not str or not body["ref"] or
+            type(body["target"]) is not str or not body["target"]):
+        raise ValueError("invalid fixture grant fields")
+    _check_scope(body["read_scope"])
+    _check_scope(body["write_scope"])
+    _check_scope(request["scope"])
+    if (not set(body["write_scope"]).issubset(policy["scope"]) or
+            not set(request["scope"]).issubset(body["write_scope"]) or
+            not set(body["write_scope"]).issubset(body["read_scope"])):
+        raise ValueError("fixture scope exceeds grant")
+    _verify(document, "fixture_grant", keys, owners)
+    return parse_json(canonical_json(body))
+
+
+def verify_admission(document, keys, owners, controllers):
+    """Verify controller admission using independently configured role keys."""
+    if not isinstance(document, SignedDocument) or type(document.signer) is not str or document.signer not in keys:
+        raise ValueError("invalid admission")
+    if any(keys.get(name) == keys[document.signer] for name in owners):
+        raise ValueError("admission key overlaps owner authority")
+    _verify(document, "admission", keys, controllers)

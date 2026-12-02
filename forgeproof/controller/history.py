@@ -23,7 +23,7 @@ def _digest(value):
 
 
 def _initial_state(controller, task, record, evidence):
-    if record["type"] in ("TaskState", "LifecycleState"):
+    if record["type"] in ("TaskState", "LifecycleState", "CandidateState"):
         state = record["body"]
         if state["task"] != task:
             raise ValueError("task state mismatch")
@@ -168,7 +168,7 @@ def _transition(controller, principal, task, intent, expected_version, change, a
             event["approval"] = {"body": body, "signer": amendment.signer,
                                  "signature": amendment.signature.hex()}
         state["history"].append(event)
-        record_type = "LifecycleState" if "lifecycle" in state else "TaskState"
+        record_type = "CandidateState" if "candidate" in state else ("LifecycleState" if "lifecycle" in state else "TaskState")
         raw = canonical_json({"type": record_type, "version": 1, "body": state})
         digest = put_record(db, raw)
         sequence = compare_and_append_in_transaction(db, task, expected_version, digest, op)
