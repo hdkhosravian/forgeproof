@@ -56,7 +56,7 @@ def complete_attempt(controller, principal, task, intent, expected_version):
                        {"kind": "attempt-complete", "text": "fake attempt completed"}, None)
 
 
-def amend(controller, principal, task, intent, expected_version, document):
+def amend(controller, principal, task, intent, expected_version, document, *, _in_transaction=False):
     """Apply an owner-signed scope or criteria amendment prospectively."""
     from forgeproof.authority.policy import SignedDocument
 
@@ -66,7 +66,7 @@ def amend(controller, principal, task, intent, expected_version, document):
     signed = SignedDocument(body, document.signer, document.signature)
     change = {"kind": "amendment", "text": "signed amendment", "body": body,
               "signer": signed.signer, "signature": signed.signature.hex()}
-    return _transition(controller, principal, task, intent, expected_version, change, signed)
+    return _transition(controller, principal, task, intent, expected_version, change, signed, manage_transaction=not _in_transaction)
 
 
 def continue_epoch(controller, principal, task, intent, expected_version, document):
@@ -82,7 +82,7 @@ def continue_epoch(controller, principal, task, intent, expected_version, docume
     return _transition(controller, principal, task, intent, expected_version, change, signed)
 
 
-def _transition(controller, principal, task, intent, expected_version, change, amendment):
+def _transition(controller, principal, task, intent, expected_version, change, amendment, *, manage_transaction=True):
     if (type(principal) is not str or not principal or type(task) is not str or not task or
             type(intent) is not str or not intent or type(expected_version) is not int or
             expected_version < 0 or expected_version >= 2**53 - 1):
@@ -91,7 +91,10 @@ def _transition(controller, principal, task, intent, expected_version, change, a
     fingerprint = _digest(request)
     op = "steer:" + _digest({"principal": principal, "intent": intent})
     db = controller.connection
-    db.execute("BEGIN IMMEDIATE")
+    if manage_transaction:
+        db.execute("BEGIN IMMEDIATE")
+    elif not db.in_transaction:
+        raise ValueError("transaction required")
     try:
         evidence = parse_json(controller._authorized_row(principal, task)[0])
         approved = None
@@ -109,7 +112,8 @@ def _transition(controller, principal, task, intent, expected_version, change, a
             if existing[1] != task or existing[2] != expected_version or not history or history[-1]["fingerprint"] != fingerprint:
                 raise StateConflict("intent reused with changed transition")
             state = previous["body"]
-            db.execute("COMMIT")
+            if manage_transaction:
+                db.execute("COMMIT")
             return {"version": expected_version + 1, "sequence": existing[0],
                     "contract_version": state["contract_version"], "plan_version": state["plan_version"]}
         row = db.execute("SELECT version, record_digest FROM states WHERE entity=?", (task,)).fetchone()
@@ -184,9 +188,11 @@ def _transition(controller, principal, task, intent, expected_version, change, a
         raw = canonical_json({"type": record_type, "version": 1, "body": state})
         digest = put_record(db, raw)
         sequence = compare_and_append_in_transaction(db, task, expected_version, digest, op)
-        db.execute("COMMIT")
+        if manage_transaction:
+            db.execute("COMMIT")
         return {"version": expected_version + 1, "sequence": sequence,
                 "contract_version": state["contract_version"], "plan_version": state["plan_version"]}
     except BaseException:
-        db.execute("ROLLBACK")
+        if manage_transaction:
+            db.execute("ROLLBACK")
         raise
