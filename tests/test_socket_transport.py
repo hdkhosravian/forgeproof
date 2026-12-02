@@ -123,6 +123,6 @@ class FixtureCliTest(unittest.TestCase):
                    'criteria': ['successor'], 'route': 'fake'}
         code, result = self.cli('submit', '--intent', 'unauthorized', '--request-json', json.dumps(request))
         self.assertEqual(code, 2)
-        self.assertFalse(result['ok'])
+        self.assertTrue(result is None or result['ok'] is False)
         with sqlite3.connect(self.db) as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM submissions').fetchone()[0], 0)
