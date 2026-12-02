@@ -105,3 +105,17 @@ class SubmitTest(unittest.TestCase):
         self.service.connection = self.db
         self.assertEqual(self.service.submit("alice", "same", self.request), results[0])
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM states").fetchone()[0], 1)
+
+    def test_status_snapshot_and_foreign_denial(self):
+        result = self.service.submit("alice", "status", self.request)
+        snapshot = self.service.status("alice", result["task"])
+        self.assertEqual((snapshot["task"], snapshot["version"]), (result["task"], 0))
+        self.assertEqual(snapshot["record"]["body"]["text"], "fix it")
+        self.assertGreater(snapshot["cursor"], 0)
+        for principal, task in (("mallory", result["task"]), ("alice", "missing")):
+            with self.subTest(principal=principal, task=task), self.assertRaisesRegex(LookupError, "task unavailable"):
+                self.service.status(principal, task)
+        self.service.repositories["alice"] = frozenset()
+        with self.assertRaisesRegex(LookupError, "task unavailable"):
+            self.service.status("alice", result["task"])
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 1)

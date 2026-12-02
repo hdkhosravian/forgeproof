@@ -85,3 +85,37 @@ class SubmitController:
         except BaseException:
             connection.execute("ROLLBACK")
             raise
+
+    def _authorized_row(self, principal, task):
+        """Resolve access without distinguishing an absent task from a foreign one."""
+        if type(principal) is not str or type(task) is not str:
+            raise LookupError("task unavailable")
+        row = self.connection.execute(
+            "SELECT evidence FROM submissions WHERE principal=? AND task_id=?", (principal, task)
+        ).fetchone()
+        if row is None:
+            raise LookupError("task unavailable")
+        evidence = parse_json(row[0])
+        repository = evidence["admission"]["body"]["request"]["repository"]
+        if repository not in self.repositories.get(principal, frozenset()):
+            raise LookupError("task unavailable")
+        return row
+
+    def status(self, principal, task):
+        """Return a consistent authorized snapshot with its latest event cursor."""
+        from forgeproof.storage.sqlite import read_record
+
+        db = self.connection
+        db.execute("BEGIN")
+        try:
+            self._authorized_row(principal, task)
+            row = db.execute("SELECT version, record_digest FROM states WHERE entity=?", (task,)).fetchone()
+            if row is None:
+                raise LookupError("task unavailable")
+            record = parse_json(read_record(db, row[1]))
+            cursor = db.execute("SELECT COALESCE(MAX(sequence), 0) FROM events WHERE entity=?", (task,)).fetchone()[0]
+            db.execute("COMMIT")
+            return {"task": task, "version": row[0], "record": record, "cursor": cursor}
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
