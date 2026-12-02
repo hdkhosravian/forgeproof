@@ -1,7 +1,7 @@
 """Versioned local SQLite projection schema."""
 import sqlite3
 
-CURRENT_VERSION = 2
+CURRENT_VERSION = 3
 
 
 def open_store(path):
@@ -30,12 +30,28 @@ def open_store(path):
                 connection.execute("CREATE TABLE projection_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
                 connection.execute("PRAGMA user_version = 2")
                 version = 2
+            if version == 2:
+                connection.execute("CREATE TABLE states (entity TEXT PRIMARY KEY, version INTEGER NOT NULL CHECK(version >= 0), record_digest TEXT NOT NULL REFERENCES records(digest))")
+                connection.execute("CREATE TABLE events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, entity TEXT NOT NULL REFERENCES states(entity), expected_version INTEGER NOT NULL, version INTEGER NOT NULL, record_digest TEXT NOT NULL REFERENCES records(digest), operation_key TEXT NOT NULL UNIQUE)")
+                connection.execute("PRAGMA user_version = 3")
+                version = 3
             if version != CURRENT_VERSION:
                 raise ValueError("unsupported schema version")
             foreign_keys = {(row[3], row[2], row[4]) for row in
                             connection.execute("PRAGMA foreign_key_list(record_refs)")}
             if foreign_keys != {("source", "records", "digest"), ("target", "records", "digest")}:
                 raise ValueError("invalid reference schema")
+            state_fks = {(row[3], row[2], row[4]) for row in connection.execute("PRAGMA foreign_key_list(states)")}
+            event_fks = {(row[3], row[2], row[4]) for row in connection.execute("PRAGMA foreign_key_list(events)")}
+            if (state_fks != {("record_digest", "records", "digest")} or
+                    event_fks != {("record_digest", "records", "digest"), ("entity", "states", "entity")}):
+                raise ValueError("invalid state or event schema")
+            unique_key = connection.execute(
+                "SELECT 1 FROM pragma_index_list('events') AS i JOIN pragma_index_info(i.name) AS c "
+                "WHERE i.\"unique\" = 1 GROUP BY i.name HAVING count(*) = 1 AND max(c.name) = 'operation_key'"
+            ).fetchone()
+            if unique_key is None:
+                raise ValueError("missing operation key constraint")
             if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise ValueError("dangling record reference")
             connection.execute("COMMIT")
@@ -73,3 +89,57 @@ def read_record(connection, digest):
 def add_reference(connection, source, target):
     """Add a reference only when both records exist in this projection."""
     connection.execute("INSERT INTO record_refs (source, target) VALUES (?, ?)", (source, target))
+
+
+class StateConflict(ValueError):
+    """An expected state or operation key did not match."""
+
+
+def _require_foreign_keys(connection):
+    if connection.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
+        raise ValueError("foreign keys disabled")
+
+
+def initialize_state(connection, entity, record_digest):
+    """Initialize a projection entity at version zero."""
+    _require_foreign_keys(connection)
+    if type(entity) is not str or not entity:
+        raise ValueError("invalid entity")
+    connection.execute("INSERT INTO states(entity, version, record_digest) VALUES (?, 0, ?)",
+                       (entity, record_digest))
+
+
+def compare_and_append(connection, entity, expected_version, record_digest, operation_key):
+    """Atomically advance one state and append an ordered event, or replay its result."""
+    _require_foreign_keys(connection)
+    if (type(entity) is not str or not entity or type(operation_key) is not str or not operation_key or
+            type(record_digest) is not str or not record_digest or type(expected_version) is not int or
+            expected_version < 0 or expected_version >= 2**53 - 1):
+        raise ValueError("invalid transition")
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        existing = connection.execute(
+            "SELECT sequence, entity, expected_version, record_digest FROM events WHERE operation_key = ?",
+            (operation_key,),
+        ).fetchone()
+        if existing:
+            if existing[1:] != (entity, expected_version, record_digest):
+                raise StateConflict("operation key reused with changed transition")
+            connection.execute("COMMIT")
+            return existing[0]
+        updated = connection.execute(
+            "UPDATE states SET version = version + 1, record_digest = ? WHERE entity = ? AND version = ?",
+            (record_digest, entity, expected_version),
+        )
+        if updated.rowcount != 1:
+            raise StateConflict("stale or missing state")
+        event = connection.execute(
+            "INSERT INTO events(entity, expected_version, version, record_digest, operation_key) VALUES (?, ?, ?, ?, ?)",
+            (entity, expected_version, expected_version + 1, record_digest, operation_key),
+        )
+        sequence = event.lastrowid
+        connection.execute("COMMIT")
+        return sequence
+    except BaseException:
+        connection.execute("ROLLBACK")
+        raise
