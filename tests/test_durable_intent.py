@@ -36,6 +36,15 @@ process.stdout.write(JSON.stringify(first));
             self.assertEqual(json.loads(completed[0].read_text()), record)
             self.assertEqual(completed[0].stat().st_mode & 0o777, 0o600)
 
+    def test_oversized_request_is_denied_without_pending_record(self):
+        with tempfile.TemporaryDirectory() as root:
+            script = """
+const { persistPending } = await import(process.argv[1]);
+try { await persistPending(process.argv[2], 's', 'x'.repeat(70000)); process.exit(2); } catch { process.exit(0); }
+"""
+            subprocess.run(['node', '--input-type=module', '-e', script, MODULE, root], check=True)
+            self.assertEqual(list(Path(root).iterdir()), [])
+
     def test_insecure_directory_is_denied_without_a_record(self):
         with tempfile.TemporaryDirectory() as root:
             os.chmod(root, 0o755)

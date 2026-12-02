@@ -43,6 +43,7 @@ export async function persistPending(path, session, text) {
   const record = validate({ intent: randomUUID(), session, request: {
     repository: "fixture", text, scope: ["next_integer.py"], criteria: ["successor"], route: "fake",
   } })
+  if (Buffer.byteLength(JSON.stringify(record), "utf8") > 65536) throw Error("fixture request too large")
   const temp = join(root, `.intent-${randomUUID()}`)
   const handle = await open(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600)
   try {
