@@ -13,7 +13,9 @@ def main():
     operations = parser.add_subparsers(dest='op', required=True)
     submit = operations.add_parser('submit')
     submit.add_argument('--intent', required=True)
-    submit.add_argument('--request-json', required=True)
+    source = submit.add_mutually_exclusive_group(required=True)
+    source.add_argument('--request-json')
+    source.add_argument('--request-stdin', action='store_true')
     status = operations.add_parser('status')
     status.add_argument('--task', required=True)
     replay = operations.add_parser('replay')
@@ -21,7 +23,11 @@ def main():
     replay.add_argument('--cursor', type=int, required=True)
     args = parser.parse_args()
     if args.op == 'submit':
-        params = {'intent': args.intent, 'request': parse_json(args.request_json.encode('utf-8'))}
+        data = sys.stdin.buffer.read(65537) if args.request_stdin else args.request_json.encode('utf-8')
+        if len(data) > 65536:
+            print('fixture request too large', file=sys.stderr)
+            return 2
+        params = {'intent': args.intent, 'request': parse_json(data)}
     elif args.op == 'status':
         params = {'task': args.task}
     else:

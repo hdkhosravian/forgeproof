@@ -1,0 +1,59 @@
+"""Crash-aware fixture intent storage uses an independently observed file system."""
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+MODULE = (ROOT / 'plugin/forgeproof/intent.mjs').as_uri()
+
+
+class DurableIntentTest(unittest.TestCase):
+    def test_persist_recover_finish_and_reject_replacement(self):
+        with tempfile.TemporaryDirectory() as root:
+            script = '''
+const { persistPending, readPending, finishPending } = await import(process.argv[1]);
+const dir = process.argv[2];
+const first = await persistPending(dir, "session-1", "fixture request");
+let rejected = false;
+try { await persistPending(dir, "session-2", "different"); } catch { rejected = true; }
+const recovered = await readPending(dir);
+if (!rejected || JSON.stringify(first) !== JSON.stringify(recovered)) process.exit(2);
+const { link } = await import("node:fs/promises");
+await link(`${dir}/pending.json`, `${dir}/completed-${recovered.intent}.json`); // Simulate interruption after the durable link.
+await finishPending(dir, recovered.intent, "a".repeat(32));
+if (await readPending(dir) !== null) process.exit(3);
+process.stdout.write(JSON.stringify(first));
+'''
+            result = subprocess.run(['node', '--input-type=module', '-e', script, MODULE, root],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+            record = json.loads(result.stdout)
+            self.assertEqual(record['request']['text'], 'fixture request')
+            completed = list(Path(root).glob('completed-*.json'))
+            self.assertEqual(len(completed), 1)
+            self.assertEqual(json.loads(completed[0].read_text()), record)
+            self.assertEqual(completed[0].stat().st_mode & 0o777, 0o600)
+
+    def test_oversized_request_is_denied_without_pending_record(self):
+        with tempfile.TemporaryDirectory() as root:
+            script = """
+const { persistPending } = await import(process.argv[1]);
+try { await persistPending(process.argv[2], 's', 'x'.repeat(70000)); process.exit(2); } catch { process.exit(0); }
+"""
+            subprocess.run(['node', '--input-type=module', '-e', script, MODULE, root], check=True)
+            self.assertEqual(list(Path(root).iterdir()), [])
+
+    def test_insecure_directory_is_denied_without_a_record(self):
+        with tempfile.TemporaryDirectory() as root:
+            os.chmod(root, 0o755)
+            script = '''
+const { persistPending } = await import(process.argv[1]);
+try { await persistPending(process.argv[2], "s", "x"); process.exit(2); } catch { process.exit(0); }
+'''
+            try:
+                subprocess.run(['node', '--input-type=module', '-e', script, MODULE, root], check=True)
+                self.assertEqual(list(Path(root).iterdir()), [])
+            finally:
+                os.chmod(root, 0o700)

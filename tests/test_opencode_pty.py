@@ -33,6 +33,7 @@ class OpenCodePtyTest(unittest.TestCase):
             socket_dir.mkdir(mode=0o700)
             sock = socket_dir / 'controller.sock'
             shutil.copy(ROOT / 'plugin/forgeproof/tui.tsx', config / 'forgeproof.tsx')
+            shutil.copy(ROOT / 'plugin/forgeproof/intent.mjs', config / 'intent.mjs')
             (config / 'tui.json').write_text(json.dumps({'plugin': [[str(config / 'forgeproof.tsx'), {'socket': str(sock)}]]}))
             env = {'PATH': os.environ['PATH'], 'HOME': str(root), 'XDG_CONFIG_HOME': str(root / 'xdg-config'),
                    'XDG_DATA_HOME': str(root / 'xdg-data'), 'XDG_STATE_HOME': str(root / 'xdg-state'),
