@@ -18,6 +18,12 @@ def main():
     source.add_argument('--request-stdin', action='store_true')
     status = operations.add_parser('status')
     status.add_argument('--task', required=True)
+    fetch = operations.add_parser('fetch')
+    fetch.add_argument('--task', required=True)
+    fetch.add_argument('--recipient', required=True)
+    fetch.add_argument('--builder-id', required=True)
+    fetch.add_argument('--builder-key', required=True)
+    fetch.add_argument('--excluded-key', action='append', required=True)
     replay = operations.add_parser('replay')
     replay.add_argument('--task', required=True)
     replay.add_argument('--cursor', type=int, required=True)
@@ -30,7 +36,7 @@ def main():
             print('fixture request too large', file=sys.stderr)
             return 2
         params = {'intent': args.intent, 'request': parse_json(data)}
-    elif args.op == 'status':
+    elif args.op in ('status', 'fetch'):
         params = {'task': args.task}
     elif args.op == 'replay':
         params = {'task': args.task, 'cursor': args.cursor}
@@ -46,6 +52,15 @@ def main():
     except (OSError, ValueError, PermissionError):
         print('fixture controller unavailable', file=sys.stderr)
         return 2
+    if args.op == 'fetch' and response.get('ok') is True:
+        from forgeproof.delivery.verify_packet import verify_fixture_bundle
+        try:
+            verify_fixture_bundle(response['result'], expected_task=args.task, expected_recipient=args.recipient,
+                                  trusted_builders={args.builder_id: bytes.fromhex(args.builder_key)},
+                                  excluded_keys=tuple(bytes.fromhex(value) for value in args.excluded_key))
+        except (ValueError, KeyError, TypeError):
+            print('fixture packet verification failed', file=sys.stderr)
+            return 2
     sys.stdout.buffer.write(canonical_json(response) + b'\n')
     return 0 if response.get('ok') is True else 2
 

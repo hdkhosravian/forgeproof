@@ -29,7 +29,7 @@ def withdraw_fixture_packet(controller, principal, task, *, reason):
         raise
 
 
-def read_fixture_packet(db, store, task, recipient, *, authorize, clock):
+def read_fixture_packet(db, store, task, recipient, *, authorize, clock, max_total=None):
     """Grant and return all fixture bytes to the current scoped recipient.
 
     ``authorize`` is a trusted fixture identity/ACL callback, not packet data.
@@ -62,6 +62,8 @@ def read_fixture_packet(db, store, task, recipient, *, authorize, clock):
                 hashlib.sha256(patch).hexdigest() != body['patch'] or
                 canonical_record(build)[1] != body['build'] or hashlib.sha256(subject).hexdigest() != body['subject']):
             raise ValueError('fixture bundle integrity failure')
+        if max_total is not None and (type(max_total) is not int or max_total < 0 or sum(map(len, (raw, base, patch, build, subject))) > max_total):
+            raise ValueError('fixture packet exceeds transport limit')
         db.execute('INSERT INTO fixture_read_grants VALUES (?, ?, ?, ?, ?)',
                    (uuid.uuid4().hex, task, recipient, now, row[1]))
         db.execute('COMMIT')

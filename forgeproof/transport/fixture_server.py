@@ -16,6 +16,8 @@ def main():
     parser.add_argument('--socket', required=True)
     parser.add_argument('--db', required=True)
     parser.add_argument('--peer-uid', type=int, default=os.geteuid())
+    parser.add_argument('--principal', default='fixture-owner')
+    parser.add_argument('--fixture-store')
     args = parser.parse_args()
     private = {name: Ed25519PrivateKey.from_private_bytes(bytes([n]) * 32)
                for n, name in enumerate(('owner', 'controller'), 1)}
@@ -26,10 +28,25 @@ def main():
     db = open_store(args.db)
     server = None
     try:
-        controller = SubmitController(db, repositories={'fixture-owner': {'fixture'}}, policy=policy,
+        controller = SubmitController(db, repositories={args.principal: {'fixture'}}, policy=policy,
             delegation=None, keys=keys, owners={'owner'}, controllers={'controller'}, controller='controller',
             sign=private['controller'].sign, release='offline-fixture')
-        server = FixtureSocketServer(args.socket, controller, principal='fixture-owner', allowed_uid=args.peer_uid)
+        packet_reader = None
+        if args.fixture_store:
+            import base64
+            import time
+            from forgeproof.delivery.reads import read_fixture_packet
+            from forgeproof.storage.blobs import BlobStore
+            store = BlobStore(args.fixture_store)
+            def packet_reader(principal, task):
+                def authorized(recipient, requested_task):
+                    controller._authorized_row(recipient, requested_task)
+                    return True
+                packet = read_fixture_packet(db, store, task, principal, authorize=authorized,
+                                             clock=lambda: int(time.time()), max_total=40000)
+                return {key: base64.b64encode(value).decode('ascii') for key, value in packet.items()}
+        server = FixtureSocketServer(args.socket, controller, principal=args.principal,
+                                     allowed_uid=args.peer_uid, packet_reader=packet_reader)
         def stop(_signal, _frame):
             raise SystemExit(0)
         signal.signal(signal.SIGTERM, stop)
