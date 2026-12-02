@@ -10,6 +10,9 @@ from .canonical import canonical_json, parse_json
 # Semantics and authorization of their values belong to the owning boundary.
 _SCHEMAS = {
     "BlobReference": {"entity": str, "blob": str, "length": int},
+    "CandidateState": {"task": str, "submission": dict, "scope": list, "criteria": list,
+                       "contract_version": int, "plan_version": int, "history": list,
+                       "lifecycle": dict, "candidate": dict},
     "LifecycleState": {"task": str, "submission": dict, "scope": list, "criteria": list,
                        "contract_version": int, "plan_version": int, "history": list, "lifecycle": dict},
     "TaskState": {"task": str, "submission": dict, "scope": list, "criteria": list,

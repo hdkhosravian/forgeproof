@@ -13,14 +13,20 @@ class SubmitController:
     """The caller and grants are supplied by a trusted local boundary, not the request."""
 
     def __init__(self, connection, *, repositories, policy, delegation, keys, owners,
-                 controllers, controller, sign, release, clock=time.time):
+                 controllers, controller, sign, release, clock=time.time, fixture_grant=None, attempt=None):
         self.connection = connection
         self.repositories = {principal: frozenset(values) for principal, values in repositories.items()}
         self.policy, self.delegation, self.keys, self.owners = policy, delegation, keys, owners
         self.controllers, self.controller, self.sign, self.release = controllers, controller, sign, release
         self.clock = clock
+        self.fixture_grant = fixture_grant
+        self.attempt = attempt
 
-    def submit(self, principal, intent, request):
+    def submit(self, principal, intent, request, *, mode="standard"):
+        if type(mode) is not str or mode != "standard":
+            raise ValueError("unsupported execution mode")
+        if self.attempt is not None and self.fixture_grant is None:
+            raise ValueError("fake attempt requires an owner fixture grant")
         if (type(principal) is not str or not principal or type(intent) is not str or not intent or
                 type(request) is not dict or set(request) != {"repository", "text", "scope", "criteria", "route"}):
             raise ValueError("invalid submission")
@@ -41,6 +47,12 @@ class SubmitController:
         payload = {"principal": principal, "request": request,
                    "policy": approved, "policy_signer": self.policy.signer,
                    "policy_signature": self.policy.signature.hex(), "release": self.release}
+        grant = None
+        if self.fixture_grant is not None:
+            from forgeproof.authority.policy import verify_fixture_grant
+            grant = verify_fixture_grant(self.fixture_grant, self.keys, self.owners, self.controllers, approved, request)
+            payload["fixture_grant"] = {"body": grant, "signer": self.fixture_grant.signer,
+                                        "signature": self.fixture_grant.signature.hex()}
         fingerprint = hashlib.sha256(b"forgeproof.submit.v1\0" + canonical_json(payload)).hexdigest()
         connection = self.connection
         if connection.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
@@ -53,13 +65,15 @@ class SubmitController:
                 if row[0] != fingerprint:
                     raise StateConflict("intent reused with changed request")
                 connection.execute("COMMIT")
-                return parse_json(row[1])
+                return self._with_attempt(principal, parse_json(row[1]))
             task = uuid.uuid4().hex
             epoch = uuid.uuid4().hex
             binding = resolve_binding(task, epoch, self.release, "solver", {"solver": request["route"]})
             scope_request = {name: request[name] for name in ("repository", "scope", "criteria")}
             context = {"principal": principal, "intent": intent, "task": task, "epoch": epoch,
                        "release": self.release, "route": binding.route, "text": request["text"]}
+            if grant is not None:
+                context["fixture_grant_digest"] = hashlib.sha256(canonical_json(payload["fixture_grant"])).hexdigest()
             admission = admit(self.policy, self.delegation, self.keys, self.owners, self.controllers,
                               scope_request, self.controller, self.sign, context=context)
             body = {"task": task, "principal": principal, "repository": request["repository"],
@@ -79,14 +93,23 @@ class SubmitController:
                         "signature": document.signature.hex()}
             evidence = {"policy": envelope(self.policy), "delegation": envelope(self.delegation),
                         "admission": envelope(admission)}
+            if grant is not None:
+                evidence["fixture_grant"] = payload["fixture_grant"]
             connection.execute("INSERT INTO submissions VALUES (?, ?, ?, ?, ?, ?)",
                                (principal, intent, fingerprint, task, canonical_json(response),
                                 canonical_json(evidence)))
             connection.execute("COMMIT")
-            return response
+            return self._with_attempt(principal, response)
         except BaseException:
-            connection.execute("ROLLBACK")
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
             raise
+
+    def _with_attempt(self, principal, response):
+        if self.attempt is None:
+            return response
+        candidate = self.attempt.create(self, principal, response["task"])
+        return {**response, "candidate": candidate}
 
     def _authorized_row(self, principal, task):
         """Resolve access without distinguishing an absent task from a foreign one."""
