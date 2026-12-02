@@ -165,6 +165,13 @@ class HomeComposerPtyTest(unittest.TestCase):
                     raw = db.execute('SELECT r.canonical FROM states s JOIN records r ON r.digest=s.record_digest WHERE s.entity=?', (ack['task'],)).fetchone()[0]
                     self.assertEqual(json.loads(raw)['body']['history'][-1]['text'], 'first line\nsecond line')
                 wait_for(process, master, lambda output: len(list(state.glob('action-done-*.json'))) >= 1, timeout=10)
+                from fixture_packet_seed import seed
+                seed(root, ack['task'], negatives=True)
+                os.write(master, b'/packet\r')
+                wait_for(process, master, lambda output: b'pending' in output, timeout=20)
+                with sqlite3.connect(root / 'controller.db') as db:
+                    self.assertEqual(db.execute('SELECT COUNT(*) FROM fixture_read_grants').fetchone()[0], 0)
+                os.write(master, b'\x15')
                 time.sleep(0.4)
                 os.write(master, b'/new a second task\r')
                 wait_for(process, master, lambda output: len(list(state.glob('ack-*.json'))) == 2, timeout=20)
