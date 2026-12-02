@@ -1,5 +1,5 @@
 /** @jsxImportSource @opentui/solid */
-import { createSignal, onMount } from "solid-js"
+import { createSignal, onMount, onCleanup } from "solid-js"
 import { lstat, realpath } from "node:fs/promises"
 import { dirname, resolve } from "node:path"
 import { createConnection } from "node:net"
@@ -28,7 +28,7 @@ async function socketAvailable(path: string): Promise<boolean> {
 
 const plugin = {
   id: "forgeproof.fixture",
-  async tui(api: any, options: { socket?: string, stateDir?: string, python?: string, pythonpath?: string }) {
+  async tui(api: any, options: { socket?: string, stateDir?: string, python?: string, pythonpath?: string, recipient?: string, builderId?: string, builderKey?: string, excludedKeys?: string[] }) {
     const [available, setAvailable] = createSignal(false)
     const [notice, setNotice] = createSignal("Enter a fixture task")
     const [input, setInput] = createSignal("")
@@ -95,8 +95,35 @@ const plugin = {
       finally { busy = false }
     }
     function SessionComposer(props: { session: string }) {
-      const [message, setMessage] = createSignal("Use /steer, /new or /cancel")
+      const [message, setMessage] = createSignal("Use /steer, /new, /cancel or /packet")
+      const [events, setEvents] = createSignal<string[]>([])
+      const [packet, setPacket] = createSignal("")
       let editor: any
+      let polling = false
+      let mounted = true
+      async function refreshEvents() {
+        if (!configured() || polling) return
+        polling = true
+        try {
+          const task = await lookupSession(options.stateDir!, props.session)
+          const replay = await callCli(["replay", "--task", task, "--cursor", "0"])
+          if (!Array.isArray(replay.events)) throw Error("invalid replay")
+          const lines = replay.events.map((event: any) => {
+            const body = event.record?.body
+            const last = Array.isArray(body?.history) ? body.history.at(-1) : null
+            const text = last?.text ?? (typeof body?.text === "string" ? body.text : event.record?.type)
+            if (!Number.isSafeInteger(event.sequence) || typeof text !== "string") throw Error("invalid event")
+            return `${event.sequence}: ${text.replace(/[\x00-\x09\x0b-\x1f\x7f]/g, " ")}`
+          })
+          if (mounted) setEvents(lines)
+        } catch { if (mounted) setMessage("Transcript unavailable") }
+        finally { polling = false }
+      }
+      onMount(() => {
+        void refreshEvents()
+        const timer = setInterval(refreshEvents, 1500)
+        onCleanup(() => { mounted = false; clearInterval(timer) })
+      })
       let working = false
       async function retry() {
         if (!configured()) return
@@ -117,7 +144,7 @@ const plugin = {
         if (working || !configured() || !editor) return
         const text: string = editor.plainText
         const match = /^\/(steer|new)(?:[ \t]+)([\s\S]*\S[\s\S]*)$/.exec(text)
-        const op = text.trim() === "/cancel" ? "cancel" : match?.[1]
+        const op = text.trim() === "/cancel" ? "cancel" : text.trim() === "/packet" ? "packet" : match?.[1]
         const value = match?.[2] ?? ""
         if (!op || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text)) {
           setMessage("Unsupported action or attachment")
@@ -127,7 +154,22 @@ const plugin = {
         try {
           const task = await lookupSession(options.stateDir!, props.session)
           if (await readAction(options.stateDir!, props.session)) throw Error("pending action")
-          if (op === "new") {
+          if (op === "packet") {
+            if (typeof options.recipient !== "string" || !options.recipient ||
+                typeof options.builderId !== "string" || !options.builderId ||
+                typeof options.builderKey !== "string" || !/^[0-9a-f]{64}$/.test(options.builderKey) ||
+                !Array.isArray(options.excludedKeys) || !options.excludedKeys.length ||
+                options.excludedKeys.some((key) => !/^[0-9a-f]{64}$/.test(key))) throw Error("fixture trust unavailable")
+            const args = ["fetch", "--task", task, "--recipient", options.recipient,
+                          "--builder-id", options.builderId, "--builder-key", options.builderKey]
+            for (const key of options.excludedKeys) args.push("--excluded-key", key)
+            const bundle = await callCli(args)
+            const manifest = JSON.parse(Buffer.from(bundle.manifest, "base64").toString("utf8"))
+            if (manifest.body?.task !== task || typeof manifest.body?.subject !== "string") throw Error("packet mismatch")
+            setPacket(`Verified fixture packet at fetch: subject ${manifest.body.subject}\nTree ${manifest.body.tree}`)
+            if (editor.plainText === text) editor.clear()
+            setMessage("Fixture packet verified")
+          } else if (op === "new") {
             if (await readPending(options.stateDir!)) throw Error("pending submission")
             const session = await api.client.session.create({})
             if (session.error || typeof session.data?.id !== "string") throw Error("session unavailable")
@@ -140,11 +182,17 @@ const plugin = {
             if (editor.plainText === text) editor.clear()
             setMessage(op === "cancel" ? "Fixture task canceled" : "Fixture steering recorded")
           }
-        } catch { setMessage("Action pending or unavailable") }
+        } catch {
+          if (op === "packet") setPacket("")
+          setMessage("Action pending or unavailable")
+        }
         finally { working = false }
       }
       return <box flexDirection="column">
-        <text>Forgeproof session: /steer, /new, /cancel</text>
+        <text>Forgeproof transcript</text>
+        <text>{events().length ? events().slice(-8).join("\n") : "No events available"}</text>
+        <text>{packet()}</text>
+        <text>Forgeproof session: /steer, /new, /cancel, /packet</text>
         <textarea placeholder="Choose an action" minHeight={2} maxHeight={5}
           onSubmit={() => { setTimeout(() => { void send() }, 0) }}
           onPaste={(event: any) => {

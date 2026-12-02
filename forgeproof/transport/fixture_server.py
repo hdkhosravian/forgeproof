@@ -18,6 +18,7 @@ def main():
     parser.add_argument('--peer-uid', type=int, default=os.geteuid())
     parser.add_argument('--principal', default='fixture-owner')
     parser.add_argument('--fixture-store')
+    parser.add_argument('--fake-attempt', action='store_true')
     args = parser.parse_args()
     private = {name: Ed25519PrivateKey.from_private_bytes(bytes([n]) * 32)
                for n, name in enumerate(('owner', 'controller'), 1)}
@@ -28,9 +29,23 @@ def main():
     db = open_store(args.db)
     server = None
     try:
+        grant = None
+        attempt = None
+        if args.fake_attempt:
+            if not args.fixture_store:
+                raise ValueError('fake attempt requires fixture store')
+            from pathlib import Path
+            from forgeproof.controller.attempt import BASE, FakeAttempt
+            from forgeproof.gateway.fake import FakeGateway
+            from forgeproof.storage.blobs import BlobStore
+            grant_body = {'repository': 'fixture', 'base': BASE, 'ref': 'refs/heads/main', 'target': 'linux-x86_64',
+                          'read_scope': ['next_integer.py'], 'write_scope': ['next_integer.py']}
+            grant = SignedDocument(grant_body, 'owner', private['owner'].sign(signing_bytes('fixture_grant', grant_body)))
+            patch = (Path(__file__).resolve().parents[2] / 'fixtures/reference/fake-proposal.patch').read_bytes()
+            attempt = FakeAttempt(BlobStore(args.fixture_store), FakeGateway(), patch)
         controller = SubmitController(db, repositories={args.principal: {'fixture'}}, policy=policy,
             delegation=None, keys=keys, owners={'owner'}, controllers={'controller'}, controller='controller',
-            sign=private['controller'].sign, release='offline-fixture')
+            sign=private['controller'].sign, release='offline-fixture', fixture_grant=grant, attempt=attempt)
         packet_reader = None
         if args.fixture_store:
             import base64
