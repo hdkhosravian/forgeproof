@@ -38,6 +38,8 @@ class FixtureInvocation:
     environment_digest: str
     assurance: str
     freshness: str
+    kind: str
+    control_label: str | None
     invocation: str
     challenge: str
     outcome: str
@@ -102,6 +104,33 @@ class FixtureVerifier:
         raise VerificationUnavailable("fixture entropy repeated")
 
     def invoke(self, obligation, driver, *, timeout=10):
+        """Observe the compiled subject; the result is not yet a signed receipt."""
+        return self._invoke(obligation, driver, self.store, "SUBJECT", None, timeout)
+
+    def invoke_control(self, obligation, driver, *, control_store, subject, label, timeout=10):
+        """Run a verifier-controlled sensitivity subject in a separate private store."""
+        from dataclasses import replace
+
+        if (type(obligation) is not FixtureObligation or type(driver) is not bytes or not driver or
+                len(driver) > 1024 * 1024 or type(timeout) is not int or not 1 <= timeout <= 30 or
+                hashlib.sha256(driver).hexdigest() != obligation.driver_digest or
+                not isinstance(control_store, BlobStore) or type(subject) is not bytes or not subject or
+                len(subject) > 16 * 1024 * 1024 or type(label) is not str or
+                not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", label, re.ASCII)):
+            raise ValueError("invalid fixture control")
+        open_fixture_criteria([obligation], [])
+        environment = observe_fixture_environment()
+        if (environment.system != "Linux" or environment.machine != "x86_64" or
+                hashlib.sha256(canonical_json(asdict(environment))).hexdigest() != obligation.environment_digest):
+            raise ValueError("verification environment mismatch")
+        private_root, product_root = control_store.root.resolve(), self.store.root.resolve()
+        if private_root.is_relative_to(product_root) or product_root.is_relative_to(private_root):
+            raise ValueError("control store must be separate")
+        digest = control_store.seal(control_store.stage(subject))
+        control = replace(obligation, subject_digest=digest)
+        return self._invoke(control, driver, control_store, "CONTROL", label, timeout)
+
+    def _invoke(self, obligation, driver, store, kind, control_label, timeout):
         """Observe an external driver using exact driver and sealed subject bytes."""
         if (type(obligation) is not FixtureObligation or type(driver) is not bytes or not driver or
                 len(driver) > 1024 * 1024 or type(timeout) is not int or not 1 <= timeout <= 30):
@@ -113,7 +142,7 @@ class FixtureVerifier:
         if (environment.system != "Linux" or environment.machine != "x86_64" or
                 hashlib.sha256(canonical_json(asdict(environment))).hexdigest() != obligation.environment_digest):
             raise ValueError("verification environment mismatch")
-        subject = self.store.read(obligation.subject_digest)
+        subject = store.read(obligation.subject_digest)
         if len(subject) > 16 * 1024 * 1024 or hashlib.sha256(subject).hexdigest() != obligation.subject_digest:
             raise ValueError("subject identity mismatch")
         invocation, challenge = self._fresh_pair()
@@ -125,7 +154,7 @@ class FixtureVerifier:
                     "definition_digest": obligation.definition_digest, "driver_digest": obligation.driver_digest,
                     "subject_digest": obligation.subject_digest, "environment_digest": obligation.environment_digest,
                     "assurance": obligation.assurance, "freshness": obligation.freshness,
-                    "invocation": invocation, "challenge": challenge, "outcome": outcome,
+                    "kind": kind, "control_label": control_label, "invocation": invocation, "challenge": challenge, "outcome": outcome,
                     "reason": reason, "driver_output_digest": output_digest}
         observation_digest = hashlib.sha256(b"forgeproof.fixture-observation.v1\0" + canonical_json(identity)).hexdigest()
         return FixtureInvocation(**identity, observation_digest=observation_digest)

@@ -106,3 +106,18 @@ class VerifierInvocationTest(unittest.TestCase):
             with self.assertRaises(VerificationUnavailable):
                 verifier.invoke(self.obligation, DRIVER)
             launch.assert_not_called()
+
+    def test_sensitivity_controls_use_a_separate_private_store(self):
+        private = BlobStore(self.root / "private-controls")
+        bad = b"print('NO')\n"
+        good = b"print('OK')\n# separate control\n"
+        red = self.verifier.invoke_control(self.obligation, DRIVER, control_store=private, subject=bad, label="baseline")
+        green = self.verifier.invoke_control(self.obligation, DRIVER, control_store=private, subject=good, label="known-fix")
+        self.assertEqual((red.outcome, green.outcome), ("FAIL", "PASS"))
+        self.assertEqual((red.kind, red.control_label), ("CONTROL", "baseline"))
+        self.assertEqual((green.kind, green.control_label), ("CONTROL", "known-fix"))
+        with self.assertRaises(FileNotFoundError):
+            self.store.read(green.subject_digest)
+        with self.assertRaises(ValueError):
+            self.verifier.invoke_control(self.obligation, DRIVER, control_store=self.store, subject=good, label="same")
+        self.assertEqual(self.verifier.invoke(self.obligation, DRIVER).kind, "SUBJECT")
