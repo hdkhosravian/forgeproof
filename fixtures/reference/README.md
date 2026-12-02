@@ -10,3 +10,5 @@ This is a synthetic local fixture for development, not an authorization to acces
 - Reviewer: an independent reviewer is not yet designated; no review or signature is asserted. This fixture is provisional until the appropriate independent reviewer accepts it.
 
 Reconstruct and inspect with `git clone -b main fixtures/reference/base.bundle /tmp/forgeproof-reference` from the Forgeproof root, then `git -C /tmp/forgeproof-reference rev-parse HEAD`. Use a fresh destination. T002 owns the independently controlled driver and negative and positive controls.
+
+`python fixtures/reference/export_solver.py DESTINATION` creates a fresh solver view containing exactly the base source and this public contract. It rejects an existing destination. The verifier fixture store is separately controlled and must not be made available to the solver. Export alone does not provide operating-system isolation; the later runtime must prevent access to the full repository, the verifier store and ambient network. Human review remains pending.
