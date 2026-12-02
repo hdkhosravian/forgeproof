@@ -152,3 +152,24 @@ class SubmitController:
         """Apply an owner-signed prospective amendment."""
         from .history import amend
         return amend(self, principal, task, intent, expected_version, document)
+
+    def pause(self, principal, task, intent, expected_version):
+        """Pause the offline task and fence its current fake epoch."""
+        from .history import lifecycle_action
+        return lifecycle_action(self, principal, task, intent, expected_version, "pause")
+
+    def cancel(self, principal, task, intent, expected_version):
+        """Cancel the offline task and fence its current fake epoch."""
+        from .history import lifecycle_action
+        return lifecycle_action(self, principal, task, intent, expected_version, "cancel")
+
+    def is_epoch_current(self, principal, task, epoch, generation, now):
+        """Check only the offline lifecycle snapshot, not an actual resource grant."""
+        if type(epoch) is not str or type(generation) is not int or type(now) is not int:
+            raise ValueError("invalid epoch check")
+        snapshot = self.status(principal, task)
+        state = snapshot["record"]["body"]
+        lifecycle = state.get("lifecycle")
+        return bool(lifecycle and lifecycle["status"] == "active" and lifecycle["epoch"] == epoch and
+                    lifecycle["generation"] == generation and type(lifecycle["deadline"]) is int and
+                    now < lifecycle["deadline"])

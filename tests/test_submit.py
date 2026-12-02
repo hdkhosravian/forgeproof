@@ -236,3 +236,25 @@ class SubmitTest(unittest.TestCase):
         snapshot = self.service.status("alice", task)
         self.assertEqual(snapshot["version"], 1)
         self.assertEqual((snapshot["record"]["body"]["contract_version"], snapshot["record"]["body"]["plan_version"]), (2, 2))
+
+    def test_cancel_is_idempotent_and_fences_pending_epoch(self):
+        result = self.service.submit("alice", "submit", self.request)
+        task, old_epoch = result["task"], result["epoch"]
+        self.assertFalse(self.service.is_epoch_current("alice", task, old_epoch, 0, 100))
+        canceled = self.service.cancel("alice", task, "cancel", 0)
+        self.assertEqual(self.service.cancel("alice", task, "cancel", 0), canceled)
+        self.assertFalse(self.service.is_epoch_current("alice", task, old_epoch, 0, 100))
+        with self.assertRaises(StateConflict):
+            self.service.cancel("alice", task, "other", 0)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 2)
+        self.assertEqual(self.service.status("alice", task)["record"]["body"]["lifecycle"]["status"], "canceled")
+
+    def test_pause_fences_and_foreign_cancel_is_denied(self):
+        result = self.service.submit("alice", "submit", self.request)
+        task = result["task"]
+        with self.assertRaises(LookupError):
+            self.service.cancel("mallory", task, "cancel", 0)
+        self.service.pause("alice", task, "pause", 0)
+        self.assertFalse(self.service.is_epoch_current("alice", task, result["epoch"], 0, 100))
+        self.assertEqual(self.service.status("alice", task)["record"]["body"]["lifecycle"]["status"], "paused")
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 2)

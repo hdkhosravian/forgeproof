@@ -10,7 +10,7 @@ def _digest(value):
 
 
 def _initial_state(controller, task, record, evidence):
-    if record["type"] == "TaskState":
+    if record["type"] in ("TaskState", "LifecycleState"):
         state = record["body"]
         if state["task"] != task:
             raise ValueError("task state mismatch")
@@ -28,6 +28,13 @@ def steer(controller, principal, task, intent, expected_version, text):
         raise ValueError("invalid steering text")
     return _transition(controller, principal, task, intent, expected_version,
                        {"kind": "text", "text": text}, None)
+
+
+def lifecycle_action(controller, principal, task, intent, expected_version, action):
+    if action not in ("pause", "cancel"):
+        raise ValueError("unsupported lifecycle action")
+    return _transition(controller, principal, task, intent, expected_version,
+                       {"kind": action, "text": action}, None)
 
 
 def amend(controller, principal, task, intent, expected_version, document):
@@ -78,6 +85,13 @@ def _transition(controller, principal, task, intent, expected_version, change, a
         state = _initial_state(controller, task, parse_json(read_record(db, row[1])), evidence)
         event = {"actor": principal, "kind": change["kind"], "text": change["text"],
                  "fingerprint": fingerprint}
+        if change["kind"] in ("pause", "cancel"):
+            lifecycle = state.setdefault("lifecycle", {"status": "pending", "epoch": state["submission"]["epoch"],
+                                                       "generation": 0, "deadline": None,
+                                                       "max_actions": 0, "retired": []})
+            if lifecycle["status"] == "canceled" or (change["kind"] == "pause" and lifecycle["status"] == "paused"):
+                raise StateConflict("lifecycle transition already applied")
+            lifecycle["status"] = "paused" if change["kind"] == "pause" else "canceled"
         if amendment is not None:
             body = amendment.body
             if (set(body) != {"task", "expected_version", "expected_contract_version", "changes"} or
@@ -102,7 +116,8 @@ def _transition(controller, principal, task, intent, expected_version, change, a
             event["approval"] = {"body": body, "signer": amendment.signer,
                                  "signature": amendment.signature.hex()}
         state["history"].append(event)
-        raw = canonical_json({"type": "TaskState", "version": 1, "body": state})
+        record_type = "LifecycleState" if "lifecycle" in state else "TaskState"
+        raw = canonical_json({"type": record_type, "version": 1, "body": state})
         digest = put_record(db, raw)
         sequence = compare_and_append_in_transaction(db, task, expected_version, digest, op)
         db.execute("COMMIT")
