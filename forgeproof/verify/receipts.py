@@ -99,7 +99,7 @@ class FixtureReceiptIssuer:
 
     def __init__(self, verifier, *, signer, sign, trusted_verifiers, revoked, excluded_keys,
                  policy, delegation, keys, owners, controllers, drivers,
-                 task, repository, contract, plan):
+                 task, repository, contract, plan, approved_amendment=None):
         if type(verifier) is not FixtureVerifier or not callable(sign):
             raise ValueError("invalid fixture issuer")
         self.verifier, self.signer, self.sign = verifier, signer, sign
@@ -114,6 +114,7 @@ class FixtureReceiptIssuer:
                 raise ValueError("invalid trusted policy")
             return SignedDocument(parse_json(canonical_json(document.body)), document.signer, document.signature)
         self.policy, self.delegation = snapshot(policy), snapshot(delegation)
+        self.approved_amendment = snapshot(approved_amendment)
         self.task, self.repository, self.contract, self.plan = task, repository, contract, plan
 
     def issue(self, signed_plan, observation, criterion, *, timeout=10):
@@ -126,7 +127,8 @@ class FixtureReceiptIssuer:
                                            expected_contract=self.contract, expected_plan=self.plan,
                                            policy=self.policy, delegation=self.delegation, keys=self.keys,
                                            owners=self.owners, controllers=self.controllers, drivers=drivers,
-                                           observation=observation, store=self.verifier.store)
+                                           observation=observation, store=self.verifier.store,
+                                           approved_amendment=self.approved_amendment)
         matches = [item for item in obligations if item.criterion == criterion]
         if len(matches) != 1:
             raise ValueError("criterion not approved")

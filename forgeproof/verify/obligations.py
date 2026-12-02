@@ -3,7 +3,7 @@ import hashlib
 import re
 from dataclasses import asdict, dataclass
 
-from forgeproof.authority.policy import SignedDocument, verify_fixture_plan, verify_policy
+from forgeproof.authority.policy import SignedDocument, verify_amendment, verify_fixture_plan, verify_policy
 from forgeproof.build.fixture import FixtureEnvironment
 from forgeproof.build.supervised import FixtureBuildObservation
 from forgeproof.core.canonical import canonical_json, parse_json
@@ -34,7 +34,7 @@ def _identifier(value):
 
 
 def compile_fixture_plan(plan, *, expected_task, expected_repository, expected_contract, expected_plan, policy, delegation,
-                         keys, owners, controllers, drivers, observation, store):
+                         keys, owners, controllers, drivers, observation, store, approved_amendment=None):
     """Compile only owner-approved A2 fixture criteria against verifier-held drivers."""
     if not all(_identifier(value) for value in (expected_task, expected_repository, expected_contract, expected_plan)):
         raise ValueError("invalid expected plan identity")
@@ -80,7 +80,23 @@ def compile_fixture_plan(plan, *, expected_task, expected_repository, expected_c
         driver = drivers.get(criterion["driver"])
         if type(driver) is not bytes or not driver or hashlib.sha256(driver).hexdigest() != criterion["driver_sha256"]:
             raise ValueError("unapproved or changed driver")
-    if len(set(approved["criteria"])) != len(approved["criteria"]) or seen != set(approved["criteria"]):
+    approved_criteria = approved["criteria"]
+    if approved_amendment is not None:
+        if not isinstance(approved_amendment, SignedDocument) or type(approved_amendment.signature) is not bytes:
+            raise ValueError("invalid approved amendment")
+        amendment = SignedDocument(parse_json(canonical_json(approved_amendment.body)), approved_amendment.signer, approved_amendment.signature)
+        verify_amendment(amendment, keys, owners, controllers)
+        change = amendment.body
+        if (type(change) is not dict or set(change) != {"task", "expected_version", "expected_contract_version", "changes"} or
+                change["task"] != expected_task or type(change["expected_contract_version"]) is not int or
+                expected_contract != f"contract-{change['expected_contract_version'] + 1}" or
+                type(change["changes"]) is not dict or set(change["changes"]) != {"criteria"} or
+                type(change["changes"]["criteria"]) is not list or
+                any(not _identifier(value) for value in change["changes"]["criteria"]) or
+                not set(approved_criteria).issubset(change["changes"]["criteria"])):
+            raise ValueError("invalid approved criteria amendment")
+        approved_criteria = change["changes"]["criteria"]
+    if len(set(approved_criteria)) != len(approved_criteria) or seen != set(approved_criteria):
         raise ValueError("plan criteria do not match approved policy")
     plan_digest = hashlib.sha256(b"forgeproof.fixture-plan.v1\0" + canonical_json(body)).hexdigest()
     return tuple(FixtureObligation(expected_task, expected_contract, expected_plan, plan_digest, criterion["id"],

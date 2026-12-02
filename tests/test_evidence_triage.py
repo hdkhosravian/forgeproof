@@ -65,3 +65,54 @@ class EvidenceTriageTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.ingest(self.diagnostic(id='diagnostic-2'))
         self.assertEqual(self.fx.db.execute('SELECT COUNT(*) FROM fixture_diagnostics').fetchone()[0], 1)
+
+    def test_owner_approved_criterion_and_plan_are_atomic_and_usable(self):
+        import copy
+        from forgeproof.verify.obligations import compile_fixture_plan
+        from forgeproof.verify.triage import approve_fixture_requirement
+
+        self.ingest(self.diagnostic(kind='new_requirement', criterion='extra'))
+        amendment_body = {'task': self.fx.task, 'expected_version': 1, 'expected_contract_version': 1,
+                          'changes': {'criteria': ['positive', 'extra']}}
+        amendment = self.fx.task_fixture.sign('owner', 'amendment', amendment_body)
+        plan_body = copy.deepcopy(self.fx.plan)
+        plan_body.update(contract='contract-2', plan='plan-2')
+        plan_body['criteria'].append({**plan_body['criteria'][0], 'id': 'extra', 'description': 'additional public check'})
+        plan = self.fx.task_fixture.sign('owner', 'verification_plan', plan_body)
+        args = dict(observation=self.fx.build.observation, store=self.fx.build.store,
+                    drivers={'positive-driver': fixtures.DRIVER}, trusted_verifiers=self.fx.trust,
+                    revoked=self.fx.revoked, excluded_keys=self.fx.excluded)
+        def approve(approved_plan):
+            return approve_fixture_requirement(self.fx.service, 'alice', 'approve-extra', 1, 'diagnostic-1',
+                                               amendment, approved_plan, self.result.obligation, **args)
+        with self.assertRaises(ValueError):
+            approve(replace(plan, signature=bytes(64)))
+        self.assertEqual(self.fx.db.execute('SELECT version FROM states WHERE entity=?', (self.fx.task,)).fetchone()[0], 1)
+        self.assertEqual(self.fx.db.execute('SELECT COUNT(*) FROM fixture_plans').fetchone()[0], 0)
+        result = approve(plan)
+        self.assertEqual(result['disposition'], 'NEW_REQUIREMENT_APPROVED')
+        self.assertEqual((result['contract_version'], result['plan_version']), (2, 2))
+        self.assertEqual(approve(plan), result)
+        self.assertEqual(self.assess(), 'STALE_PLAN')
+        obligations = compile_fixture_plan(plan, expected_task=self.fx.task, expected_repository='fixture',
+            expected_contract='contract-2', expected_plan='plan-2', policy=self.fx.service.policy,
+            delegation=None, keys=self.fx.service.keys, owners={'owner'}, controllers={'controller'},
+            drivers={'positive-driver': fixtures.DRIVER}, observation=self.fx.build.observation,
+            store=self.fx.build.store, approved_amendment=amendment)
+        self.assertEqual({item.criterion for item in obligations}, {'positive', 'extra'})
+        self.assertTrue(all(assess_fixture_eligibility(self.fx.service, 'alice', item,
+            trusted_verifiers=self.fx.trust, revoked=self.fx.revoked, excluded_keys=self.fx.excluded) == 'OPEN'
+            for item in obligations))
+
+        from forgeproof.verify.receipts import FixtureReceiptIssuer
+        issuer = FixtureReceiptIssuer(self.fx.verifier, signer='verifier', sign=self.fx.private.sign,
+            trusted_verifiers=self.fx.trust, revoked=self.fx.revoked, excluded_keys=self.fx.excluded,
+            policy=self.fx.service.policy, delegation=None, keys=self.fx.service.keys,
+            owners={'owner'}, controllers={'controller'}, drivers={'positive-driver': fixtures.DRIVER},
+            task=self.fx.task, repository='fixture', contract='contract-2', plan='plan-2',
+            approved_amendment=amendment)
+        issued = issuer.issue(plan, self.fx.build.observation, 'extra')
+        self.assertEqual(issued.observation.outcome, 'PASS')
+        self.assertTrue(self.fx.accept(issued.receipt, issued.obligation))
+        self.assertEqual(assess_fixture_eligibility(self.fx.service, 'alice', issued.obligation,
+            trusted_verifiers=self.fx.trust, revoked=self.fx.revoked, excluded_keys=self.fx.excluded), 'COVERED')
