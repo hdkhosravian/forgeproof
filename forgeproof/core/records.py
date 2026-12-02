@@ -9,6 +9,9 @@ from .canonical import canonical_json, parse_json
 # The initial wire profile intentionally limits records to these required fields.
 # Semantics and authorization of their values belong to the owning boundary.
 _SCHEMAS = {
+    "SubmittedTask": {"task": str, "principal": str, "repository": str, "text": str,
+                      "epoch": str, "release": str, "route": str, "policy_digest": str,
+                      "controller_signature": str},
     "TaskSpec": {
         "owner_signature": str, "tenant": str, "repository": str, "ref": str,
         "base": str, "target": str, "read_view": list, "write_scope": list,

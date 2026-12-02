@@ -66,7 +66,7 @@ def verify_policy(policy, delegation, keys, owners):
     return parse_json(canonical_json(body))
 
 
-def admit(policy, delegation, keys, owners, controllers, request, controller, sign):
+def admit(policy, delegation, keys, owners, controllers, request, controller, sign, *, context=None):
     """Admit an exact request under a policy and verify the controller's signature.
 
     This is an offline fixture boundary, not a durable or live trust service.
@@ -89,6 +89,10 @@ def admit(policy, delegation, keys, owners, controllers, request, controller, si
         raise ValueError("request exceeds policy")
     body = {"policy_digest": hashlib.sha256(signing_bytes("policy", approved)).hexdigest(),
             "request": parse_json(canonical_json(request))}
+    if context is not None:
+        if type(context) is not dict:
+            raise ValueError("invalid admission context")
+        body["context"] = parse_json(canonical_json(context))
     document = SignedDocument(body, controller, sign(signing_bytes("admission", body)))
     _verify(document, "admission", keys, controllers)
     return document
