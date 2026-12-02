@@ -57,3 +57,25 @@ try { await persistPending(process.argv[2], "s", "x"); process.exit(2); } catch 
                 self.assertEqual(list(Path(root).iterdir()), [])
             finally:
                 os.chmod(root, 0o700)
+
+    def test_session_mapping_and_action_replay_are_separate(self):
+        with tempfile.TemporaryDirectory() as root:
+            script = '''
+const m = await import(process.argv[1]);
+const root = process.argv[2];
+const first = await m.persistPending(root, "session-a", "request a");
+await m.finishPending(root, first.intent, "a".repeat(32));
+const second = await m.persistPending(root, "session-b", "request b");
+await m.finishPending(root, second.intent, "b".repeat(32));
+if (await m.lookupSession(root, "session-a") !== "a".repeat(32)) process.exit(2);
+if (await m.lookupSession(root, "session-b") !== "b".repeat(32)) process.exit(3);
+const action = await m.persistAction(root, "session-a", "a".repeat(32), "steer", 1, "line one\\nline two");
+let rejected = false;
+try { await m.persistAction(root, "session-a", "a".repeat(32), "cancel", 1); } catch { rejected = true; }
+if (!rejected || JSON.stringify(await m.readAction(root, "session-a")) !== JSON.stringify(action)) process.exit(4);
+await m.finishAction(root, action);
+if (await m.readAction(root, "session-a") !== null) process.exit(5);
+try { await m.lookupSession(root, "foreign"); process.exit(6); } catch { }
+'''
+            subprocess.run(['node', '--input-type=module', '-e', script, MODULE, root], check=True)
+            self.assertEqual(len(list(Path(root).glob('action-done-*.json'))), 1)

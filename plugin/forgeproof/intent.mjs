@@ -100,3 +100,80 @@ export async function finishPending(path, intent, task) {
     await dir.sync()
   } finally { await dir.close() }
 }
+
+// Session actions are separate from home submissions and scoped by a hash of the
+// native session identity; neither file names nor request text grant authority.
+async function actionName(session) {
+  if (typeof session !== "string" || !session || session.length > 512) throw Error("invalid session")
+  const { createHash } = await import("node:crypto")
+  return `action-${createHash("sha256").update(session).digest("hex")}.json`
+}
+
+async function readPrivate(path) {
+  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW)
+  try {
+    const stat = await handle.stat()
+    if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o077) || stat.size > 65536) throw Error("unsafe fixture record")
+    return JSON.parse(await handle.readFile("utf8"))
+  } finally { await handle.close() }
+}
+
+function validAction(value, session) {
+  if (!value || Object.keys(value).sort().join(",") !== "expected_version,intent,op,session,task,text" ||
+      value.session !== session || typeof value.intent !== "string" || !/^[0-9a-f-]{36}$/.test(value.intent) ||
+      typeof value.task !== "string" || !/^[0-9a-f]{32}$/.test(value.task) ||
+      !Number.isSafeInteger(value.expected_version) || value.expected_version < 0 ||
+      !["steer", "cancel"].includes(value.op) || typeof value.text !== "string" ||
+      (value.op === "steer" ? !value.text : !!value.text)) throw Error("invalid fixture action")
+  return value
+}
+
+export async function lookupSession(path, session) {
+  const root = await directory(path)
+  const { readdir } = await import("node:fs/promises")
+  const matches = []
+  for (const name of await readdir(root)) {
+    if (!/^ack-[0-9a-f-]{36}\.json$/.test(name)) continue
+    const ack = await readPrivate(join(root, name))
+    if (ack?.session === session && typeof ack.task === "string" && /^[0-9a-f]{32}$/.test(ack.task) &&
+        typeof ack.intent === "string" && name === `ack-${ack.intent}.json`) matches.push(ack.task)
+  }
+  if (matches.length !== 1) throw Error("session is not uniquely enrolled")
+  return matches[0]
+}
+
+export async function readAction(path, session) {
+  const root = await directory(path)
+  try { return validAction(await readPrivate(join(root, await actionName(session))), session) }
+  catch (error) { if (error.code === "ENOENT") return null; throw error }
+}
+
+export async function persistAction(path, session, task, op, version, text = "") {
+  const root = await directory(path)
+  const value = validAction({ intent: randomUUID(), session, task, op, expected_version: version, text }, session)
+  const data = JSON.stringify(value)
+  if (Buffer.byteLength(data, "utf8") > 65536) throw Error("fixture action too large")
+  const temp = join(root, `.action-${randomUUID()}`)
+  const handle = await open(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600)
+  try { await handle.writeFile(data); await handle.sync() } finally { await handle.close() }
+  try {
+    await link(temp, join(root, await actionName(session)))
+    const dir = await open(root, constants.O_RDONLY | constants.O_DIRECTORY)
+    try { await dir.sync() } finally { await dir.close() }
+  } finally { await unlink(temp) }
+  return value
+}
+
+export async function finishAction(path, action) {
+  const root = await directory(path)
+  const current = await readAction(root, action.session)
+  if (!current || JSON.stringify(current) !== JSON.stringify(action)) throw Error("fixture action changed")
+  const source = join(root, await actionName(action.session))
+  const receipt = join(root, `action-done-${action.intent}.json`)
+  try { await link(source, receipt) }
+  catch (error) {
+    if (error.code !== "EEXIST" || JSON.stringify(await readPrivate(receipt)) !== JSON.stringify(current)) throw error
+  }
+  const dir = await open(root, constants.O_RDONLY | constants.O_DIRECTORY)
+  try { await dir.sync(); await unlink(source); await dir.sync() } finally { await dir.close() }
+}
