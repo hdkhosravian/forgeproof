@@ -62,13 +62,14 @@ Start with the [engineering specification](docs/specification.md) for product re
 
 ## Working on Forgeproof
 
-Read [AGENTS.md](AGENTS.md) for shared engineering rules and [CLAUDE.md](CLAUDE.md) for Claude Code setup. Focused workflows live under [.claude/skills](.claude/skills). There is no application to install or run yet. Documentation checks use Python's standard library.
+Read [AGENTS.md](AGENTS.md) for shared engineering rules and [CLAUDE.md](CLAUDE.md) for Claude Code setup. Focused workflows live under [.claude/skills](.claude/skills). The offline Python 3.12 foundation has no provider dependencies or credentials. From the repository root, run the standard-library smoke suite and documentation check:
 
 ```sh
+python -m unittest discover -s tests
 python3 scripts/check_docs.py
 ```
 
-The controller will target Python 3.12. Application tests and quality checks will grow with the implementation.
+Application tests and quality checks will grow with the implementation.
 
 ## Research roots
 
