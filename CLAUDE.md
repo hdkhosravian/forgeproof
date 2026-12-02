@@ -4,5 +4,5 @@ Follow the shared rules in @AGENTS.md. Read the relevant task in `docs/implement
 
 Use `/compact` with a focus on the active task, accepted decisions, changed files, commands and results, unresolved effects, and next step. Search targeted paths with `rg` and read relevant excerpts. Keep exact IDs and unresolved obligations through compaction.
 
-Forgeproof is planned. Describe implemented behavior and verification according to available evidence.
+Forgeproof is in early development. Describe implemented behavior and verification according to available evidence.
 

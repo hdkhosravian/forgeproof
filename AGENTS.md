@@ -1,6 +1,6 @@
 # Working on Forgeproof
 
-Forgeproof is a proposed system for producing independently verified software changes. Start with the requested task, [implementation backlog](docs/implementation-tasks.md), relevant [specification](docs/specification.md), and applicable [ADRs](docs/adr/README.md). The repository currently contains planning artifacts.
+Forgeproof is an AI-assisted engineering system for producing independently verified software changes. Start with the requested task, [implementation backlog](docs/implementation-tasks.md), relevant [specification](docs/specification.md), and applicable [ADRs](docs/adr/README.md). The application is in early development.
 
 ## Working agreement
 
