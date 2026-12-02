@@ -63,3 +63,66 @@ class SocketTransportTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             FixtureSocketServer(self.path, self.counter, principal='alice', allowed_uid=os.geteuid())
         os.chmod(self.temp.name, 0o700)
+
+
+class FixtureCliTest(unittest.TestCase):
+    def setUp(self):
+        import subprocess
+        import sys
+        self.temp = tempfile.TemporaryDirectory()
+        self.path = Path(self.temp.name) / 'controller.sock'
+        self.db = Path(self.temp.name) / 'state.db'
+        self.process = subprocess.Popen([sys.executable, '-m', 'forgeproof.transport.fixture_server',
+            '--socket', str(self.path), '--db', str(self.db)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(self.process.stdout.readline().strip(), 'READY')
+
+    def tearDown(self):
+        self.process.terminate()
+        self.process.communicate(timeout=5)
+        self.temp.cleanup()
+
+    def cli(self, *args):
+        import json
+        import subprocess
+        import sys
+        result = subprocess.run([sys.executable, '-m', 'forgeproof.transport.cli', '--socket', str(self.path),
+                                 *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        return result.returncode, json.loads(result.stdout) if result.stdout else None
+
+    def test_submit_replay_and_stale_client(self):
+        import json
+        import sqlite3
+        request = {'repository': 'fixture', 'text': 'repair', 'scope': ['next_integer.py'],
+                   'criteria': ['successor'], 'route': 'fake'}
+        arguments = ('submit', '--intent', 'intent-1', '--request-json', json.dumps(request))
+        code, first = self.cli(*arguments)
+        self.assertEqual(code, 0)
+        self.assertTrue(first['ok'])
+        self.assertEqual(self.cli(*arguments), (0, first))
+        task = first['result']['task']
+        code, replay = self.cli('replay', '--task', task, '--cursor', '0')
+        self.assertEqual(code, 0)
+        self.assertTrue(replay['ok'])
+        self.assertTrue(replay['result']['events'])
+        self.assertEqual(self.cli('--version', '0', *arguments)[0], 2)
+        with sqlite3.connect(self.db) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM submissions').fetchone()[0], 1)
+
+    def test_denied_peer_process_has_no_admission(self):
+        import json
+        import sqlite3
+        import subprocess
+        import sys
+        self.process.terminate()
+        self.process.communicate(timeout=5)
+        self.process = subprocess.Popen([sys.executable, '-m', 'forgeproof.transport.fixture_server',
+            '--socket', str(self.path), '--db', str(self.db), '--peer-uid', str(os.geteuid() + 1)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(self.process.stdout.readline().strip(), 'READY')
+        request = {'repository': 'fixture', 'text': 'repair', 'scope': ['next_integer.py'],
+                   'criteria': ['successor'], 'route': 'fake'}
+        code, result = self.cli('submit', '--intent', 'unauthorized', '--request-json', json.dumps(request))
+        self.assertEqual(code, 2)
+        self.assertFalse(result['ok'])
+        with sqlite3.connect(self.db) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM submissions').fetchone()[0], 0)

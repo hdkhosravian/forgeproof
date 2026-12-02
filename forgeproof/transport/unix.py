@@ -86,7 +86,7 @@ class FixtureSocketServer:
                 request = _receive(connection)
                 result = _dispatch(self.controller, self.principal, request)
                 _send(connection, {'ok': True, 'result': result})
-            except (ValueError, LookupError, PermissionError, OSError):
+            except (ValueError, TypeError, LookupError, PermissionError, OSError):
                 try:
                     _send(connection, {'ok': False, 'error': 'request denied'})
                 except OSError:
