@@ -75,3 +75,41 @@ class FixtureDeliveryTest(unittest.TestCase):
         ingest_fixture_diagnostic(self.fx.service, 'alice', doc, obligation, store=self.fx.build.store,
             trusted_verifiers=self.fx.trust, revoked=self.fx.revoked, excluded_keys=self.fx.excluded)
         self.assertEqual(self.assess().status, 'HOLD_CONTRADICTION')
+        from forgeproof.delivery.eligibility import publish_fixture_packet
+        result = publish_fixture_packet(self.fx.service, 'alice', self.fx.task, 'held',
+            recipients={'alice': 'reviewer'}, build_record=self.build_record, trusted_builders=self.builder_trust,
+            excluded_builder_keys=(), signed_plan=self.plan, observation=self.observation,
+            store=self.fx.build.store, drivers={'positive-driver': fixtures.DRIVER}, trusted_verifiers=self.fx.trust,
+            revoked=self.fx.revoked, excluded_verifier_keys=(), repositories={'fixture': self.fx.build.repo}, clock=lambda: 1234)
+        self.assertEqual(result, {'status': 'HOLD_CONTRADICTION'})
+        self.assertEqual(self.fx.db.execute('SELECT COUNT(*) FROM fixture_packets').fetchone()[0], 0)
+
+    def test_publication_is_atomic_replay_safe_and_status_has_no_capability(self):
+        from forgeproof.delivery.eligibility import publish_fixture_packet
+        args = dict(build_record=self.build_record, trusted_builders=self.builder_trust,
+            excluded_builder_keys=(), signed_plan=self.plan, observation=self.observation,
+            store=self.fx.build.store, drivers={'positive-driver': fixtures.DRIVER},
+            trusted_verifiers=self.fx.trust, revoked=self.fx.revoked, excluded_verifier_keys=(),
+            repositories={'fixture': self.fx.build.repo}, clock=lambda: 1234,
+            recipients={'alice': 'reviewer'})
+        def publish(**changes):
+            return publish_fixture_packet(self.fx.service, 'alice', self.fx.task, 'publish-1', **{**args, **changes})
+        self.assertEqual(publish(repositories={'fixture': self.fx.build.repo / 'missing'}), {'status': 'HOLD_TARGET'})
+        self.assertEqual(publish(observation=replace(self.observation, sealed_blob='0' * 64)), {'status': 'HOLD_SUBJECT'})
+        self.assertEqual(self.fx.db.execute('SELECT COUNT(*) FROM fixture_packets').fetchone()[0], 0)
+        before = self.fx.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0]
+        expected = {'status': 'PUBLISHED_FIXTURE'}
+        self.assertEqual(publish(), expected)
+        self.assertEqual(publish(), expected)
+        self.assertEqual(self.fx.db.execute('SELECT COUNT(*) FROM fixture_packets').fetchone()[0], 1)
+        self.assertEqual(self.fx.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0], before + 1)
+        row = self.fx.db.execute('SELECT manifest_blob, recipient FROM fixture_packets').fetchone()
+        from forgeproof.core.canonical import parse_json
+        manifest = parse_json(self.fx.build.store.read(row[0]))
+        self.assertEqual(row[1], 'reviewer')
+        self.assertEqual(manifest['body']['subject'], self.issued.obligation.subject_digest)
+        self.assertEqual(manifest['body']['receipts'], [self.issued.receipt.digest])
+        self.assertNotIn(row[0], repr(expected))
+        with self.assertRaises((LookupError, ValueError)):
+            publish_fixture_packet(self.fx.service, 'mallory', self.fx.task, 'attack', **{**args, 'recipients': {'mallory': 'reviewer'}})
+        self.assertEqual(self.fx.db.execute('SELECT COUNT(*) FROM fixture_packets').fetchone()[0], 1)
