@@ -1,7 +1,7 @@
 """Versioned local SQLite projection schema."""
 import sqlite3
 
-CURRENT_VERSION = 8
+CURRENT_VERSION = 9
 
 
 def open_store(path):
@@ -59,6 +59,10 @@ def open_store(path):
                 connection.execute("CREATE TABLE fixture_plans (task TEXT NOT NULL REFERENCES states(entity), plan_version INTEGER NOT NULL, plan_digest TEXT NOT NULL, body BLOB NOT NULL, signer TEXT NOT NULL, signature BLOB NOT NULL, PRIMARY KEY(task, plan_version))")
                 connection.execute("PRAGMA user_version = 8")
                 version = 8
+            if version == 8:
+                connection.execute("CREATE TABLE fixture_packets (task TEXT PRIMARY KEY REFERENCES states(entity), principal TEXT NOT NULL, intent TEXT NOT NULL, fingerprint TEXT NOT NULL, recipient TEXT NOT NULL, manifest_blob TEXT NOT NULL, event_sequence INTEGER NOT NULL UNIQUE REFERENCES events(sequence), UNIQUE(principal, intent))")
+                connection.execute("PRAGMA user_version = 9")
+                version = 9
             if version != CURRENT_VERSION:
                 raise ValueError("unsupported schema version")
             foreign_keys = {(row[3], row[2], row[4]) for row in
@@ -106,6 +110,9 @@ def open_store(path):
                 constraints = {(row[3], row[2], row[4]) for row in connection.execute(f"PRAGMA foreign_key_list({table})")}
                 if constraints != {("task", "states", "entity")}:
                     raise ValueError("invalid fixture evidence schema")
+            packet_fks = {(row[3], row[2], row[4]) for row in connection.execute("PRAGMA foreign_key_list(fixture_packets)")}
+            if packet_fks != {("task", "states", "entity"), ("event_sequence", "events", "sequence")}:
+                raise ValueError("invalid fixture packet schema")
             if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise ValueError("dangling record reference")
             connection.execute("COMMIT")
