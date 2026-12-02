@@ -8,6 +8,11 @@ _FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z", re.ASCII)
 
 
 @dataclass(frozen=True)
+class SourceViewSpec:
+    leak_globs: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class TaskInput:
     task_id: str
     domain: str
@@ -38,6 +43,7 @@ class TaskMapping:
                 raise ValueError("unsafe file or invalid bytes")
         if not tasks:
             raise ValueError("no tasks")
+        self.spec = SourceViewSpec()
         self._tasks = {task.task_id: (task.domain, task.prompt) for task in tasks}
         self._root = Path(root)
         self._root.mkdir()
