@@ -50,6 +50,12 @@ def lifecycle_action(controller, principal, task, intent, expected_version, acti
                        {"kind": action, "text": action}, None)
 
 
+def complete_attempt(controller, principal, task, intent, expected_version):
+    """Record ordinary completion of the synthetic fake attempt."""
+    return _transition(controller, principal, task, intent, expected_version,
+                       {"kind": "attempt-complete", "text": "fake attempt completed"}, None)
+
+
 def amend(controller, principal, task, intent, expected_version, document):
     """Apply an owner-signed scope or criteria amendment prospectively."""
     from forgeproof.authority.policy import SignedDocument
@@ -112,6 +118,12 @@ def _transition(controller, principal, task, intent, expected_version, change, a
         state = _initial_state(controller, task, parse_json(read_record(db, row[1])), evidence)
         event = {"actor": principal, "kind": change["kind"], "text": change["text"],
                  "fingerprint": fingerprint}
+        if change["kind"] == "attempt-complete":
+            candidate = db.execute("SELECT candidate, status FROM candidates WHERE task=?", (task,)).fetchone()
+            if (candidate is None or state.get("candidate", {}).get("id") != candidate[0] or
+                    candidate[1] != "RUNNING"):
+                raise StateConflict("fake attempt is not running")
+            db.execute("UPDATE candidates SET status='COMPLETED' WHERE task=? AND status='RUNNING'", (task,))
         if change["kind"] in ("pause", "cancel"):
             lifecycle = state.setdefault("lifecycle", {"status": "pending", "epoch": state["submission"]["epoch"],
                                                        "generation": 0, "deadline": None,

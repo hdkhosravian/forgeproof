@@ -208,3 +208,8 @@ class SubmitController:
         """Start a new owner-authorized finite offline epoch."""
         from .history import continue_epoch
         return continue_epoch(self, principal, task, intent, expected_version, document)
+
+    def complete_fake_attempt(self, principal, task, intent, expected_version):
+        """Record ordinary completion of the synthetic fake attempt."""
+        from .history import complete_attempt
+        return complete_attempt(self, principal, task, intent, expected_version)

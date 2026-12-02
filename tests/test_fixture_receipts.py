@@ -2,6 +2,7 @@
 import hashlib
 import unittest
 from dataclasses import replace
+from pathlib import Path
 from unittest import mock
 
 from cryptography.hazmat.primitives import serialization
@@ -109,6 +110,15 @@ class FixtureReceiptTest(unittest.TestCase):
             run.assert_not_called()
         self.assertEqual(self.calls, [])
 
+    def test_mismatched_observation_is_rejected_before_signing(self):
+        actual = self.verifier.invoke
+        def substitute(*args, **kwargs):
+            return replace(actual(*args, **kwargs), subject_digest="0" * 64)
+        with mock.patch.object(self.verifier, "invoke", side_effect=substitute):
+            with self.assertRaises(ValueError):
+                self.issue()
+        self.assertEqual(self.calls, [])
+
     def test_infrastructure_failure_does_not_get_a_receipt(self):
         bad = b"print('not a driver protocol')\n"
         self.issuer.drivers["positive-driver"] = bad
@@ -128,3 +138,162 @@ class FixtureReceiptTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.issue()
         self.assertEqual(self.calls, [])
+
+
+class FixtureReceiptLedgerTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        obligation_fixtures.ObligationTest.setUpClass()
+
+    @classmethod
+    def tearDownClass(cls):
+        obligation_fixtures.ObligationTest.tearDownClass()
+
+    def setUp(self):
+        import test_fake_attempt as fake_fixtures
+
+        self.build = obligation_fixtures.ObligationTest("runTest")
+        self.build.setUp()
+        self.task_fixture = fake_fixtures.FakeAttemptTest("runTest")
+        self.task_fixture.setUp()
+        self.db = self.task_fixture.db
+        self.service = self.task_fixture.service
+        policy = {"repository": "fixture", "scope": ["next_integer.py"], "criteria": ["positive"]}
+        self.service.policy = self.task_fixture.sign("owner", "policy", policy)
+        request = {**self.task_fixture.request, "criteria": ["positive"]}
+        self.request = request
+        self.service.attempt = self.task_fixture.attempt
+        self.task = self.service.submit("alice", "submit", request)["task"]
+        self.plan = {"task": self.task, "repository": "fixture", "base": obligation_fixtures.BASE,
+                     "contract": "contract-1", "plan": "plan-1", "criteria": [
+                         {"id": "positive", "description": "public positive case", "driver": "positive-driver",
+                          "driver_sha256": hashlib.sha256(DRIVER).hexdigest(), "assurance": "A2",
+                          "repetitions": 1, "freshness": "fresh-invocation"}]}
+        self.private = Ed25519PrivateKey.from_private_bytes(bytes([3]) * 32)
+        public = self.private.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        self.trust, self.revoked = {"verifier": public}, set()
+        self.excluded = tuple(self.service.keys.values())
+        self.verifier = FixtureVerifier(self.build.store)
+        self.issuer = FixtureReceiptIssuer(self.verifier, signer="verifier", sign=self.private.sign,
+                                          trusted_verifiers=self.trust, revoked=self.revoked,
+                                          excluded_keys=self.excluded, policy=self.service.policy, delegation=None,
+                                          keys=self.service.keys, owners={"owner"}, controllers={"controller"},
+                                          drivers={"positive-driver": DRIVER}, task=self.task, repository="fixture",
+                                          contract="contract-1", plan="plan-1")
+
+    def tearDown(self):
+        self.task_fixture.tearDown()
+
+    def issue(self):
+        signed = self.task_fixture.sign("owner", "verification_plan", self.plan)
+        return self.issuer.issue(signed, self.build.observation, "positive")
+
+    def accept(self, receipt, obligation, db=None):
+        from forgeproof.verify.receipts import accept_fixture_receipt
+        return accept_fixture_receipt(db or self.db, receipt, obligation, trusted_verifiers=self.trust,
+                                      revoked=self.revoked, excluded_keys=self.excluded)
+
+    def count(self, obligation):
+        from forgeproof.verify.receipts import count_fixture_receipts
+        return count_fixture_receipts(self.db, obligation, trusted_verifiers=self.trust,
+                                      revoked=self.revoked, excluded_keys=self.excluded)
+
+    def test_receipt_replay_and_normal_attempt_completion(self):
+        result = self.issue()
+        self.assertEqual(result.observation.outcome, "PASS")
+        self.assertTrue(self.accept(result.receipt, result.obligation))
+        self.assertFalse(self.accept(result.receipt, result.obligation))
+        self.assertEqual(self.count(result.obligation), 1)
+        completed = self.service.complete_fake_attempt("alice", self.task, "complete", 1)
+        self.assertEqual(completed["version"], 2)
+        self.assertEqual(self.service.complete_fake_attempt("alice", self.task, "complete", 1), completed)
+        self.assertEqual(self.db.execute("SELECT status FROM candidates WHERE task=?", (self.task,)).fetchone()[0], "COMPLETED")
+        self.assertEqual(self.count(result.obligation), 1)
+        self.assertEqual(self.service.submit("alice", "submit", self.request)["task"], self.task)
+        self.assertEqual(self.task_fixture.gateway.dispatch_count, 1)
+        self.assertFalse(self.accept(result.receipt, result.obligation))
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM fixture_receipts").fetchone()[0], 1)
+
+    def test_revoked_or_forged_receipt_is_denied_without_new_row(self):
+        result = self.issue()
+        self.assertTrue(self.accept(result.receipt, result.obligation))
+        with self.assertRaises(ValueError):
+            self.accept(replace(result.receipt, signature=bytes(64)), result.obligation)
+        with self.assertRaises(ValueError):
+            self.accept(replace(result.receipt, observation=replace(result.observation, assurance="A1")), result.obligation)
+        self.revoked.add("verifier")
+        with self.assertRaises(ValueError):
+            self.accept(result.receipt, result.obligation)
+        with self.assertRaises(ValueError):
+            self.count(result.obligation)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM fixture_receipts").fetchone()[0], 1)
+        self.revoked.clear()
+        self.assertEqual(self.count(result.obligation), 1)
+
+    def test_concurrent_replay_commits_one_invocation(self):
+        import concurrent.futures
+        import threading
+        from forgeproof.storage.sqlite import open_store
+
+        result = self.issue()
+        path = Path(self.task_fixture.temp.name) / "state.db"
+        barrier = threading.Barrier(2, timeout=5)
+        def writer():
+            db = open_store(path)
+            try:
+                barrier.wait()
+                return self.accept(result.receipt, result.obligation, db=db)
+            finally:
+                db.close()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(writer) for _ in range(2)]
+            outcomes = [future.result(timeout=10) for future in futures]
+        self.assertEqual(sorted(outcomes), [False, True])
+        self.assertEqual(self.count(result.obligation), 1)
+
+    def resign_with_observation(self, receipt, **changes):
+        from dataclasses import asdict
+        from forgeproof.authority.policy import signing_bytes
+        from forgeproof.core.canonical import canonical_json
+        from forgeproof.core.records import canonical_record
+        from forgeproof.verify.receipts import _receipt_body
+
+        observed = replace(receipt.observation, **changes)
+        identity = asdict(observed)
+        identity.pop("observation_digest")
+        digest = hashlib.sha256(b"forgeproof.fixture-observation.v1\0" + canonical_json(identity)).hexdigest()
+        observed = replace(observed, observation_digest=digest)
+        envelope = {"type": "CheckReceipt", "version": 1, "body": _receipt_body(observed, receipt.signer)}
+        canonical, identity_digest = canonical_record(canonical_json(envelope))
+        return replace(receipt, canonical=canonical, digest=identity_digest, observation=observed,
+                       signature=self.private.sign(signing_bytes("check_receipt", envelope)))
+
+    def test_conflicting_invocation_and_reused_challenge_do_not_add_credit(self):
+        from forgeproof.storage.sqlite import StateConflict
+
+        result = self.issue()
+        self.assertTrue(self.accept(result.receipt, result.obligation))
+        conflicting = self.resign_with_observation(result.receipt, outcome="FAIL")
+        with self.assertRaises(StateConflict):
+            self.accept(conflicting, result.obligation)
+        reused_challenge = self.resign_with_observation(result.receipt, invocation="f" * 32)
+        with self.assertRaises(StateConflict):
+            self.accept(reused_challenge, result.obligation)
+        signed_control = self.resign_with_observation(result.receipt, kind="CONTROL", control_label="known-fix")
+        with self.assertRaises(ValueError):
+            self.accept(signed_control, result.obligation)
+        self.assertEqual(self.count(result.obligation), 1)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM fixture_receipts").fetchone()[0], 1)
+
+    def test_signed_failure_is_recorded_but_gives_no_pass_credit(self):
+        driver = DRIVER.replace(b'b"5\\n"', b'b"999\\n"')
+        self.assertNotEqual(driver, DRIVER)
+        self.issuer.drivers["positive-driver"] = driver
+        plan = {**self.plan, "criteria": [{**self.plan["criteria"][0], "description": "intentionally failing fixture",
+                                          "driver_sha256": hashlib.sha256(driver).hexdigest()}]}
+        signed = self.task_fixture.sign("owner", "verification_plan", plan)
+        result = self.issuer.issue(signed, self.build.observation, "positive")
+        self.assertEqual(result.observation.outcome, "FAIL")
+        self.assertTrue(self.accept(result.receipt, result.obligation))
+        self.assertEqual(self.count(result.obligation), 0)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM fixture_receipts").fetchone()[0], 1)

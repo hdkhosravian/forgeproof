@@ -1,7 +1,7 @@
 """Versioned local SQLite projection schema."""
 import sqlite3
 
-CURRENT_VERSION = 6
+CURRENT_VERSION = 7
 
 
 def open_store(path):
@@ -48,6 +48,11 @@ def open_store(path):
                 connection.execute("CREATE TABLE candidates (task TEXT PRIMARY KEY REFERENCES states(entity), candidate TEXT NOT NULL UNIQUE, event_sequence INTEGER NOT NULL UNIQUE REFERENCES blob_refs(event_sequence), patch TEXT NOT NULL, base TEXT NOT NULL, native_response TEXT NOT NULL)")
                 connection.execute("PRAGMA user_version = 6")
                 version = 6
+            if version == 6:
+                connection.execute("ALTER TABLE candidates ADD COLUMN status TEXT NOT NULL DEFAULT 'RUNNING' CHECK(status IN ('RUNNING','COMPLETED'))")
+                connection.execute("CREATE TABLE fixture_receipts (invocation TEXT PRIMARY KEY, challenge TEXT NOT NULL UNIQUE, task TEXT NOT NULL REFERENCES states(entity), criterion TEXT NOT NULL, digest TEXT NOT NULL UNIQUE, canonical BLOB NOT NULL, signer TEXT NOT NULL, signature BLOB NOT NULL, observation BLOB NOT NULL)")
+                connection.execute("PRAGMA user_version = 7")
+                version = 7
             if version != CURRENT_VERSION:
                 raise ValueError("unsupported schema version")
             foreign_keys = {(row[3], row[2], row[4]) for row in
@@ -81,6 +86,16 @@ def open_store(path):
             candidate_fks = {(row[3], row[2], row[4]) for row in connection.execute("PRAGMA foreign_key_list(candidates)")}
             if candidate_fks != {("task", "states", "entity"), ("event_sequence", "blob_refs", "event_sequence")}:
                 raise ValueError("invalid candidate schema")
+            receipt_fks = {(row[3], row[2], row[4]) for row in connection.execute("PRAGMA foreign_key_list(fixture_receipts)")}
+            if receipt_fks != {("task", "states", "entity")}:
+                raise ValueError("invalid receipt schema")
+            for field in ("invocation", "challenge", "digest"):
+                unique = connection.execute(
+                    "SELECT 1 FROM pragma_index_list('fixture_receipts') AS i JOIN pragma_index_info(i.name) AS c "
+                    "WHERE i.\"unique\" = 1 GROUP BY i.name HAVING count(*) = 1 AND max(c.name) = ?", (field,)
+                ).fetchone()
+                if unique is None:
+                    raise ValueError("missing receipt uniqueness constraint")
             if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise ValueError("dangling record reference")
             connection.execute("COMMIT")

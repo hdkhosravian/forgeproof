@@ -59,8 +59,23 @@ def verify_fixture_receipt(receipt, obligation, *, trusted_verifiers, revoked, e
     if type(receipt) is not SignedFixtureReceipt or type(obligation) is not FixtureObligation:
         raise ValueError("invalid fixture receipt")
     key = _verifier_key(receipt.signer, trusted_verifiers, revoked, excluded_keys)
-    open_fixture_criteria([obligation], [])
     obs = receipt.observation
+    _validate_observation(obs, obligation)
+    canonical, digest = canonical_record(receipt.canonical)
+    envelope = parse_json(canonical)
+    if (canonical != receipt.canonical or digest != receipt.digest or envelope["type"] != "CheckReceipt" or
+            envelope["body"] != _receipt_body(obs, receipt.signer) or
+            type(receipt.signature) is not bytes or len(receipt.signature) != 64):
+        raise ValueError("invalid fixture receipt identity")
+    try:
+        Ed25519PublicKey.from_public_bytes(key).verify(receipt.signature, signing_bytes("check_receipt", envelope))
+    except (InvalidSignature, TypeError, ValueError) as exc:
+        raise ValueError("invalid fixture verifier signature") from exc
+    return obs
+
+
+def _validate_observation(obs, obligation):
+    open_fixture_criteria([obligation], [])
     if type(obs) is not FixtureInvocation:
         raise ValueError("invalid fixture observation")
     identity = asdict(obs)
@@ -77,17 +92,6 @@ def verify_fixture_receipt(receipt, obligation, *, trusted_verifiers, revoked, e
              obligation.definition_digest, obligation.driver_digest, obligation.subject_digest,
              obligation.environment_digest, obligation.assurance, obligation.freshness)):
         raise ValueError("receipt observation does not match obligation")
-    canonical, digest = canonical_record(receipt.canonical)
-    envelope = parse_json(canonical)
-    if (canonical != receipt.canonical or digest != receipt.digest or envelope["type"] != "CheckReceipt" or
-            envelope["body"] != _receipt_body(obs, receipt.signer) or
-            type(receipt.signature) is not bytes or len(receipt.signature) != 64):
-        raise ValueError("invalid fixture receipt identity")
-    try:
-        Ed25519PublicKey.from_public_bytes(key).verify(receipt.signature, signing_bytes("check_receipt", envelope))
-    except (InvalidSignature, TypeError, ValueError) as exc:
-        raise ValueError("invalid fixture verifier signature") from exc
-    return obs
 
 
 class FixtureReceiptIssuer:
@@ -117,19 +121,21 @@ class FixtureReceiptIssuer:
         if not isinstance(signed_plan, SignedDocument) or type(signed_plan.signature) is not bytes:
             raise ValueError("invalid signed plan")
         snapshot = SignedDocument(parse_json(canonical_json(signed_plan.body)), signed_plan.signer, signed_plan.signature)
+        drivers = dict(self.drivers)
         obligations = compile_fixture_plan(snapshot, expected_task=self.task, expected_repository=self.repository,
                                            expected_contract=self.contract, expected_plan=self.plan,
                                            policy=self.policy, delegation=self.delegation, keys=self.keys,
-                                           owners=self.owners, controllers=self.controllers, drivers=self.drivers,
+                                           owners=self.owners, controllers=self.controllers, drivers=drivers,
                                            observation=observation, store=self.verifier.store)
         matches = [item for item in obligations if item.criterion == criterion]
         if len(matches) != 1:
             raise ValueError("criterion not approved")
         obligation = matches[0]
         driver_id = next(item["driver"] for item in snapshot.body["criteria"] if item["id"] == criterion)
-        observed = self.verifier.invoke(obligation, self.drivers[driver_id], timeout=timeout)
+        observed = self.verifier.invoke(obligation, drivers[driver_id], timeout=timeout)
         if observed.kind != "SUBJECT" or observed.outcome == "INFRASTRUCTURE_FAILURE":
             return FixtureIssueResult(obligation, observed, None)
+        _validate_observation(observed, obligation)
         if _verifier_key(self.signer, self.trusted_verifiers, self.revoked, self.excluded_keys) != key:
             raise ValueError("verifier trust changed")
         envelope = {"type": "CheckReceipt", "version": 1, "body": _receipt_body(observed, self.signer)}
@@ -145,3 +151,58 @@ class FixtureReceiptIssuer:
         verify_fixture_receipt(receipt, obligation, trusted_verifiers=self.trusted_verifiers,
                                revoked=self.revoked, excluded_keys=self.excluded_keys)
         return FixtureIssueResult(obligation, observed, receipt)
+
+
+def accept_fixture_receipt(db, receipt, obligation, *, trusted_verifiers, revoked, excluded_keys):
+    """Store one verified fixture invocation; exact replays create no additional receipt."""
+    from forgeproof.storage.sqlite import StateConflict, _require_foreign_keys
+
+    observed = verify_fixture_receipt(receipt, obligation, trusted_verifiers=trusted_verifiers,
+                                      revoked=revoked, excluded_keys=excluded_keys)
+    encoded_observation = canonical_json(asdict(observed))
+    _require_foreign_keys(db)
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        verify_fixture_receipt(receipt, obligation, trusted_verifiers=trusted_verifiers,
+                               revoked=revoked, excluded_keys=excluded_keys)
+        row = db.execute("SELECT digest, canonical, signer, signature, observation FROM fixture_receipts WHERE invocation=?",
+                         (observed.invocation,)).fetchone()
+        values = (receipt.digest, receipt.canonical, receipt.signer, receipt.signature, encoded_observation)
+        if row:
+            if row != values:
+                raise StateConflict("invocation reused with changed receipt")
+            db.execute("COMMIT")
+            return False
+        conflict = db.execute("SELECT invocation FROM fixture_receipts WHERE challenge=? OR digest=?",
+                              (observed.challenge, receipt.digest)).fetchone()
+        if conflict:
+            raise StateConflict("challenge or receipt identity already used")
+        db.execute("INSERT INTO fixture_receipts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                   (observed.invocation, observed.challenge, observed.task, observed.criterion, receipt.digest,
+                    receipt.canonical, receipt.signer, receipt.signature, encoded_observation))
+        db.execute("COMMIT")
+        return True
+    except BaseException:
+        db.execute("ROLLBACK")
+        raise
+
+
+def count_fixture_receipts(db, obligation, *, trusted_verifiers, revoked, excluded_keys):
+    """Count currently trusted matching PASS invocations in the local fixture ledger."""
+    if type(obligation) is not FixtureObligation:
+        raise ValueError("invalid fixture obligation")
+    rows = db.execute("SELECT canonical, digest, signer, signature, observation FROM fixture_receipts WHERE task=? AND criterion=? ORDER BY invocation",
+                      (obligation.task, obligation.criterion)).fetchall()
+    count = 0
+    for canonical, digest, signer, signature, raw_observation in rows:
+        _verifier_key(signer, trusted_verifiers, revoked, excluded_keys)
+        try:
+            observation = FixtureInvocation(**parse_json(raw_observation))
+            receipt = SignedFixtureReceipt(canonical, digest, signer, signature, observation)
+            observed = verify_fixture_receipt(receipt, obligation, trusted_verifiers=trusted_verifiers,
+                                              revoked=revoked, excluded_keys=excluded_keys)
+        except (ValueError, TypeError):
+            continue
+        if observed.outcome == "PASS":
+            count += 1
+    return count
