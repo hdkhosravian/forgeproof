@@ -32,6 +32,10 @@ def open_store(path):
                 version = 2
             if version != CURRENT_VERSION:
                 raise ValueError("unsupported schema version")
+            foreign_keys = {(row[3], row[2], row[4]) for row in
+                            connection.execute("PRAGMA foreign_key_list(record_refs)")}
+            if foreign_keys != {("source", "records", "digest"), ("target", "records", "digest")}:
+                raise ValueError("invalid reference schema")
             if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise ValueError("dangling record reference")
             connection.execute("COMMIT")
@@ -42,3 +46,30 @@ def open_store(path):
     except BaseException:
         connection.close()
         raise
+
+
+def put_record(connection, raw):
+    """Store a validated canonical record and return its identity."""
+    from forgeproof.core.records import canonical_record
+
+    canonical, digest = canonical_record(raw)
+    connection.execute("INSERT INTO records (digest, canonical) VALUES (?, ?)", (digest, canonical))
+    return digest
+
+
+def read_record(connection, digest):
+    """Read and revalidate a record, rejecting corrupted identity or bytes."""
+    from forgeproof.core.records import canonical_record
+
+    row = connection.execute("SELECT canonical FROM records WHERE digest = ?", (digest,)).fetchone()
+    if row is None:
+        raise KeyError(digest)
+    canonical, actual = canonical_record(row[0])
+    if actual != digest or canonical != row[0]:
+        raise ValueError("corrupt record")
+    return canonical
+
+
+def add_reference(connection, source, target):
+    """Add a reference only when both records exist in this projection."""
+    connection.execute("INSERT INTO record_refs (source, target) VALUES (?, ?)", (source, target))
