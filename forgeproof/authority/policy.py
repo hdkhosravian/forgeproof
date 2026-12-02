@@ -1,0 +1,66 @@
+"""Fixture policy authentication; trust keys come from the caller's manifest."""
+from dataclasses import dataclass
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+from forgeproof.core.canonical import canonical_json, parse_json
+
+
+@dataclass(frozen=True)
+class SignedDocument:
+    body: dict
+    signer: str
+    signature: bytes
+
+
+def signing_bytes(purpose, body):
+    if purpose not in ("delegation", "policy", "admission"):
+        raise ValueError("unsupported signature purpose")
+    return b"forgeproof.signature.v1\0" + purpose.encode("ascii") + b"\0" + canonical_json(body)
+
+
+def _verify(document, purpose, keys, allowed):
+    if document.signer not in allowed or document.signer not in keys:
+        raise ValueError("unauthorized signer")
+    try:
+        Ed25519PublicKey.from_public_bytes(keys[document.signer]).verify(
+            document.signature, signing_bytes(purpose, document.body)
+        )
+    except (InvalidSignature, TypeError) as exc:
+        raise ValueError("invalid signature") from exc
+
+
+def _check_scope(scope):
+    if type(scope) is not list or not scope or any(type(p) is not str or not p for p in scope):
+        raise ValueError("invalid scope")
+    if len(set(scope)) != len(scope):
+        raise ValueError("duplicate scope")
+
+
+def verify_policy(policy, delegation, keys, owners):
+    """Verify exact path grants; a delegated policy may only narrow its grant."""
+    body = policy.body
+    if type(body) is not dict or set(body) != {"repository", "scope", "criteria"}:
+        raise ValueError("invalid policy")
+    if type(body["repository"]) is not str or not body["repository"]:
+        raise ValueError("invalid repository")
+    _check_scope(body["scope"])
+    if (type(body["criteria"]) is not list or not body["criteria"] or
+            any(type(x) is not str or not x for x in body["criteria"])):
+        raise ValueError("invalid criteria")
+    if delegation is None:
+        _verify(policy, "policy", keys, owners)
+    else:
+        grant = delegation.body
+        if type(grant) is not dict or set(grant) != {"repository", "scope", "criteria", "delegate"}:
+            raise ValueError("invalid delegation")
+        _check_scope(grant["scope"])
+        _verify(delegation, "delegation", keys, owners)
+        if (type(grant["delegate"]) is not str or policy.signer != grant["delegate"] or
+                body["repository"] != grant["repository"] or
+                body["criteria"] != grant["criteria"] or
+                not set(body["scope"]).issubset(grant["scope"])):
+            raise ValueError("policy exceeds delegation")
+        _verify(policy, "policy", keys, {grant["delegate"]})
+    return parse_json(canonical_json(body))
