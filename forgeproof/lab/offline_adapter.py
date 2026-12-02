@@ -1,7 +1,9 @@
 """Deterministic synthetic Harness² execution adapter; no solver subprocess."""
 import csv
+import hashlib
 import os
 import re
+import tempfile
 from decimal import Decimal
 from pathlib import Path
 
@@ -16,12 +18,25 @@ _ANSWER = re.compile(r"Total: -?[0-9]+\.[0-9]{2}\n\Z", re.ASCII)
 class OfflineAdapter(DemoAdapter):
     """Use the pinned demo harness while executing only a deterministic fake."""
 
-    def __init__(self, root):
+    def __init__(self, root, fixture_inputs=None):
         super().__init__(Path(root))
+        defaults = {task: super(OfflineAdapter, self).task_files(task).joinpath("ledger.csv").read_bytes()
+                    for task in super().tasks()}
+        if fixture_inputs is not None:
+            if type(fixture_inputs) is not dict or set(fixture_inputs) != set(defaults) or any(
+                    type(value) is not bytes for value in fixture_inputs.values()):
+                raise ValueError("invalid fixture inputs")
+            defaults = dict(fixture_inputs)
         inputs = [TaskInput(task, "accounting", super(OfflineAdapter, self).task_prompt(task),
-                            {"ledger.csv": super(OfflineAdapter, self).task_files(task).joinpath("ledger.csv").read_bytes()})
-                  for task in super().tasks()]
-        self.mapping = TaskMapping(self.root / "approved-views", inputs)
+                            {"ledger.csv": defaults[task]}) for task in sorted(defaults)]
+        identity = hashlib.sha256()
+        for task in inputs:
+            for value in (task.task_id.encode(), task.prompt.encode(), task.files["ledger.csv"]):
+                identity.update(len(value).to_bytes(8, "big"))
+                identity.update(value)
+        parent = self.root / "approved-views"
+        parent.mkdir(exist_ok=True)
+        self.mapping = TaskMapping(parent / identity.hexdigest(), inputs, reuse=True)
 
     def tasks(self, split="all"):
         if hasattr(self, "mapping"):
@@ -50,8 +65,14 @@ class OfflineAdapter(DemoAdapter):
         if not _ANSWER.fullmatch(answer):
             raise ValueError("invalid fake result")
         run_dir = self.root / "executions" / run_id
-        run_dir.mkdir(parents=True, exist_ok=False)
-        (run_dir / "answer.txt").write_text(answer, encoding="ascii")
+        run_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="ascii", dir=run_dir, delete=False) as handle:
+            temporary = Path(handle.name)
+            handle.write(answer)
+        try:
+            os.replace(temporary, run_dir / "answer.txt")
+        finally:
+            temporary.unlink(missing_ok=True)
         self.execution_count += 1
         return run_dir
 
