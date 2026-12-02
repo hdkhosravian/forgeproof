@@ -104,7 +104,7 @@ class FixtureCliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue(replay['ok'])
         self.assertTrue(replay['result']['events'])
-        self.assertEqual(self.cli('--version', '0', *arguments)[0], 2)
+        self.assertEqual(self.cli('--version', '0', 'submit', '--intent', 'stale-new', '--request-json', json.dumps(request))[0], 2)
         with sqlite3.connect(self.db) as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM submissions').fetchone()[0], 1)
 
