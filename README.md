@@ -62,9 +62,10 @@ Start with the [engineering specification](docs/specification.md) for product re
 
 ## Working on Forgeproof
 
-Read [AGENTS.md](AGENTS.md) for shared engineering rules and [CLAUDE.md](CLAUDE.md) for Claude Code setup. Focused workflows live under [.claude/skills](.claude/skills). The offline Python 3.12 foundation has no provider dependencies or credentials. From the repository root, run the standard-library smoke suite and documentation check:
+Read [AGENTS.md](AGENTS.md) for shared engineering rules and [CLAUDE.md](CLAUDE.md) for Claude Code setup. Focused workflows live under [.claude/skills](.claude/skills). The offline Python 3.12 foundation requires the Python dependencies declared in `pyproject.toml` and no provider credentials. In a virtual environment, install the project, then run its test suite and documentation check from the repository root:
 
 ```sh
+python -m pip install .
 python -m unittest discover -s tests
 python3 scripts/check_docs.py
 ```

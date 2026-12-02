@@ -64,3 +64,27 @@ def verify_policy(policy, delegation, keys, owners):
             raise ValueError("policy exceeds delegation")
         _verify(policy, "policy", keys, {grant["delegate"]})
     return parse_json(canonical_json(body))
+
+
+def admit(policy, delegation, keys, owners, controllers, request, controller, sign):
+    """Admit an exact request under a policy and verify the controller's signature.
+
+    This is an offline fixture boundary, not a durable or live trust service.
+    """
+    import hashlib
+
+    approved = verify_policy(policy, delegation, keys, owners)
+    if type(request) is not dict or set(request) != {"repository", "scope", "criteria"}:
+        raise ValueError("invalid request")
+    _check_scope(request["scope"])
+    if (request["repository"] != approved["repository"] or
+            request["criteria"] != approved["criteria"] or
+            not set(request["scope"]).issubset(approved["scope"])):
+        raise ValueError("request exceeds policy")
+    if controller not in controllers or controller not in keys:
+        raise ValueError("unauthorized controller")
+    body = {"policy_digest": hashlib.sha256(signing_bytes("policy", approved)).hexdigest(),
+            "request": parse_json(canonical_json(request))}
+    document = SignedDocument(body, controller, sign(signing_bytes("admission", body)))
+    _verify(document, "admission", keys, controllers)
+    return document

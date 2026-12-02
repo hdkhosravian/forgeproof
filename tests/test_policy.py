@@ -2,7 +2,7 @@
 import unittest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from forgeproof.authority.policy import SignedDocument, signing_bytes, verify_policy
+from forgeproof.authority.policy import SignedDocument, admit, signing_bytes, verify_policy
 
 
 class PolicyTest(unittest.TestCase):
@@ -39,3 +39,25 @@ class PolicyTest(unittest.TestCase):
         altered = SignedDocument({**self.body, "criteria": ["replacement"]}, policy.signer, policy.signature)
         with self.assertRaises(ValueError):
             verify_policy(altered, None, self.keys, {"owner"})
+
+    def test_controller_admits_only_approved_request(self):
+        policy = self.signed("owner", "policy", self.body)
+        calls = []
+        def sign(data):
+            calls.append(data)
+            return self.private["controller"].sign(data)
+        admission = admit(policy, None, self.keys, {"owner"}, {"controller"},
+                          self.body, "controller", sign)
+        self.assertEqual(admission.body["request"], self.body)
+        self.assertEqual(len(calls), 1)
+        for request in ({**self.body, "scope": ["private.py"]},
+                        {**self.body, "criteria": ["replacement"]}):
+            with self.subTest(request=request), self.assertRaises(ValueError):
+                admit(policy, None, self.keys, {"owner"}, {"controller"},
+                      request, "controller", sign)
+        self.assertEqual(len(calls), 1)
+        replacement = self.signed("controller", "policy", {**self.body, "criteria": ["replacement"]})
+        with self.assertRaises(ValueError):
+            admit(replacement, None, self.keys, {"owner"}, {"controller"},
+                  replacement.body, "controller", sign)
+        self.assertEqual(len(calls), 1)
