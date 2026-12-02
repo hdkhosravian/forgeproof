@@ -1,0 +1,46 @@
+"""Credential-free local server for the pinned synthetic controller fixture only."""
+import argparse
+import os
+import signal
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from forgeproof.authority.policy import SignedDocument, signing_bytes
+from forgeproof.controller.submit import SubmitController
+from forgeproof.storage.sqlite import open_store
+from .unix import FixtureSocketServer
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--socket', required=True)
+    parser.add_argument('--db', required=True)
+    parser.add_argument('--peer-uid', type=int, default=os.geteuid())
+    args = parser.parse_args()
+    private = {name: Ed25519PrivateKey.from_private_bytes(bytes([n]) * 32)
+               for n, name in enumerate(('owner', 'controller'), 1)}
+    keys = {name: key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+            for name, key in private.items()}
+    policy_body = {'repository': 'fixture', 'scope': ['next_integer.py'], 'criteria': ['successor']}
+    policy = SignedDocument(policy_body, 'owner', private['owner'].sign(signing_bytes('policy', policy_body)))
+    db = open_store(args.db)
+    server = None
+    try:
+        controller = SubmitController(db, repositories={'fixture-owner': {'fixture'}}, policy=policy,
+            delegation=None, keys=keys, owners={'owner'}, controllers={'controller'}, controller='controller',
+            sign=private['controller'].sign, release='offline-fixture')
+        server = FixtureSocketServer(args.socket, controller, principal='fixture-owner', allowed_uid=args.peer_uid)
+        def stop(_signal, _frame):
+            raise SystemExit(0)
+        signal.signal(signal.SIGTERM, stop)
+        print('READY', flush=True)
+        while True:
+            server.serve_once()
+    finally:
+        if server is not None:
+            server.close()
+        db.close()
+
+
+if __name__ == '__main__':
+    main()
