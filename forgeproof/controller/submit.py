@@ -1,5 +1,6 @@
 """Fixture submission with transactional intent deduplication."""
 import hashlib
+import time
 import uuid
 
 from forgeproof.authority.policy import admit, verify_policy
@@ -12,11 +13,12 @@ class SubmitController:
     """The caller and grants are supplied by a trusted local boundary, not the request."""
 
     def __init__(self, connection, *, repositories, policy, delegation, keys, owners,
-                 controllers, controller, sign, release):
+                 controllers, controller, sign, release, clock=time.time):
         self.connection = connection
         self.repositories = {principal: frozenset(values) for principal, values in repositories.items()}
         self.policy, self.delegation, self.keys, self.owners = policy, delegation, keys, owners
         self.controllers, self.controller, self.sign, self.release = controllers, controller, sign, release
+        self.clock = clock
 
     def submit(self, principal, intent, request):
         if (type(principal) is not str or not principal or type(intent) is not str or not intent or
@@ -163,13 +165,23 @@ class SubmitController:
         from .history import lifecycle_action
         return lifecycle_action(self, principal, task, intent, expected_version, "cancel")
 
-    def is_epoch_current(self, principal, task, epoch, generation, now):
+    def is_epoch_current(self, principal, task, epoch, generation):
         """Check only the offline lifecycle snapshot, not an actual resource grant."""
-        if type(epoch) is not str or type(generation) is not int or type(now) is not int:
+        if type(epoch) is not str or type(generation) is not int:
             raise ValueError("invalid epoch check")
+        now = int(self.clock())
         snapshot = self.status(principal, task)
         state = snapshot["record"]["body"]
         lifecycle = state.get("lifecycle")
-        return bool(lifecycle and lifecycle["status"] == "active" and lifecycle["epoch"] == epoch and
-                    lifecycle["generation"] == generation and type(lifecycle["deadline"]) is int and
-                    now < lifecycle["deadline"])
+        from .history import deadline_seconds
+        if not lifecycle or lifecycle["status"] != "active" or lifecycle["epoch"] != epoch or lifecycle["generation"] != generation:
+            return False
+        try:
+            return now < deadline_seconds(lifecycle["deadline"])
+        except ValueError:
+            return False
+
+    def continue_epoch(self, principal, task, intent, expected_version, document):
+        """Start a new owner-authorized finite offline epoch."""
+        from .history import continue_epoch
+        return continue_epoch(self, principal, task, intent, expected_version, document)

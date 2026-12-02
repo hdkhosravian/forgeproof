@@ -15,7 +15,7 @@ class SignedDocument:
 
 
 def signing_bytes(purpose, body):
-    if purpose not in ("delegation", "policy", "admission", "amendment"):
+    if purpose not in ("delegation", "policy", "admission", "amendment", "continuation"):
         raise ValueError("unsupported signature purpose")
     return b"forgeproof.signature.v1\0" + purpose.encode("ascii") + b"\0" + canonical_json(body)
 
@@ -105,3 +105,12 @@ def verify_amendment(document, keys, owners, controllers):
     if type(document.signer) is not str or document.signer not in keys or any(keys.get(name) == keys[document.signer] for name in controllers):
         raise ValueError("controller cannot authorize amendment")
     _verify(document, "amendment", keys, owners)
+
+
+def verify_continuation(document, keys, owners, controllers):
+    """Verify a finite continuation under owner keys, separated from controller keys."""
+    if not isinstance(document, SignedDocument) or type(document.body) is not dict:
+        raise ValueError("invalid continuation")
+    if type(document.signer) is not str or document.signer not in keys or any(keys.get(name) == keys[document.signer] for name in controllers):
+        raise ValueError("controller cannot authorize continuation")
+    _verify(document, "continuation", keys, owners)
