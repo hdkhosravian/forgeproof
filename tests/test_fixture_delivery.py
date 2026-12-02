@@ -94,6 +94,17 @@ class FixtureDeliveryTest(unittest.TestCase):
             recipients={'alice': 'reviewer'})
         def publish(**changes):
             return publish_fixture_packet(self.fx.service, 'alice', self.fx.task, 'publish-1', **{**args, **changes})
+        import os
+        import subprocess
+        from pathlib import Path
+        moved = Path(self.fx.task_fixture.temp.name) / 'moved.git'
+        subprocess.run(['git', 'clone', '-q', '--bare', str(self.fx.build.repo), str(moved)], check=True)
+        env = dict(os.environ, GIT_AUTHOR_NAME='Fixture', GIT_AUTHOR_EMAIL='fixture@example.invalid',
+                   GIT_COMMITTER_NAME='Fixture', GIT_COMMITTER_EMAIL='fixture@example.invalid')
+        tree = subprocess.check_output(['git', '--git-dir', str(moved), 'rev-parse', BASE + '^{tree}']).decode().strip()
+        newer = subprocess.check_output(['git', '--git-dir', str(moved), 'commit-tree', tree, '-p', BASE, '-m', 'moved'], env=env).decode().strip()
+        subprocess.run(['git', '--git-dir', str(moved), 'update-ref', 'refs/heads/main', newer, BASE], check=True)
+        self.assertEqual(publish(repositories={'fixture': moved}), {'status': 'HOLD_TARGET'})
         self.assertEqual(publish(repositories={'fixture': self.fx.build.repo / 'missing'}), {'status': 'HOLD_TARGET'})
         self.assertEqual(publish(observation=replace(self.observation, sealed_blob='0' * 64)), {'status': 'HOLD_SUBJECT'})
         self.assertEqual(self.fx.db.execute('SELECT COUNT(*) FROM fixture_packets').fetchone()[0], 0)
