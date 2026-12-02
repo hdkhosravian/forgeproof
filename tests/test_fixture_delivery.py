@@ -212,3 +212,71 @@ class FixtureDeliveryTest(unittest.TestCase):
         finally:
             path.write_bytes(original)
             path.chmod(0o400)
+
+    def test_socket_packet_fetch_is_scoped_and_returns_exact_bytes(self):
+        import base64
+        import json
+        import os
+        import subprocess
+        import sys
+        import time
+        from pathlib import Path
+        from forgeproof.delivery.eligibility import publish_fixture_packet
+        from forgeproof.delivery.reads import read_fixture_packet, withdraw_fixture_packet
+
+        publish_fixture_packet(self.fx.service, 'alice', self.fx.task, 'socket-read',
+            recipients={'alice': 'alice'}, access_until=int(time.time()) + 3600,
+            base_bundle=(fixtures.obligation_fixtures.ROOT / 'fixtures/reference/base.bundle').read_bytes(),
+            build_record=self.build_record, trusted_builders=self.builder_trust, excluded_builder_keys=(),
+            signed_plan=self.plan, observation=self.observation, store=self.fx.build.store,
+            drivers={'positive-driver': fixtures.DRIVER}, trusted_verifiers=self.fx.trust, revoked=self.fx.revoked,
+            excluded_verifier_keys=(), repositories={'fixture': self.fx.build.repo}, clock=lambda: int(time.time()))
+        with self.assertRaises(ValueError):
+            read_fixture_packet(self.fx.db, self.fx.build.store, self.fx.task, 'alice',
+                                authorize=lambda *_: True, clock=lambda: int(time.time()), max_total=1)
+        self.assertEqual(self.fx.db.execute('SELECT COUNT(*) FROM fixture_read_grants').fetchone()[0], 0)
+        root = Path(self.fx.task_fixture.temp.name)
+        sock = root / 'read.sock'
+        def start(principal):
+            process = subprocess.Popen([sys.executable, '-m', 'forgeproof.transport.fixture_server',
+                '--socket', str(sock), '--db', str(root / 'state.db'), '--principal', principal,
+                '--fixture-store', str(self.fx.build.store.root)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.assertEqual(process.stdout.readline().strip(), 'READY')
+            return process
+        def fetch():
+            return subprocess.run([sys.executable, '-m', 'forgeproof.transport.cli', '--socket', str(sock),
+                                   'fetch', '--task', self.fx.task, '--recipient', 'alice',
+                                   '--builder-id', 'builder', '--builder-key', self.builder_trust['builder'].hex(),
+                                   '--excluded-key', self.fx.service.keys['owner'].hex(),
+                                   '--excluded-key', self.fx.service.keys['controller'].hex(),
+                                   '--excluded-key', self.fx.trust['verifier'].hex()], stdout=subprocess.PIPE, check=False)
+        server = start('mallory')
+        try:
+            self.assertNotEqual(fetch().returncode, 0)
+            self.assertEqual(self.fx.db.execute('SELECT COUNT(*) FROM fixture_read_grants').fetchone()[0], 0)
+        finally:
+            server.terminate()
+            server.communicate(timeout=5)
+        server = start('alice')
+        try:
+            result = fetch()
+            self.assertEqual(result.returncode, 0)
+            bundle = {key: base64.b64decode(value, validate=True) for key, value in json.loads(result.stdout)['result'].items()}
+            self.assertEqual(bundle['subject'], self.fx.build.store.read(self.issued.obligation.subject_digest))
+            self.assertEqual(bundle['patch'], self.fx.task_fixture.proposal)
+            from forgeproof.delivery.verify_packet import verify_fixture_bundle
+            encoded = json.loads(result.stdout)['result']
+            bad = {**encoded, 'subject': base64.b64encode(b'substituted').decode()}
+            with self.assertRaises(ValueError):
+                verify_fixture_bundle(bad, expected_task=self.fx.task, expected_recipient='alice',
+                    trusted_builders=self.builder_trust, excluded_keys=self.fx.excluded)
+            with self.assertRaises(ValueError):
+                verify_fixture_bundle(encoded, expected_task=self.fx.task, expected_recipient='alice',
+                    trusted_builders={'builder': self.fx.trust['verifier']}, excluded_keys=self.fx.excluded)
+            self.assertEqual(self.fx.db.execute('SELECT COUNT(*) FROM fixture_read_grants').fetchone()[0], 1)
+            withdraw_fixture_packet(self.fx.service, 'alice', self.fx.task, reason='withdrawn')
+            self.assertNotEqual(fetch().returncode, 0)
+            self.assertEqual(self.fx.db.execute('SELECT COUNT(*) FROM fixture_read_grants').fetchone()[0], 1)
+        finally:
+            server.terminate()
+            server.communicate(timeout=5)

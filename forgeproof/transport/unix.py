@@ -44,7 +44,7 @@ def _send(connection, document):
     connection.sendall(raw)
 
 
-def _dispatch(controller, principal, request):
+def _dispatch(controller, principal, request, packet_reader=None):
     if (type(request) is not dict or set(request) != {'version', 'op', 'params'} or
             type(request['version']) is not int or request['version'] != 1 or
             type(request['op']) is not str or type(request['params']) is not dict):
@@ -52,20 +52,26 @@ def _dispatch(controller, principal, request):
     op, params = request['op'], request['params']
     shapes = {'submit': {'intent', 'request'}, 'status': {'task'}, 'replay': {'task', 'cursor'},
               'steer': {'task', 'intent', 'expected_version', 'text'},
-              'pause': {'task', 'intent', 'expected_version'}, 'cancel': {'task', 'intent', 'expected_version'}}
+              'pause': {'task', 'intent', 'expected_version'}, 'cancel': {'task', 'intent', 'expected_version'},
+              'fetch': {'task'}}
     if op not in shapes or set(params) != shapes[op]:
         raise ValueError('unsupported operation or parameters')
+    if op == 'fetch':
+        if packet_reader is None:
+            raise ValueError('fixture packet reads unavailable')
+        return packet_reader(principal, params['task'])
     return getattr(controller, op)(principal, **params)
 
 
 class FixtureSocketServer:
     """One single-writer fixture controller; the embedding process owns its lifecycle."""
-    def __init__(self, path, controller, *, principal, allowed_uid):
+    def __init__(self, path, controller, *, principal, allowed_uid, packet_reader=None):
         if type(principal) is not str or not principal or type(allowed_uid) is not int or allowed_uid < 0:
             raise ValueError('invalid fixture identity mapping')
         self.path = Path(path).absolute()
         _directory(self.path, os.geteuid())
         self.controller, self.principal, self.allowed_uid = controller, principal, allowed_uid
+        self.packet_reader = packet_reader
         self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             self.socket.bind(str(self.path))
@@ -84,7 +90,7 @@ class FixtureSocketServer:
                 if _peer_uid(connection) != self.allowed_uid:
                     raise PermissionError('unauthorized peer')
                 request = _receive(connection)
-                result = _dispatch(self.controller, self.principal, request)
+                result = _dispatch(self.controller, self.principal, request, self.packet_reader)
                 _send(connection, {'ok': True, 'result': result})
             except (ValueError, TypeError, LookupError, PermissionError, OSError):
                 try:
