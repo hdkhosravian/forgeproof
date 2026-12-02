@@ -74,7 +74,7 @@ def assess_fixture_packet(controller, principal, task, *, build_record, trusted_
         return FixtureDecision('HOLD_EVIDENCE')
 
 
-def publish_fixture_packet(controller, principal, task, intent, *, recipients, **inputs):
+def publish_fixture_packet(controller, principal, task, intent, *, recipients, access_until, base_bundle, **inputs):
     """Publish one unwitnessed fixture packet after checks in the same DB transaction.
 
     This is not a production mailbox or a read capability. ``recipients`` is
@@ -93,13 +93,16 @@ def publish_fixture_packet(controller, principal, task, intent, *, recipients, *
             type(recipients) is not dict or type(recipients.get(principal)) is not str or not recipients[principal]):
         raise ValueError('invalid fixture recipient configuration')
     recipient = recipients[principal]
+    if (type(access_until) is not int or access_until < 0 or access_until >= 2**53 or type(base_bundle) is not bytes or
+            hashlib.sha256(base_bundle).hexdigest() != 'f6ab5bbe3b47059501cdbf3d5c0460ef0e14f7e2109b6602b957b220e26550cd'):
+        raise ValueError('invalid fixture access window or base bundle')
     db = controller.connection
     _require_foreign_keys(db)
     db.execute('BEGIN IMMEDIATE')
     try:
         controller._authorized_row(principal, task)
         fingerprint = hashlib.sha256(canonical_json({'task': task, 'principal': principal, 'intent': intent,
-            'recipient': recipient, 'build': inputs['build_record'].digest, 'plan': inputs['signed_plan'].body,
+            'recipient': recipient, 'access_until': access_until, 'base_bundle_sha256': hashlib.sha256(base_bundle).hexdigest(), 'build': inputs['build_record'].digest, 'plan': inputs['signed_plan'].body,
             'plan_signer': inputs['signed_plan'].signer, 'plan_signature': inputs['signed_plan'].signature.hex()})).hexdigest()
         previous = db.execute('SELECT principal, intent, fingerprint FROM fixture_packets WHERE task=? OR (principal=? AND intent=?)', (task, principal, intent)).fetchone()
         if previous:
@@ -128,6 +131,15 @@ def publish_fixture_packet(controller, principal, task, intent, *, recipients, *
         state = db.execute('SELECT version, record_digest FROM states WHERE entity=?', (task,)).fetchone()
         packet = hashlib.sha256(('forgeproof.fixture-packet.v1\0' + task + '\0' + intent).encode()).hexdigest()
         target = decision.target
+        if access_until <= target.observed_at:
+            db.execute('COMMIT')
+            return {'status': 'HOLD_ACCESS_WINDOW'}
+        patch_store = controller.attempt.store
+        patch = patch_store.read(decision.build['patch'])
+        store = inputs['store']
+        patch_blob = store.seal(store.stage(patch))
+        base_blob = store.seal(store.stage(base_bundle))
+        build_blob = store.seal(store.stage(inputs['build_record'].canonical))
         frontier = db.execute('SELECT revision, triaged_through FROM fixture_evidence_state WHERE task=?', (task,)).fetchone() or (0, 0)
         if frontier[0] != frontier[1]:
             db.execute('COMMIT')
@@ -140,7 +152,9 @@ def publish_fixture_packet(controller, principal, task, intent, *, recipients, *
             'obligations': [asdict(item) for item in decision.obligations], 'receipts': sorted(receipt_ids),
             'quality': 'FIXTURE_COVERED', 'limitations': ['unwitnessed fixture; not production authority'],
             'validity': {'target_status': target.status, 'target_object': target.observed,
-                         'evidence_revision': frontier[0], 'triaged_through': frontier[1]}}
+                         'evidence_revision': frontier[0], 'triaged_through': frontier[1],
+                         'access_until': access_until, 'base_bundle_blob': base_blob,
+                         'patch_blob': patch_blob, 'build_blob': build_blob}}
         manifest, _ = canonical_record(canonical_json({'type': 'DeliveryManifest', 'version': 1, 'body': body}))
         store = inputs['store']
         blob = store.seal(store.stage(manifest))

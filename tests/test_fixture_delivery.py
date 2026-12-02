@@ -77,7 +77,7 @@ class FixtureDeliveryTest(unittest.TestCase):
         self.assertEqual(self.assess().status, 'HOLD_CONTRADICTION')
         from forgeproof.delivery.eligibility import publish_fixture_packet
         result = publish_fixture_packet(self.fx.service, 'alice', self.fx.task, 'held',
-            recipients={'alice': 'reviewer'}, build_record=self.build_record, trusted_builders=self.builder_trust,
+            recipients={'alice': 'reviewer'}, access_until=5000, base_bundle=(fixtures.obligation_fixtures.ROOT / 'fixtures/reference/base.bundle').read_bytes(), build_record=self.build_record, trusted_builders=self.builder_trust,
             excluded_builder_keys=(), signed_plan=self.plan, observation=self.observation,
             store=self.fx.build.store, drivers={'positive-driver': fixtures.DRIVER}, trusted_verifiers=self.fx.trust,
             revoked=self.fx.revoked, excluded_verifier_keys=(), repositories={'fixture': self.fx.build.repo}, clock=lambda: 1234)
@@ -91,7 +91,7 @@ class FixtureDeliveryTest(unittest.TestCase):
             store=self.fx.build.store, drivers={'positive-driver': fixtures.DRIVER},
             trusted_verifiers=self.fx.trust, revoked=self.fx.revoked, excluded_verifier_keys=(),
             repositories={'fixture': self.fx.build.repo}, clock=lambda: 1234,
-            recipients={'alice': 'reviewer'})
+            recipients={'alice': 'reviewer'}, access_until=5000, base_bundle=(fixtures.obligation_fixtures.ROOT / 'fixtures/reference/base.bundle').read_bytes())
         def publish(**changes):
             return publish_fixture_packet(self.fx.service, 'alice', self.fx.task, 'publish-1', **{**args, **changes})
         import os
@@ -124,3 +124,35 @@ class FixtureDeliveryTest(unittest.TestCase):
         with self.assertRaises((LookupError, ValueError)):
             publish_fixture_packet(self.fx.service, 'mallory', self.fx.task, 'attack', **{**args, 'recipients': {'mallory': 'reviewer'}})
         self.assertEqual(self.fx.db.execute('SELECT COUNT(*) FROM fixture_packets').fetchone()[0], 1)
+
+    def test_published_bundle_reconstructs_the_tested_tree_after_shutdown(self):
+        import hashlib
+        import subprocess
+        from pathlib import Path
+        from forgeproof.core.canonical import parse_json
+        from forgeproof.delivery.eligibility import publish_fixture_packet
+        self.fx.service.complete_fake_attempt('alice', self.fx.task, 'complete', 1)
+        result = publish_fixture_packet(self.fx.service, 'alice', self.fx.task, 'bundle',
+            recipients={'alice': 'reviewer'}, access_until=5000,
+            base_bundle=(fixtures.obligation_fixtures.ROOT / 'fixtures/reference/base.bundle').read_bytes(),
+            build_record=self.build_record, trusted_builders=self.builder_trust, excluded_builder_keys=(),
+            signed_plan=self.plan, observation=self.observation, store=self.fx.build.store,
+            drivers={'positive-driver': fixtures.DRIVER}, trusted_verifiers=self.fx.trust, revoked=self.fx.revoked,
+            excluded_verifier_keys=(), repositories={'fixture': self.fx.build.repo}, clock=lambda: 1234)
+        self.assertEqual(result['status'], 'PUBLISHED_FIXTURE')
+        digest = self.fx.db.execute('SELECT manifest_blob FROM fixture_packets').fetchone()[0]
+        manifest = parse_json(self.fx.build.store.read(digest))['body']
+        validity = manifest['validity']
+        root = Path(self.fx.task_fixture.temp.name)
+        bundle = root / 'base.bundle'
+        bundle.write_bytes(self.fx.build.store.read(validity['base_bundle_blob']))
+        checkout = root / 'reconstruction'
+        subprocess.run(['git', 'clone', '-q', '-b', 'main', str(bundle), str(checkout)], check=True)
+        patch = self.fx.build.store.read(validity['patch_blob'])
+        subprocess.run(['git', '-C', str(checkout), 'apply', '--index'], input=patch, check=True)
+        tree = subprocess.check_output(['git', '-C', str(checkout), 'write-tree']).decode().strip()
+        self.assertEqual(tree, manifest['tree'])
+        source = subprocess.check_output(['git', '-C', str(checkout), 'show', tree + ':next_integer.py'])
+        artifact = self.fx.build.store.read(manifest['subject'])
+        self.assertEqual(hashlib.sha256(artifact).hexdigest(), manifest['subject'])
+        self.assertEqual(source, artifact)
