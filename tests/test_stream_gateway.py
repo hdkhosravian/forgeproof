@@ -44,3 +44,73 @@ class StreamTest(unittest.TestCase):
         for stream in invalid:
             with self.subTest(stream=stream), self.assertRaises(ValueError):
                 assemble(self.binding, stream)
+
+    def test_callback_only_after_valid_complete_stream_and_duplicate_once(self):
+        from forgeproof.gateway.stream import StreamAssembler
+
+        gateway = StreamAssembler()
+        calls = []
+        start, action, terminal = self.events
+        invalid = ((start, action), (start, action, action, terminal),
+                   (start, replace(action, payload=b'{"id":"x"}'), terminal),
+                   (start, action, replace(terminal, payload=b'{"status":"failed"}')))
+        for stream in invalid:
+            with self.assertRaises(ValueError):
+                gateway.process(self.binding, stream, lambda item: calls.append(item))
+        self.assertEqual(calls, [])
+        first = gateway.process(self.binding, self.events, lambda item: calls.append(item) or "ok")
+        self.assertEqual(gateway.process(self.binding, self.events, lambda item: calls.append(item)), first)
+        self.assertEqual(len(calls), 1)
+        changed = (start, replace(action, payload=action.payload.replace(b"hello", b"other")), terminal)
+        with self.assertRaises(ValueError):
+            gateway.process(self.binding, changed, lambda item: calls.append(item))
+        self.assertEqual(len(calls), 1)
+
+    def test_stream_error_after_terminal_has_zero_callback(self):
+        from forgeproof.gateway.stream import StreamAssembler
+
+        calls = []
+        def stream():
+            yield from self.events
+            raise RuntimeError("transport failed after terminal")
+        with self.assertRaises(RuntimeError):
+            StreamAssembler().process(self.binding, stream(), lambda item: calls.append(item))
+        self.assertEqual(calls, [])
+
+    def test_unknown_callback_outcome_is_not_retried(self):
+        from forgeproof.gateway.stream import StreamAssembler, UnknownToolEffect
+
+        gateway = StreamAssembler()
+        calls = []
+        def execute(action):
+            calls.append(action)
+            raise TimeoutError("reply lost")
+        for _ in range(2):
+            with self.assertRaises(UnknownToolEffect):
+                gateway.process(self.binding, self.events, execute)
+        self.assertEqual(len(calls), 1)
+
+    def test_simultaneous_duplicate_is_claimed_once(self):
+        import concurrent.futures
+        import threading
+        from forgeproof.gateway.stream import StreamAssembler
+
+        gateway = StreamAssembler()
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+        def execute(action):
+            calls.append(action)
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("barrier")
+            return "ok"
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(gateway.process, self.binding, self.events, execute)
+            try:
+                self.assertTrue(entered.wait(5))
+                with self.assertRaisesRegex(RuntimeError, "pending"):
+                    gateway.process(self.binding, self.events, execute)
+            finally:
+                release.set()
+            self.assertEqual(future.result(timeout=5).output, "ok")
+        self.assertEqual(len(calls), 1)

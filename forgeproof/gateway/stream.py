@@ -86,3 +86,60 @@ def assemble(binding, events):
             type(action["arguments"]["value"]) is not str or len(action["arguments"]["value"]) > 256):
         raise ValueError("invalid fixture action")
     return ValidatedAction(response_id, action["id"], tuple(ids), action["name"], action["arguments"]["value"])
+
+
+class UnknownToolEffect(RuntimeError):
+    """The callback may have acted but did not return a conclusive result."""
+
+
+@dataclass(frozen=True)
+class ActionResult:
+    action: ValidatedAction
+    output: object
+
+
+class StreamAssembler:
+    """In-process fixture claims; not a durable or live dispatch authority."""
+
+    def __init__(self):
+        import threading
+        self._lock = threading.Lock()
+        self._claims = {}
+
+    def process(self, binding, events, execute):
+        from forgeproof.core.canonical import canonical_json
+        import hashlib
+
+        result = assemble(binding, events)
+        if isinstance(result, ValidatedText):
+            return result
+        if not callable(execute):
+            raise ValueError("missing tool callback")
+        fingerprint = hashlib.sha256(canonical_json({"action_id": result.action_id, "name": result.name,
+                                                       "value": result.value, "event_ids": list(result.event_ids)})).hexdigest()
+        key = (binding, result.response_id)
+        with self._lock:
+            existing = self._claims.get(key)
+            if existing:
+                if existing[0] != fingerprint:
+                    raise ValueError("native response reused with changed action")
+                if existing[1] == "complete":
+                    return existing[2]
+                if existing[1] == "unknown":
+                    raise UnknownToolEffect("prior tool outcome is unknown")
+                raise RuntimeError("tool action is already pending")
+            self._claims[key] = (fingerprint, "pending", None)
+        try:
+            output = execute(result)
+        except Exception as exc:
+            with self._lock:
+                self._claims[key] = (fingerprint, "unknown", None)
+            raise UnknownToolEffect("tool outcome is unknown") from exc
+        except BaseException:
+            with self._lock:
+                self._claims[key] = (fingerprint, "unknown", None)
+            raise
+        finished = ActionResult(result, output)
+        with self._lock:
+            self._claims[key] = (fingerprint, "complete", finished)
+        return finished
