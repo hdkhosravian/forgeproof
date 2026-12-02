@@ -91,6 +91,17 @@ class FixtureInstallTest(unittest.TestCase):
         self.assertEqual(installer.rollback(self.config)['status'], 'removed-fixture')
         self.assertEqual(json.loads((self.config / 'tui.json').read_text()), self.initial)
 
+    def test_install_is_private_under_permissive_umask(self):
+        import os
+        previous = os.umask(0o022)
+        try:
+            installer.install(self.config, self.binary)
+            installer.inspect(self.config)
+            parent = self.config / installer.NAME / 'forgeproof/ops'
+            self.assertEqual(parent.stat().st_mode & 0o777, 0o700)
+        finally:
+            os.umask(previous)
+
     def test_atomic_publish_never_replaces_an_existing_directory(self):
         source = self.config / 'staged'
         target = self.config / 'existing'

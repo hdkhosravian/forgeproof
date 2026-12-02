@@ -119,7 +119,13 @@ def _rename_new(source, target):
 
 
 def _copy(source, target, mode):
-    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    missing = []
+    parent = target.parent
+    while not parent.exists():
+        missing.append(parent)
+        parent = parent.parent
+    for directory in reversed(missing):
+        directory.mkdir(mode=0o700)
     source_fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
     try:
         if not stat.S_ISREG(os.fstat(source_fd).st_mode):
@@ -178,14 +184,14 @@ def install(config_path, binary_path):
             hashes[str(relative)] = _hash(target)
         if hashes['bin/opencode'] != BINARY_SHA256:
             raise ValueError('installed binary checksum mismatch')
-        python = str(Path(sys.executable).resolve())
+        python = str(Path(sys.executable).absolute())
         launcher = ('#!' + python + ' -I\n' + 'import sys\nsys.path.insert(0, ' + repr(str(destination)) + ')\n' +
                     'from forgeproof.ops.fixture_install import main\nmain()\n').encode()
         _write_atomic(stage / 'bin', 'forgeproof-fixture', launcher, 0o700)
         hashes['bin/forgeproof-fixture'] = _hash(stage / 'bin/forgeproof-fixture')
         entry = [str(destination / 'plugin/tui.tsx'), {'socket': str(data_root / 'run/controller.sock'),
             'stateDir': str(data_root / 'state'), 'python': python, 'pythonpath': str(destination)}]
-        manifest = {'version': 1, 'files': hashes, 'plugin': entry, 'python': python, 'python_sha256': _hash(python)}
+        manifest = {'version': 1, 'files': hashes, 'plugin': entry, 'python': python, 'python_sha256': _hash(Path(python).resolve())}
         _write_atomic(stage, 'manifest.json', canonical_json(manifest))
         # Sync every populated directory before publishing the staged tree.
         for path in sorted((p for p in stage.rglob('*') if p.is_dir()), key=lambda p: len(p.parts), reverse=True):
@@ -212,7 +218,7 @@ def inspect(config_path, *, require_plugin=True, allow_missing=False):
             manifest['version'] != 1 or type(manifest['files']) is not dict or
             manifest['files'].get('bin/opencode') != BINARY_SHA256 or
             type(manifest['python']) is not str or not Path(manifest['python']).is_absolute() or
-            _hash(manifest['python']) != manifest['python_sha256']):
+            _hash(Path(manifest['python']).resolve()) != manifest['python_sha256']):
         raise ValueError('invalid fixture installation manifest')
     required = {'bin/opencode', 'bin/forgeproof-fixture', 'plugin/tui.tsx', 'plugin/intent.mjs',
                 'forgeproof/ops/fixture_install.py', 'forgeproof/transport/fixture_server.py',
