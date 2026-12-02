@@ -15,7 +15,7 @@ class SignedDocument:
 
 
 def signing_bytes(purpose, body):
-    if purpose not in ("delegation", "policy", "admission", "amendment", "continuation", "fixture_grant", "build_record"):
+    if purpose not in ("delegation", "policy", "admission", "amendment", "continuation", "fixture_grant", "build_record", "verification_plan"):
         raise ValueError("unsupported signature purpose")
     return b"forgeproof.signature.v1\0" + purpose.encode("ascii") + b"\0" + canonical_json(body)
 
@@ -150,3 +150,12 @@ def verify_admission(document, keys, owners, controllers):
     if any(keys.get(name) == keys[document.signer] for name in owners):
         raise ValueError("admission key overlaps owner authority")
     _verify(document, "admission", keys, controllers)
+
+
+def verify_fixture_plan(document, keys, owners, controllers):
+    """Verify fixture plan approval with an owner key distinct from controller keys."""
+    if not isinstance(document, SignedDocument) or type(document.body) is not dict:
+        raise ValueError("invalid verification plan")
+    if type(document.signer) is not str or document.signer not in keys or any(keys.get(name) == keys[document.signer] for name in controllers):
+        raise ValueError("controller cannot approve verification plan")
+    _verify(document, "verification_plan", keys, owners)
