@@ -57,7 +57,8 @@ export async function persistPending(path, session, text) {
   return record
 }
 
-export async function finishPending(path, intent) {
+export async function finishPending(path, intent, task) {
+  if (typeof task !== "string" || !/^[0-9a-f]{32}$/.test(task)) throw Error("invalid acknowledged task")
   const root = await directory(path)
   const current = await readPending(root)
   if (!current || current.intent !== intent) throw Error("pending intent changed")
@@ -74,6 +75,23 @@ export async function finishPending(path, intent) {
           JSON.stringify(validate(JSON.parse(await handle.readFile("utf8")))) !== JSON.stringify(current)) throw Error("completed intent conflict")
     } finally { await handle.close() }
   }
+  const acknowledgement = join(root, `ack-${intent}.json`)
+  const data = JSON.stringify({ intent, task, session: current.session })
+  const tempAck = join(root, `.ack-${randomUUID()}`)
+  const writer = await open(tempAck, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600)
+  try { await writer.writeFile(data); await writer.sync() } finally { await writer.close() }
+  try {
+    try {
+      await link(tempAck, acknowledgement)
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error
+      const handle = await open(acknowledgement, constants.O_RDONLY | constants.O_NOFOLLOW)
+      try {
+        const stat = await handle.stat()
+        if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o077) || stat.size > 65536 || await handle.readFile("utf8") !== data) throw Error("acknowledgement conflict")
+      } finally { await handle.close() }
+    }
+  } finally { await unlink(tempAck) }
   const dir = await open(root, constants.O_RDONLY | constants.O_DIRECTORY)
   try {
     await dir.sync()

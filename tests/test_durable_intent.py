@@ -23,7 +23,7 @@ const recovered = await readPending(dir);
 if (!rejected || JSON.stringify(first) !== JSON.stringify(recovered)) process.exit(2);
 const { link } = await import("node:fs/promises");
 await link(`${dir}/pending.json`, `${dir}/completed-${recovered.intent}.json`); // Simulate interruption after the durable link.
-await finishPending(dir, recovered.intent);
+await finishPending(dir, recovered.intent, "a".repeat(32));
 if (await readPending(dir) !== null) process.exit(3);
 process.stdout.write(JSON.stringify(first));
 '''
