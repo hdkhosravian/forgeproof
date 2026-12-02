@@ -1,0 +1,69 @@
+"""Typed command-line client for the local offline fixture controller."""
+import argparse
+import sys
+
+from forgeproof.core.canonical import canonical_json, parse_json
+from .unix import fixture_call
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--socket', required=True)
+    parser.add_argument('--version', type=int, default=1)
+    operations = parser.add_subparsers(dest='op', required=True)
+    submit = operations.add_parser('submit')
+    submit.add_argument('--intent', required=True)
+    source = submit.add_mutually_exclusive_group(required=True)
+    source.add_argument('--request-json')
+    source.add_argument('--request-stdin', action='store_true')
+    status = operations.add_parser('status')
+    status.add_argument('--task', required=True)
+    fetch = operations.add_parser('fetch')
+    fetch.add_argument('--task', required=True)
+    fetch.add_argument('--recipient', required=True)
+    fetch.add_argument('--builder-id', required=True)
+    fetch.add_argument('--builder-key', required=True)
+    fetch.add_argument('--excluded-key', action='append', required=True)
+    replay = operations.add_parser('replay')
+    replay.add_argument('--task', required=True)
+    replay.add_argument('--cursor', type=int, required=True)
+    action = operations.add_parser('action')
+    action.add_argument('--action', choices=('steer', 'cancel'), required=True)
+    args = parser.parse_args()
+    if args.op == 'submit':
+        data = sys.stdin.buffer.read(65537) if args.request_stdin else args.request_json.encode('utf-8')
+        if len(data) > 65536:
+            print('fixture request too large', file=sys.stderr)
+            return 2
+        params = {'intent': args.intent, 'request': parse_json(data)}
+    elif args.op in ('status', 'fetch'):
+        params = {'task': args.task}
+    elif args.op == 'replay':
+        params = {'task': args.task, 'cursor': args.cursor}
+    else:
+        data = sys.stdin.buffer.read(65537)
+        if len(data) > 65536:
+            print('fixture request too large', file=sys.stderr)
+            return 2
+        params = parse_json(data)
+    operation = args.action if args.op == 'action' else args.op
+    try:
+        response = fixture_call(args.socket, {'version': args.version, 'op': operation, 'params': params})
+    except (OSError, ValueError, PermissionError):
+        print('fixture controller unavailable', file=sys.stderr)
+        return 2
+    if args.op == 'fetch' and response.get('ok') is True:
+        from forgeproof.delivery.verify_packet import verify_fixture_bundle
+        try:
+            verify_fixture_bundle(response['result'], expected_task=args.task, expected_recipient=args.recipient,
+                                  trusted_builders={args.builder_id: bytes.fromhex(args.builder_key)},
+                                  excluded_keys=tuple(bytes.fromhex(value) for value in args.excluded_key))
+        except (ValueError, KeyError, TypeError):
+            print('fixture packet verification failed', file=sys.stderr)
+            return 2
+    sys.stdout.buffer.write(canonical_json(response) + b'\n')
+    return 0 if response.get('ok') is True else 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

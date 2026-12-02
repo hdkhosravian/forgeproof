@@ -1,0 +1,6 @@
+[project]
+name = "forgeproof"
+version = "0.1.0.dev0"
+requires-python = ">=3.12,<3.13"
+description = "Offline foundations for the Forgeproof controller"
+dependencies = ["cryptography==50.0.0"]

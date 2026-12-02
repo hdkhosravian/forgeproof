@@ -1,0 +1,5 @@
+# Offline policy admission fixture
+
+`forgeproof.authority.policy.admit` verifies a signed policy against separately supplied trusted public keys and an owner or owner-signed delegation, compares exact repository, path entries and criteria, and only then requests a controller signature over the policy identity and admitted request. Paths are exact strings, not directory globs or prefixes. A controller key has no authority to alter policy or criteria. Signatures use purpose-separated canonical bytes and Ed25519 from the pinned `cryptography` package ([upstream Ed25519 documentation](https://cryptography.io/en/50.0.0/hazmat/primitives/asymmetric/ed25519/)).
+
+This is an offline fixture, not a live authorization service. Caller-supplied manifest setup, delegation lifecycle, path safety, durable admission, witnessed issuance, key custody, expiry and revocation are not provided here and require their later tasks. Do not treat this function as a complete production trust boundary. Run `python -m unittest discover -s tests` after installing the dependencies declared in `pyproject.toml`.
