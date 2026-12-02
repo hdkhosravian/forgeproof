@@ -58,3 +58,48 @@ class BlobTest(unittest.TestCase):
             (store.blobs / digest).symlink_to(target)
             with self.assertRaises(OSError):
                 store.read(digest)
+
+    def test_kill_before_and_after_seal(self):
+        import select
+        import subprocess
+        import sys
+
+        program = r'''
+import sys
+from forgeproof.storage.blobs import BlobStore
+store = BlobStore(sys.argv[1])
+item = store.stage(b"kill-test-blob")
+if sys.argv[2] == "after":
+    store.seal(item)
+print(item.digest, flush=True)
+sys.stdin.read(1)
+'''
+        expected = hashlib.sha256(b"kill-test-blob").hexdigest()
+        with tempfile.TemporaryDirectory() as temp:
+            for point in ("before", "after"):
+                with self.subTest(point=point):
+                    root = Path(temp) / point
+                    process = subprocess.Popen([sys.executable, "-u", "-c", program, str(root), point],
+                                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                               stderr=subprocess.PIPE, text=True)
+                    try:
+                        ready, _, _ = select.select([process.stdout], [], [], 10)
+                        self.assertTrue(ready, "child did not reach the barrier")
+                        self.assertEqual(process.stdout.readline().strip(), expected)
+                        process.kill()
+                        self.assertEqual(process.wait(timeout=10), -9)
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+                            process.wait(timeout=10)
+                        process.stdin.close()
+                        process.stdout.close()
+                        process.stderr.close()
+                    store = BlobStore(root)
+                    if point == "before":
+                        with self.assertRaises(FileNotFoundError):
+                            store.read(expected)
+                        self.assertEqual(len(list(store.staging.iterdir())), 1)
+                    else:
+                        self.assertEqual(store.read(expected), b"kill-test-blob")
+                        self.assertEqual(list(store.staging.iterdir()), [])

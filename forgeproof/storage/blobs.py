@@ -90,6 +90,7 @@ class BlobStore:
             verified = self.read(staged.digest)
             if len(verified) != staged.length:
                 raise BlobIntegrityError("sealed blob length mismatch")
+            _sync_dir(self.blobs)
             return staged.digest
         if len(data) != staged.length or hashlib.sha256(data).hexdigest() != staged.digest:
             raise BlobIntegrityError("staged blob changed")
