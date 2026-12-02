@@ -101,3 +101,36 @@ class ObligationTest(unittest.TestCase):
             self.compile(observation=replace(self.observation, artifact_sha256="0" * 64))
         with self.assertRaises(ValueError):
             self.compile(observation=replace(self.observation, environment_digest="0" * 64))
+
+    def claim(self, obligation, **overrides):
+        from forgeproof.verify.obligations import FixtureClaim
+        values = {name: getattr(obligation, name) for name in
+                  ("task", "contract", "plan", "plan_digest", "criterion", "definition_digest",
+                   "driver_digest", "subject_digest", "environment_digest", "assurance")}
+        return FixtureClaim(**{**values, "outcome": "PASS", "invocation": "invocation-1", **overrides})
+
+    def test_unrelated_or_lower_assurance_claim_leaves_criterion_open(self):
+        from forgeproof.verify.obligations import open_fixture_criteria
+        obligations = self.compile()
+        successor, zero = obligations
+        base = self.claim(successor)
+        variants = [self.claim(successor, criterion="unrelated"), self.claim(successor, assurance="A1"),
+                    self.claim(successor, definition_digest="0" * 64), self.claim(successor, driver_digest="0" * 64),
+                    self.claim(successor, subject_digest="0" * 64), self.claim(successor, environment_digest="0" * 64),
+                    self.claim(successor, plan_digest="0" * 64), self.claim(successor, task="other"),
+                    self.claim(successor, outcome="FAIL"), self.claim(successor, criterion=zero.criterion)]
+        for claim in variants:
+            with self.subTest(claim=claim):
+                self.assertEqual(open_fixture_criteria(obligations, [claim]), ("successor", "zero"))
+        self.assertEqual(open_fixture_criteria(obligations, [replace(base, assurance=[])]), ("successor", "zero"))
+        self.assertEqual(open_fixture_criteria(obligations, [base]), ("zero",))
+        self.assertEqual(open_fixture_criteria(obligations, [base, self.claim(zero, invocation="invocation-2")]), ())
+
+    def test_duplicate_and_conflicting_invocations_do_not_add_credit(self):
+        from forgeproof.verify.obligations import open_fixture_criteria
+        obligation = replace(self.compile()[0], repetitions=2)
+        claim = self.claim(obligation)
+        self.assertEqual(open_fixture_criteria([obligation], [claim, claim]), ("successor",))
+        self.assertEqual(open_fixture_criteria([obligation], [claim, replace(claim, invocation="invocation-2")]), ())
+        conflicting = replace(claim, outcome="FAIL")
+        self.assertEqual(open_fixture_criteria([obligation], [claim, conflicting, replace(claim, invocation="invocation-2")]), ("successor",))
