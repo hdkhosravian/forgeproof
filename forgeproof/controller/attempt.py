@@ -91,7 +91,7 @@ class FakeAttempt:
             digest = put_record(db, canonical_json(record))
             sequence = compare_and_append_in_transaction(db, task, row[0], digest, "candidate:" + task)
             db.execute("INSERT INTO blob_refs VALUES (?, ?, ?)", (sequence, patch, len(self.proposal)))
-            db.execute("INSERT INTO candidates VALUES (?, ?, ?, ?, ?, ?)",
+            db.execute("INSERT INTO candidates(task, candidate, event_sequence, patch, base, native_response) VALUES (?, ?, ?, ?, ?, ?)",
                        (task, candidate["id"], sequence, patch, BASE, result.response_id))
             db.execute("COMMIT")
             return candidate
