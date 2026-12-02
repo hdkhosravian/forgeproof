@@ -53,3 +53,81 @@ class SupervisedBuildTest(unittest.TestCase):
                 session.result()
         finally:
             session.close()
+
+    def test_capture_requires_stopped_writer_and_seals_exact_bytes(self):
+        import hashlib
+        from forgeproof.build.supervised import capture_fixture_build
+        from forgeproof.storage.blobs import BlobStore
+
+        store = BlobStore(self.root / "store")
+        session = self.start(hold=True)
+        try:
+            session.wait_for_barrier()
+            with self.assertRaisesRegex(BuildFailure, "still running"):
+                capture_fixture_build(session, store)
+            self.assertEqual(list(store.blobs.iterdir()), [])
+            session.release()
+            self.assertEqual(session.wait(), 0)
+            result = session.result()
+            expected = result.artifact.read_bytes()
+            observation = capture_fixture_build(session, store)
+            self.assertEqual(observation.sealed_blob, hashlib.sha256(expected).hexdigest())
+            self.assertEqual(store.read(observation.sealed_blob), expected)
+            self.assertEqual((observation.artifact_path, observation.artifact_mode, observation.artifact_length),
+                             ("next_integer.py", "100644", len(expected)))
+            self.assertEqual(observation.patch_digest, hashlib.sha256(self.patch).hexdigest())
+            self.assertEqual(observation.base, BASE)
+            self.assertEqual(observation.recipe, "fixture-copy-v1")
+            self.assertEqual(observation.environment, self.environment)
+            self.assertEqual(observation.invocation[1:3], ("-I", "-S"))
+            self.assertEqual({name for name, _ in observation.code_digests},
+                             {"forgeproof/__init__.py", "forgeproof/build/__init__.py",
+                              "forgeproof/build/fixture_worker.py", "forgeproof/build/fixture.py",
+                              "forgeproof/build/patch.py", "forgeproof/build/tree.py"})
+            from dataclasses import asdict
+            from forgeproof.core.canonical import canonical_json
+            self.assertEqual(observation.environment_digest,
+                             hashlib.sha256(canonical_json(asdict(self.environment))).hexdigest())
+            self.assertEqual(observation.job_digest, hashlib.sha256(canonical_json(session.job)).hexdigest())
+            self.assertEqual(len(observation.materials_digest), 64)
+            self.assertEqual(capture_fixture_build(session, store), observation)
+            self.assertEqual(len(list(store.blobs.iterdir())), 1)
+        finally:
+            session.close()
+
+    def test_tampered_output_never_seals(self):
+        from forgeproof.build.supervised import capture_fixture_build
+        from forgeproof.storage.blobs import BlobStore
+
+        for index, variant in enumerate(("changed", "extra-executable", "symlink", "hardlink", "mode", "missing")):
+            with self.subTest(variant=variant):
+                store = BlobStore(self.root / f"store-{index}")
+                session = self.start()
+                try:
+                    self.assertEqual(session.wait(), 0)
+                    result = session.result()
+                    if variant == "changed":
+                        original = result.artifact.read_bytes()
+                        result.artifact.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+                    elif variant == "extra-executable":
+                        extra = result.artifact.parent / "extra"
+                        extra.write_bytes(b"#!/bin/sh\n")
+                        extra.chmod(0o755)
+                    elif variant == "symlink":
+                        result.artifact.unlink()
+                        result.artifact.symlink_to(ROOT / "fixtures/reference/README.md")
+                    elif variant == "hardlink":
+                        import os
+                        external = self.root / f"external-{index}"
+                        external.write_bytes(result.artifact.read_bytes())
+                        result.artifact.unlink()
+                        os.link(external, result.artifact)
+                    elif variant == "mode":
+                        result.artifact.chmod(0o755)
+                    else:
+                        result.artifact.unlink()
+                    with self.assertRaises(BuildFailure):
+                        capture_fixture_build(session, store)
+                    self.assertEqual(list(store.blobs.iterdir()), [])
+                finally:
+                    session.close()
