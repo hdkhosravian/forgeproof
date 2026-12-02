@@ -1,0 +1,5 @@
+# Local SQLite projection
+
+`forgeproof.storage.sqlite.open_store` creates or migrates the local v2 projection in an explicit transaction, enables foreign keys for each connection, and sets synchronous mode to FULL. A v1 fixture contains canonical records and references; v2 adds projection metadata. Opening rejects unknown versions, unversioned nonempty databases, absent reference constraints and dangling references. `put_record` validates and stores canonical records, while `read_record` rechecks identity and bytes. `add_reference` relies on SQLite foreign keys.
+
+This store is a rebuildable projection, not the independent journal or witness and not a live recovery guarantee. Filesystem durability and restore domains still require their respective qualification. SQLite transaction and connection behavior follows the [Python 3.12 sqlite3 documentation](https://docs.python.org/3.12/library/sqlite3.html); the synchronous setting follows [SQLite's pragma documentation](https://www.sqlite.org/pragma.html#pragma_synchronous). Run `python -m unittest discover -s tests -p test_storage_schema.py`.
