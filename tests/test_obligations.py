@@ -52,9 +52,9 @@ class ObligationTest(unittest.TestCase):
         self.plan = {"task": "task-1", "repository": "fixture", "base": BASE,
                      "contract": "contract-1", "plan": "plan-1", "criteria": [
                          {"id": "zero", "description": "zero case", "driver": "driver-two",
-                          "driver_sha256": hashlib.sha256(self.drivers["driver-two"]).hexdigest(), "assurance": "A2"},
+                          "driver_sha256": hashlib.sha256(self.drivers["driver-two"]).hexdigest(), "assurance": "A2", "repetitions": 1, "freshness": "fresh-invocation"},
                          {"id": "successor", "description": "successor cases", "driver": "driver-one",
-                          "driver_sha256": hashlib.sha256(self.drivers["driver-one"]).hexdigest(), "assurance": "A2"}]}
+                          "driver_sha256": hashlib.sha256(self.drivers["driver-one"]).hexdigest(), "assurance": "A2", "repetitions": 1, "freshness": "fresh-invocation"}]}
 
     def signed(self, name, purpose, body):
         return SignedDocument(body, name, self.private[name].sign(signing_bytes(purpose, body)))
@@ -106,7 +106,7 @@ class ObligationTest(unittest.TestCase):
         from forgeproof.verify.obligations import FixtureClaim
         values = {name: getattr(obligation, name) for name in
                   ("task", "contract", "plan", "plan_digest", "criterion", "definition_digest",
-                   "driver_digest", "subject_digest", "environment_digest", "assurance")}
+                   "driver_digest", "subject_digest", "environment_digest", "assurance", "freshness")}
         return FixtureClaim(**{**values, "outcome": "PASS", "invocation": "invocation-1", **overrides})
 
     def test_unrelated_or_lower_assurance_claim_leaves_criterion_open(self):
@@ -118,7 +118,8 @@ class ObligationTest(unittest.TestCase):
                     self.claim(successor, definition_digest="0" * 64), self.claim(successor, driver_digest="0" * 64),
                     self.claim(successor, subject_digest="0" * 64), self.claim(successor, environment_digest="0" * 64),
                     self.claim(successor, plan_digest="0" * 64), self.claim(successor, task="other"),
-                    self.claim(successor, outcome="FAIL"), self.claim(successor, criterion=zero.criterion)]
+                    self.claim(successor, outcome="FAIL"), self.claim(successor, freshness="stale"),
+                    self.claim(successor, criterion=zero.criterion)]
         for claim in variants:
             with self.subTest(claim=claim):
                 self.assertEqual(open_fixture_criteria(obligations, [claim]), ("successor", "zero"))
@@ -134,3 +135,13 @@ class ObligationTest(unittest.TestCase):
         self.assertEqual(open_fixture_criteria([obligation], [claim, replace(claim, invocation="invocation-2")]), ())
         conflicting = replace(claim, outcome="FAIL")
         self.assertEqual(open_fixture_criteria([obligation], [claim, conflicting, replace(claim, invocation="invocation-2")]), ("successor",))
+
+    def test_signed_run_count_and_freshness_are_retained(self):
+        rows = [{**row, "repetitions": 2} for row in self.plan["criteria"]]
+        plan = {**self.plan, "criteria": rows}
+        obligations = self.compile(self.signed("owner", "verification_plan", plan))
+        self.assertEqual({(item.repetitions, item.freshness) for item in obligations}, {(2, "fresh-invocation")})
+        for field, value in (("repetitions", 0), ("freshness", "unbounded")):
+            invalid = {**self.plan, "criteria": [{**row, field: value} for row in self.plan["criteria"]]}
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.compile(self.signed("owner", "verification_plan", invalid))

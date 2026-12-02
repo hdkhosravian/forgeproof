@@ -26,6 +26,7 @@ class FixtureObligation:
     environment_digest: str
     assurance: str = "A2"
     repetitions: int = 1
+    freshness: str = "fresh-invocation"
 
 
 def _identifier(value):
@@ -65,10 +66,12 @@ def compile_fixture_plan(plan, *, expected_task, expected_repository, expected_c
     criteria = body["criteria"]
     seen = set()
     for criterion in criteria:
-        if (type(criterion) is not dict or set(criterion) != {"id", "description", "driver", "driver_sha256", "assurance"} or
+        if (type(criterion) is not dict or set(criterion) != {"id", "description", "driver", "driver_sha256", "assurance", "repetitions", "freshness"} or
                 not _identifier(criterion["id"]) or not _identifier(criterion["driver"]) or
                 type(criterion["description"]) is not str or not criterion["description"] or
                 len(criterion["description"]) > 1000 or criterion["assurance"] != "A2" or
+                type(criterion["repetitions"]) is not int or not 1 <= criterion["repetitions"] <= 100 or
+                criterion["freshness"] != "fresh-invocation" or
                 type(criterion["driver_sha256"]) is not str or not _SHA.fullmatch(criterion["driver_sha256"])):
             raise ValueError("invalid criterion definition")
         if criterion["id"] in seen:
@@ -82,7 +85,8 @@ def compile_fixture_plan(plan, *, expected_task, expected_repository, expected_c
     plan_digest = hashlib.sha256(b"forgeproof.fixture-plan.v1\0" + canonical_json(body)).hexdigest()
     return tuple(FixtureObligation(expected_task, expected_contract, expected_plan, plan_digest, criterion["id"],
                                    hashlib.sha256(b"forgeproof.criterion.v1\0" + canonical_json(criterion)).hexdigest(),
-                                   criterion["driver_sha256"], observation.sealed_blob, environment_digest)
+                                   criterion["driver_sha256"], observation.sealed_blob, environment_digest,
+                                   repetitions=criterion["repetitions"], freshness=criterion["freshness"])
                  for criterion in sorted(criteria, key=lambda value: value["id"]))
 
 
@@ -99,6 +103,7 @@ class FixtureClaim:
     subject_digest: str
     environment_digest: str
     assurance: str
+    freshness: str
     outcome: str
     invocation: str
 
@@ -107,7 +112,7 @@ def open_fixture_criteria(obligations, claims):
     """Simulate structural coverage; this does not authenticate or accept receipts."""
     obligations = tuple(obligations)
     if any(type(item) is not FixtureObligation or type(item.repetitions) is not int or not 1 <= item.repetitions <= 100 or
-           item.assurance != "A2" or not all(_identifier(value) for value in (item.task, item.contract, item.plan, item.criterion)) or
+           item.assurance != "A2" or item.freshness != "fresh-invocation" or not all(_identifier(value) for value in (item.task, item.contract, item.plan, item.criterion)) or
            any(type(value) is not str or not _SHA.fullmatch(value) for value in
                (item.plan_digest, item.definition_digest, item.driver_digest, item.subject_digest, item.environment_digest))
            for item in obligations):
@@ -118,7 +123,7 @@ def open_fixture_criteria(obligations, claims):
     conflicts = set()
     for claim in claims:
         if (type(claim) is not FixtureClaim or not _identifier(claim.invocation) or
-                type(claim.assurance) is not str or type(claim.outcome) is not str):
+                type(claim.assurance) is not str or type(claim.freshness) is not str or type(claim.outcome) is not str):
             continue
         if claim.invocation in conflicts:
             continue
@@ -133,7 +138,8 @@ def open_fixture_criteria(obligations, claims):
     for obligation in obligations:
         accepted = 0
         for claim in unique.values():
-            if (claim.outcome == "PASS" and levels.get(claim.assurance, -1) >= levels.get(obligation.assurance, 99) and
+            if (claim.outcome == "PASS" and claim.freshness == obligation.freshness and
+                    levels.get(claim.assurance, -1) >= levels.get(obligation.assurance, 99) and
                     (claim.task, claim.contract, claim.plan, claim.plan_digest, claim.criterion,
                      claim.definition_digest, claim.driver_digest, claim.subject_digest, claim.environment_digest) ==
                     (obligation.task, obligation.contract, obligation.plan, obligation.plan_digest, obligation.criterion,
