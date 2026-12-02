@@ -1,0 +1,77 @@
+"""Fixture delivery gates use observed, independently signed inputs."""
+import unittest
+from dataclasses import replace
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from forgeproof.build.binding import sign_fixture_build
+from forgeproof.build.fixture import BASE, observe_fixture_environment
+from forgeproof.build.supervised import start_fixture_build
+from forgeproof.delivery.eligibility import assess_fixture_packet
+from forgeproof.authority.policy import SignedDocument, signing_bytes
+import test_fixture_receipts as fixtures
+
+
+class FixtureDeliveryTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        fixtures.FixtureReceiptLedgerTest.setUpClass()
+
+    @classmethod
+    def tearDownClass(cls):
+        fixtures.FixtureReceiptLedgerTest.tearDownClass()
+
+    def setUp(self):
+        self.fx = fixtures.FixtureReceiptLedgerTest('runTest')
+        self.fx.setUp()
+        self.issued = self.fx.issue()
+        self.fx.accept(self.issued.receipt, self.issued.obligation)
+        private = Ed25519PrivateKey.from_private_bytes(bytes([4]) * 32)
+        public = private.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        self.builder_trust = {'builder': public}
+        environment = observe_fixture_environment()
+        session = start_fixture_build(self.fx.build.repo, BASE, self.fx.task_fixture.proposal,
+            allowed_paths={'next_integer.py'}, expected_environment=environment, output_parent=self.fx.build.root)
+        try:
+            self.assertEqual(session.wait(), 0)
+            self.build_record = sign_fixture_build(session, self.fx.build.store,
+                repository=self.fx.build.repo, commit=BASE, patch=self.fx.task_fixture.proposal,
+                allowed_paths={'next_integer.py'}, expected_environment=environment,
+                signer='builder', sign=private.sign, trusted_builders=self.builder_trust,
+                excluded_keys=tuple(self.fx.service.keys.values()) + tuple(self.fx.trust.values()))
+            self.observation = self.fx.build.observation
+        finally:
+            session.close()
+        self.plan = self.fx.task_fixture.sign('owner', 'verification_plan', self.fx.plan)
+
+    def tearDown(self):
+        self.fx.tearDown()
+
+    def assess(self, **changes):
+        args = dict(build_record=self.build_record, trusted_builders=self.builder_trust,
+            excluded_builder_keys=(), signed_plan=self.plan, observation=self.observation,
+            store=self.fx.build.store, drivers={'positive-driver': fixtures.DRIVER},
+            trusted_verifiers=self.fx.trust, revoked=self.fx.revoked, excluded_verifier_keys=(),
+            repositories={'fixture': self.fx.build.repo}, clock=lambda: 1234)
+        args.update(changes)
+        return assess_fixture_packet(self.fx.service, 'alice', self.fx.task, **args)
+
+    def test_exact_evidence_ready_and_invalid_subject_held(self):
+        self.assertEqual(self.assess().status, 'READY_FIXTURE')
+        self.assertEqual(self.assess(observation=replace(self.observation, sealed_blob='0' * 64)).status, 'HOLD_SUBJECT')
+        self.assertEqual(self.assess(build_record=replace(self.build_record, signature=bytes(64))).status, 'HOLD_EVIDENCE')
+        self.assertEqual(self.assess(repositories={'fixture': self.fx.build.repo / 'missing'}).status, 'HOLD_TARGET')
+        self.fx.revoked.add('verifier')
+        self.assertEqual(self.assess().status, 'HOLD_EVIDENCE')
+
+    def test_independent_contradiction_holds(self):
+        from forgeproof.verify.triage import ingest_fixture_diagnostic
+        obligation = self.issued.obligation
+        evidence = self.fx.build.store.seal(self.fx.build.store.stage(b'counterexample'))
+        body = {'id': 'diagnostic-1', 'task': obligation.task, 'subject': obligation.subject_digest,
+                'criterion': obligation.criterion, 'kind': 'contradiction',
+                'definition': obligation.definition_digest, 'evidence': evidence}
+        doc = SignedDocument(body, 'verifier', self.fx.private.sign(signing_bytes('diagnostic', body)))
+        ingest_fixture_diagnostic(self.fx.service, 'alice', doc, obligation, store=self.fx.build.store,
+            trusted_verifiers=self.fx.trust, revoked=self.fx.revoked, excluded_keys=self.fx.excluded)
+        self.assertEqual(self.assess().status, 'HOLD_CONTRADICTION')
