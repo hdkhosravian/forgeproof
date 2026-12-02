@@ -154,7 +154,9 @@ def publish_fixture_packet(controller, principal, task, intent, *, recipients, a
             'validity': {'target_status': target.status, 'target_object': target.observed,
                          'evidence_revision': frontier[0], 'triaged_through': frontier[1],
                          'access_until': access_until, 'base_bundle_blob': base_blob,
-                         'patch_blob': patch_blob, 'build_blob': build_blob}}
+                         'patch_blob': patch_blob, 'build_blob': build_blob,
+                         'build_signer': inputs['build_record'].signer,
+                         'build_signature': inputs['build_record'].signature.hex()}}
         manifest, _ = canonical_record(canonical_json({'type': 'DeliveryManifest', 'version': 1, 'body': body}))
         store = inputs['store']
         blob = store.seal(store.stage(manifest))

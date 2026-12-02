@@ -140,19 +140,75 @@ class FixtureDeliveryTest(unittest.TestCase):
             drivers={'positive-driver': fixtures.DRIVER}, trusted_verifiers=self.fx.trust, revoked=self.fx.revoked,
             excluded_verifier_keys=(), repositories={'fixture': self.fx.build.repo}, clock=lambda: 1234)
         self.assertEqual(result['status'], 'PUBLISHED_FIXTURE')
-        digest = self.fx.db.execute('SELECT manifest_blob FROM fixture_packets').fetchone()[0]
-        manifest = parse_json(self.fx.build.store.read(digest))['body']
+        from forgeproof.delivery.reads import read_fixture_packet
+        packet = read_fixture_packet(self.fx.db, self.fx.build.store, self.fx.task, 'reviewer',
+                                     authorize=lambda recipient, task: True, clock=lambda: 1235)
+        manifest = parse_json(packet['manifest'])['body']
         validity = manifest['validity']
+        from forgeproof.build.binding import SignedFixtureBuildRecord, verify_fixture_build_signature
+        record = SignedFixtureBuildRecord(packet['build_record'], manifest['build'], validity['build_signer'],
+                                          bytes.fromhex(validity['build_signature']))
+        verify_fixture_build_signature(record, trusted_builders=self.builder_trust,
+                                       excluded_keys=tuple(self.fx.service.keys.values()) + tuple(self.fx.trust.values()))
         root = Path(self.fx.task_fixture.temp.name)
         bundle = root / 'base.bundle'
-        bundle.write_bytes(self.fx.build.store.read(validity['base_bundle_blob']))
+        bundle.write_bytes(packet['base_bundle'])
         checkout = root / 'reconstruction'
         subprocess.run(['git', 'clone', '-q', '-b', 'main', str(bundle), str(checkout)], check=True)
-        patch = self.fx.build.store.read(validity['patch_blob'])
+        patch = packet['patch']
         subprocess.run(['git', '-C', str(checkout), 'apply', '--index'], input=patch, check=True)
         tree = subprocess.check_output(['git', '-C', str(checkout), 'write-tree']).decode().strip()
         self.assertEqual(tree, manifest['tree'])
         source = subprocess.check_output(['git', '-C', str(checkout), 'show', tree + ':next_integer.py'])
-        artifact = self.fx.build.store.read(manifest['subject'])
+        artifact = packet['subject']
         self.assertEqual(hashlib.sha256(artifact).hexdigest(), manifest['subject'])
         self.assertEqual(source, artifact)
+
+    def test_scoped_reads_expiry_withdrawal_and_integrity(self):
+        from forgeproof.delivery.eligibility import publish_fixture_packet
+        from forgeproof.delivery.reads import read_fixture_packet, withdraw_fixture_packet
+        result = publish_fixture_packet(self.fx.service, 'alice', self.fx.task, 'read-test',
+            recipients={'alice': 'reviewer'}, access_until=5000,
+            base_bundle=(fixtures.obligation_fixtures.ROOT / 'fixtures/reference/base.bundle').read_bytes(),
+            build_record=self.build_record, trusted_builders=self.builder_trust, excluded_builder_keys=(),
+            signed_plan=self.plan, observation=self.observation, store=self.fx.build.store,
+            drivers={'positive-driver': fixtures.DRIVER}, trusted_verifiers=self.fx.trust, revoked=self.fx.revoked,
+            excluded_verifier_keys=(), repositories={'fixture': self.fx.build.repo}, clock=lambda: 1234)
+        self.assertEqual(result['status'], 'PUBLISHED_FIXTURE')
+        def read(recipient='reviewer', now=1235, allowed=True):
+            return read_fixture_packet(self.fx.db, self.fx.build.store, self.fx.task, recipient,
+                                       authorize=lambda recipient, task: allowed, clock=lambda: now)
+        for parameters in ({'recipient': 'foreign'}, {'now': 5000}, {'allowed': False}):
+            with self.subTest(parameters=parameters), self.assertRaises(LookupError):
+                read(**parameters)
+        self.assertEqual(self.fx.db.execute('SELECT COUNT(*) FROM fixture_read_grants').fetchone()[0], 0)
+        self.assertIn('subject', read())
+        self.assertEqual(self.fx.db.execute('SELECT COUNT(*) FROM fixture_read_grants').fetchone()[0], 1)
+        withdraw_fixture_packet(self.fx.service, 'alice', self.fx.task, reason='fixture withdrawal')
+        withdraw_fixture_packet(self.fx.service, 'alice', self.fx.task, reason='fixture withdrawal')
+        with self.assertRaises(LookupError):
+            read()
+        self.assertEqual(self.fx.db.execute('SELECT COUNT(*) FROM fixture_read_grants').fetchone()[0], 1)
+
+    def test_corrupt_blob_does_not_create_grant(self):
+        from forgeproof.delivery.eligibility import publish_fixture_packet
+        from forgeproof.delivery.reads import read_fixture_packet
+        publish_fixture_packet(self.fx.service, 'alice', self.fx.task, 'corrupt',
+            recipients={'alice': 'reviewer'}, access_until=5000,
+            base_bundle=(fixtures.obligation_fixtures.ROOT / 'fixtures/reference/base.bundle').read_bytes(),
+            build_record=self.build_record, trusted_builders=self.builder_trust, excluded_builder_keys=(),
+            signed_plan=self.plan, observation=self.observation, store=self.fx.build.store,
+            drivers={'positive-driver': fixtures.DRIVER}, trusted_verifiers=self.fx.trust, revoked=self.fx.revoked,
+            excluded_verifier_keys=(), repositories={'fixture': self.fx.build.repo}, clock=lambda: 1234)
+        path = self.fx.build.store.blobs / self.issued.obligation.subject_digest
+        original = path.read_bytes()
+        path.chmod(0o600)
+        try:
+            path.write_bytes(b'changed')
+            with self.assertRaises(ValueError):
+                read_fixture_packet(self.fx.db, self.fx.build.store, self.fx.task, 'reviewer',
+                                    authorize=lambda recipient, task: True, clock=lambda: 1235)
+            self.assertEqual(self.fx.db.execute('SELECT COUNT(*) FROM fixture_read_grants').fetchone()[0], 0)
+        finally:
+            path.write_bytes(original)
+            path.chmod(0o400)

@@ -1,7 +1,7 @@
 """Versioned local SQLite projection schema."""
 import sqlite3
 
-CURRENT_VERSION = 9
+CURRENT_VERSION = 10
 
 
 def open_store(path):
@@ -63,6 +63,11 @@ def open_store(path):
                 connection.execute("CREATE TABLE fixture_packets (task TEXT PRIMARY KEY REFERENCES states(entity), principal TEXT NOT NULL, intent TEXT NOT NULL, fingerprint TEXT NOT NULL, recipient TEXT NOT NULL, manifest_blob TEXT NOT NULL, event_sequence INTEGER NOT NULL UNIQUE REFERENCES events(sequence), UNIQUE(principal, intent))")
                 connection.execute("PRAGMA user_version = 9")
                 version = 9
+            if version == 9:
+                connection.execute("CREATE TABLE fixture_withdrawals (task TEXT PRIMARY KEY REFERENCES fixture_packets(task), principal TEXT NOT NULL, reason TEXT NOT NULL)")
+                connection.execute("CREATE TABLE fixture_read_grants (grant_id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES fixture_packets(task), recipient TEXT NOT NULL, granted_at INTEGER NOT NULL, manifest_blob TEXT NOT NULL)")
+                connection.execute("PRAGMA user_version = 10")
+                version = 10
             if version != CURRENT_VERSION:
                 raise ValueError("unsupported schema version")
             foreign_keys = {(row[3], row[2], row[4]) for row in
@@ -113,6 +118,10 @@ def open_store(path):
             packet_fks = {(row[3], row[2], row[4]) for row in connection.execute("PRAGMA foreign_key_list(fixture_packets)")}
             if packet_fks != {("task", "states", "entity"), ("event_sequence", "events", "sequence")}:
                 raise ValueError("invalid fixture packet schema")
+            for table in ("fixture_withdrawals", "fixture_read_grants"):
+                constraints = {(row[3], row[2], row[4]) for row in connection.execute(f"PRAGMA foreign_key_list({table})")}
+                if constraints != {("task", "fixture_packets", "task")}:
+                    raise ValueError("invalid fixture read schema")
             if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise ValueError("dangling record reference")
             connection.execute("COMMIT")
