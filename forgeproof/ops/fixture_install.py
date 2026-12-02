@@ -297,8 +297,13 @@ def rollback(config_path):
     for name in manifest['files']:
         (root / name).unlink(missing_ok=True)
     (root / 'manifest.json').unlink()
-    for path in sorted((p for p in root.rglob('*') if p.is_dir() and not p.is_symlink()),
-                       key=lambda p: len(p.parts), reverse=True):
+    created_dirs = set()
+    for name in manifest['files']:
+        parent = (root / name).parent
+        while parent != root:
+            created_dirs.add(parent)
+            parent = parent.parent
+    for path in sorted(created_dirs, key=lambda p: len(p.parts), reverse=True):
         try:
             path.rmdir()
         except OSError:

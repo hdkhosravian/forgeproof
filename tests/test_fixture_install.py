@@ -38,6 +38,8 @@ class FixtureInstallTest(unittest.TestCase):
         data.write_text('keep me')
         extra = self.config / installer.NAME / 'user-extra'
         extra.write_text('keep this too')
+        extra_directory = self.config / installer.NAME / 'user-empty-directory'
+        extra_directory.mkdir()
         current['keybinds']['unrelated'] = 'ctrl+y'
         current['plugin'].append('/other/trusted-plugin.tsx')
         (self.config / 'tui.json').write_text(json.dumps(current))
@@ -50,6 +52,7 @@ class FixtureInstallTest(unittest.TestCase):
         self.assertEqual(after['plugin'], ['/other/trusted-plugin.tsx'])
         self.assertEqual(data.read_text(), 'keep me')
         self.assertEqual(extra.read_text(), 'keep this too')
+        self.assertTrue(extra_directory.is_dir())
 
     def test_wrong_binary_and_conflicting_plugin_do_not_change_config(self):
         original = (self.config / 'tui.json').read_bytes()
