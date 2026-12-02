@@ -39,7 +39,9 @@ class FixtureBuildSession:
 
     def __init__(self, process, job, invocation, environment, code_digests):
         self.process, self.job, self.invocation, self.environment = process, job, invocation, environment
+        from forgeproof.core.canonical import canonical_json
         self.code_digests = code_digests
+        self.job_digest = hashlib.sha256(canonical_json(job)).hexdigest()
         self._result = None
 
     def wait_for_barrier(self, timeout=30):
@@ -133,7 +135,8 @@ def capture_fixture_build(session, store):
     result = session.result()  # Refuses to inspect output while the tracked writer is alive.
     if (session.process.args != session.invocation or result.environment != session.environment or
             observe_fixture_environment() != session.environment or result.recipe != "fixture-copy-v1" or
-            _builder_code_digests() != session.code_digests):
+            _builder_code_digests() != session.code_digests or
+            hashlib.sha256(canonical_json(session.job)).hexdigest() != session.job_digest):
         raise BuildFailure("builder invocation, code or environment changed")
     job = session.job
     parent = Path(job["output_parent"])
@@ -178,7 +181,7 @@ def capture_fixture_build(session, store):
         raise BuildFailure("sealed product mismatch")
     source_digest = hashlib.sha256(expected[1]).hexdigest()
     environment_digest = hashlib.sha256(canonical_json(asdict(session.environment))).hexdigest()
-    job_digest = hashlib.sha256(canonical_json(job)).hexdigest()
+    job_digest = session.job_digest
     materials = {"base": job["commit"], "base_tree": checked.base_tree, "tree": checked.final_tree,
                  "patch": checked.patch_digest, "source": source_digest,
                  "builder_code": [list(item) for item in session.code_digests]}

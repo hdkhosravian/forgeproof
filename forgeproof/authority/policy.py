@@ -15,7 +15,7 @@ class SignedDocument:
 
 
 def signing_bytes(purpose, body):
-    if purpose not in ("delegation", "policy", "admission", "amendment", "continuation", "fixture_grant"):
+    if purpose not in ("delegation", "policy", "admission", "amendment", "continuation", "fixture_grant", "build_record"):
         raise ValueError("unsupported signature purpose")
     return b"forgeproof.signature.v1\0" + purpose.encode("ascii") + b"\0" + canonical_json(body)
 
