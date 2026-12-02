@@ -34,7 +34,7 @@ def _run(repository, arguments, *, data=None, extra_env=None):
         raise PatchRejected("isolated Git operation failed") from exc
 
 
-def _apply_patch(repository, commit, patch, *, case_sensitive=True):
+def _apply_patch(repository, commit, patch, *, case_sensitive=True, capture=False):
     if type(patch) is not bytes or not patch or len(patch) > 64 * 1024 * 1024:
         raise PatchRejected("invalid patch bytes")
     base_entries = inspect_tree(repository, commit, case_sensitive=case_sensitive)
@@ -67,10 +67,22 @@ def _apply_patch(repository, commit, patch, *, case_sensitive=True):
             final_entries = inspect_tree(work, final_commit, case_sensitive=case_sensitive)
         except TreeRejected as exc:
             raise PatchRejected("unsafe final tree") from exc
+        captured = {}
+        total = 0
+        if capture:
+            for entry in final_entries:
+                if entry.mode == "040000":
+                    continue
+                data = _bounded_object(work, algorithm, "blob", entry.oid, 16 * 1024 * 1024)
+                total += len(data)
+                if total > 16 * 1024 * 1024:
+                    raise PatchRejected("fixture materialization size exceeded")
+                captured[entry.path] = (entry.mode, data)
     before = {entry.path: (entry.mode, entry.oid) for entry in base_entries if entry.mode != "040000"}
     after = {entry.path: (entry.mode, entry.oid) for entry in final_entries if entry.mode != "040000"}
     changed = tuple(sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path)))
-    return AppliedPatch(base_tree, final_tree, hashlib.sha256(patch).hexdigest(), base_entries, final_entries, changed)
+    result = AppliedPatch(base_tree, final_tree, hashlib.sha256(patch).hexdigest(), base_entries, final_entries, changed)
+    return (result, captured) if capture else result
 
 
 def apply_and_check(repository, commit, patch, *, allowed_paths, protected_paths=(), case_sensitive=True):
@@ -116,3 +128,13 @@ def apply_and_check(repository, commit, patch, *, allowed_paths, protected_paths
     if not result.changed_paths:
         raise PatchRejected("patch has no effective change")
     return result
+
+
+def capture_checked_tree(repository, commit, patch, *, allowed_paths, protected_paths=(), case_sensitive=True):
+    """Reapply an authorized patch and capture only bytes of the exact checked tree."""
+    checked = apply_and_check(repository, commit, patch, allowed_paths=allowed_paths,
+                              protected_paths=protected_paths, case_sensitive=case_sensitive)
+    reconstructed, contents = _apply_patch(repository, commit, patch, case_sensitive=case_sensitive, capture=True)
+    if reconstructed != checked:
+        raise PatchRejected("reconstructed tree differs from authorized tree")
+    return checked, contents

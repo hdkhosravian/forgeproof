@@ -124,3 +124,18 @@ class AdversarialPatchTest(unittest.TestCase):
         patch = self.patch()
         with self.assertRaises(PatchRejected):
             apply_and_check(self.repo, self.base, patch, allowed_paths={"allowed-exec", "moved.txt"})
+
+    def test_checked_capture_reconstructs_exact_approved_bytes(self):
+        from forgeproof.build.patch import capture_checked_tree
+
+        patch = (ROOT / "fixtures/reference/fake-proposal.patch").read_bytes()
+        fixture = Path(self.temp.name) / "reference.git"
+        subprocess.run(["git", "clone", "-q", "--bare", "-b", "main",
+                        str(ROOT / "fixtures/reference/base.bundle"), str(fixture)], check=True)
+        checked, contents = capture_checked_tree(fixture, BASE, patch, allowed_paths={"next_integer.py"})
+        base = subprocess.check_output(["git", "-C", str(fixture), "show", BASE + ":next_integer.py"])
+        expected = base.replace(b"Print the integer following the supplied integer.", b"Print a successor for the supplied integer.")
+        self.assertEqual(contents, {"next_integer.py": ("100644", expected)})
+        self.assertEqual(checked.changed_paths, ("next_integer.py",))
+        with self.assertRaises(PatchRejected):
+            capture_checked_tree(fixture, BASE, patch, allowed_paths={"other.py"})
