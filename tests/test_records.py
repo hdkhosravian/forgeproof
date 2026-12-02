@@ -35,3 +35,14 @@ class RecordIdentityTest(unittest.TestCase):
         for raw in examples:
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 canonical_record(raw)
+
+    def test_lease_utc_and_generation(self):
+        lease = {"type": "Lease", "version": 1, "body": {"epoch": "e", "workload": "w",
+                 "incarnation": "i", "generation": 1, "deadline": "2026-12-02T00:00:00Z"}}
+        canonical_record(json.dumps(lease).encode())
+        for field, value in (("deadline", "2026-02-30T00:00:00Z"),
+                             ("deadline", "2026-12-02T00:00:00+00:00"),
+                             ("generation", -1), ("generation", True)):
+            invalid = {**lease, "body": {**lease["body"], field: value}}
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                canonical_record(json.dumps(invalid).encode())
