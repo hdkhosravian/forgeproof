@@ -22,7 +22,7 @@ class SubmitTest(unittest.TestCase):
         signed = SignedDocument(policy, "owner", self.private["owner"].sign(signing_bytes("policy", policy)))
         self.service = SubmitController(self.db, repositories={"alice": {"fixture"}}, policy=signed,
                                         delegation=None, keys=keys, owners={"owner"}, controllers={"controller"},
-                                        controller="controller", sign=self.private["controller"].sign, release="r1")
+                                        controller="controller", sign=self.private["controller"].sign, release="r1", clock=lambda: 100)
         self.request = {"repository": "fixture", "text": "fix it", "scope": ["next_integer.py"],
                         "criteria": ["successor"], "route": "fake"}
 
@@ -90,7 +90,7 @@ class SubmitTest(unittest.TestCase):
                 service = SubmitController(db, repositories=self.service.repositories, policy=self.service.policy,
                                            delegation=None, keys=self.service.keys, owners=self.service.owners,
                                            controllers=self.service.controllers, controller="controller",
-                                           sign=self.private["controller"].sign, release="r1")
+                                           sign=self.private["controller"].sign, release="r1", clock=lambda: 100)
                 barrier.wait()
                 return service.submit("alice", "same", self.request)
             finally:
@@ -216,7 +216,7 @@ class SubmitTest(unittest.TestCase):
                 service = SubmitController(db, repositories=self.service.repositories, policy=self.service.policy,
                                            delegation=None, keys=self.service.keys, owners=self.service.owners,
                                            controllers=self.service.controllers, controller="controller",
-                                           sign=self.private["controller"].sign, release="r1")
+                                           sign=self.private["controller"].sign, release="r1", clock=lambda: 100)
                 body = {"task": task, "expected_version": 0, "expected_contract_version": 1,
                         "changes": {"criteria": [name]}}
                 document = SignedDocument(body, "owner", self.private["owner"].sign(signing_bytes("amendment", body)))
@@ -236,3 +236,91 @@ class SubmitTest(unittest.TestCase):
         snapshot = self.service.status("alice", task)
         self.assertEqual(snapshot["version"], 1)
         self.assertEqual((snapshot["record"]["body"]["contract_version"], snapshot["record"]["body"]["plan_version"]), (2, 2))
+
+    def test_cancel_is_idempotent_and_fences_pending_epoch(self):
+        result = self.service.submit("alice", "submit", self.request)
+        task, old_epoch = result["task"], result["epoch"]
+        self.assertFalse(self.service.is_epoch_current("alice", task, old_epoch, 0))
+        canceled = self.service.cancel("alice", task, "cancel", 0)
+        self.assertEqual(self.service.cancel("alice", task, "cancel", 0), canceled)
+        self.assertFalse(self.service.is_epoch_current("alice", task, old_epoch, 0))
+        with self.assertRaises(StateConflict):
+            self.service.cancel("alice", task, "other", 0)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 2)
+        self.assertEqual(self.service.status("alice", task)["record"]["body"]["lifecycle"]["status"], "canceled")
+
+    def test_pause_fences_and_foreign_cancel_is_denied(self):
+        result = self.service.submit("alice", "submit", self.request)
+        task = result["task"]
+        with self.assertRaises(LookupError):
+            self.service.cancel("mallory", task, "cancel", 0)
+        self.service.pause("alice", task, "pause", 0)
+        self.assertFalse(self.service.is_epoch_current("alice", task, result["epoch"], 0))
+        self.assertEqual(self.service.status("alice", task)["record"]["body"]["lifecycle"]["status"], "paused")
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 2)
+
+    def test_signed_continuation_fences_old_epochs(self):
+        now = [100]
+        self.service.clock = lambda: now[0]
+        submitted = self.service.submit("alice", "submit", self.request)
+        task, old = submitted["task"], submitted["epoch"]
+        def signed(body, who="owner"):
+            return SignedDocument(body, who, self.private[who].sign(signing_bytes("continuation", body)))
+        first = {"task": task, "expected_version": 0, "previous_epoch": old,
+                 "epoch": "epoch-1", "deadline": "1970-01-01T00:03:20Z", "max_actions": 2}
+        signed_first = signed(first)
+        started = self.service.continue_epoch("alice", task, "continue-1", 0, signed_first)
+        self.assertTrue(self.service.is_epoch_current("alice", task, "epoch-1", 1))
+        self.assertFalse(self.service.is_epoch_current("alice", task, old, 0))
+        paused = self.service.pause("alice", task, "pause", 1)
+        self.assertFalse(self.service.is_epoch_current("alice", task, "epoch-1", 1))
+        second = {"task": task, "expected_version": 2, "previous_epoch": "epoch-1",
+                  "epoch": "epoch-2", "deadline": "1970-01-01T00:02:30Z", "max_actions": 1}
+        self.service.continue_epoch("alice", task, "continue-2", 2, signed(second))
+        self.assertTrue(self.service.is_epoch_current("alice", task, "epoch-2", 2))
+        self.assertFalse(self.service.is_epoch_current("alice", task, "epoch-1", 1))
+        self.assertEqual(self.service.continue_epoch("alice", task, "continue-1", 0, signed_first), started)
+        now[0] = 150
+        self.assertFalse(self.service.is_epoch_current("alice", task, "epoch-2", 2))
+        self.service.cancel("alice", task, "cancel", 3)
+        self.assertFalse(self.service.is_epoch_current("alice", task, "epoch-2", 2))
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 5)
+
+    def test_continuation_rejects_bad_authority_and_bounds(self):
+        self.service.clock = lambda: 100
+        submitted = self.service.submit("alice", "submit", self.request)
+        task = submitted["task"]
+        body = {"task": task, "expected_version": 0, "previous_epoch": submitted["epoch"],
+                "epoch": "epoch-1", "deadline": "1970-01-01T00:03:20Z", "max_actions": 2}
+        def signed(value, who="owner"):
+            return SignedDocument(value, who, self.private[who].sign(signing_bytes("continuation", value)))
+        bad = (signed(body, "controller"), signed({**body, "deadline": "1970-01-01T00:01:40Z"}),
+               signed({**body, "deadline": "1970-01-01T00:03:20+00:00"}), signed({**body, "deadline": 200}),
+               signed({**body, "max_actions": 0}), signed({**body, "epoch": submitted["epoch"]}),
+               SignedDocument({**body, "deadline": "1970-01-01T00:05:00Z"}, "owner", signed(body).signature))
+        for document in bad:
+            with self.subTest(document=document), self.assertRaises(ValueError):
+                self.service.continue_epoch("alice", task, "continue", 0, document)
+        with self.assertRaises(LookupError):
+            self.service.continue_epoch("mallory", task, "continue", 0, signed(body))
+        self.assertEqual(self.service.status("alice", task)["version"], 0)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 1)
+
+    def test_expired_epoch_allows_signed_continuation_without_renewal(self):
+        now = [100]
+        self.service.clock = lambda: now[0]
+        submitted = self.service.submit("alice", "submit", self.request)
+        task = submitted["task"]
+        first = {"task": task, "expected_version": 0, "previous_epoch": submitted["epoch"],
+                 "epoch": "epoch-1", "deadline": "1970-01-01T00:01:50Z", "max_actions": 1}
+        signed = lambda body: SignedDocument(body, "owner", self.private["owner"].sign(signing_bytes("continuation", body)))
+        self.service.continue_epoch("alice", task, "one", 0, signed(first))
+        second = {"task": task, "expected_version": 1, "previous_epoch": "epoch-1",
+                  "epoch": "epoch-2", "deadline": "1970-01-01T00:02:10Z", "max_actions": 1}
+        with self.assertRaises(ValueError):
+            self.service.continue_epoch("alice", task, "two", 1, signed(second))
+        now[0] = 110
+        self.service.continue_epoch("alice", task, "two", 1, signed(second))
+        self.assertFalse(self.service.is_epoch_current("alice", task, "epoch-1", 1))
+        self.assertTrue(self.service.is_epoch_current("alice", task, "epoch-2", 2))
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 3)

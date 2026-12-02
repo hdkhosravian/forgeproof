@@ -5,12 +5,25 @@ from forgeproof.core.canonical import canonical_json, parse_json
 from forgeproof.storage.sqlite import StateConflict, compare_and_append_in_transaction, put_record, read_record
 
 
+def deadline_seconds(value):
+    """Parse the fixture's explicit second-precision UTC deadline."""
+    import re
+    from datetime import datetime, timezone
+
+    if type(value) is not str or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", value, re.ASCII):
+        raise ValueError("deadline must be an explicit UTC timestamp")
+    try:
+        return int(datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp())
+    except (ValueError, OverflowError, OSError) as exc:
+        raise ValueError("invalid deadline") from exc
+
+
 def _digest(value):
     return hashlib.sha256(canonical_json(value)).hexdigest()
 
 
 def _initial_state(controller, task, record, evidence):
-    if record["type"] == "TaskState":
+    if record["type"] in ("TaskState", "LifecycleState"):
         state = record["body"]
         if state["task"] != task:
             raise ValueError("task state mismatch")
@@ -30,6 +43,13 @@ def steer(controller, principal, task, intent, expected_version, text):
                        {"kind": "text", "text": text}, None)
 
 
+def lifecycle_action(controller, principal, task, intent, expected_version, action):
+    if action not in ("pause", "cancel"):
+        raise ValueError("unsupported lifecycle action")
+    return _transition(controller, principal, task, intent, expected_version,
+                       {"kind": action, "text": action}, None)
+
+
 def amend(controller, principal, task, intent, expected_version, document):
     """Apply an owner-signed scope or criteria amendment prospectively."""
     from forgeproof.authority.policy import SignedDocument
@@ -39,6 +59,19 @@ def amend(controller, principal, task, intent, expected_version, document):
     body = parse_json(canonical_json(document.body))
     signed = SignedDocument(body, document.signer, document.signature)
     change = {"kind": "amendment", "text": "signed amendment", "body": body,
+              "signer": signed.signer, "signature": signed.signature.hex()}
+    return _transition(controller, principal, task, intent, expected_version, change, signed)
+
+
+def continue_epoch(controller, principal, task, intent, expected_version, document):
+    """Start an owner-signed finite fixture epoch."""
+    from forgeproof.authority.policy import SignedDocument
+
+    if not isinstance(document, SignedDocument) or type(document.signature) is not bytes:
+        raise ValueError("invalid continuation")
+    body = parse_json(canonical_json(document.body))
+    signed = SignedDocument(body, document.signer, document.signature)
+    change = {"kind": "continuation", "text": "signed continuation", "body": body,
               "signer": signed.signer, "signature": signed.signature.hex()}
     return _transition(controller, principal, task, intent, expected_version, change, signed)
 
@@ -57,8 +90,9 @@ def _transition(controller, principal, task, intent, expected_version, change, a
         evidence = parse_json(controller._authorized_row(principal, task)[0])
         approved = None
         if amendment is not None:
-            from forgeproof.authority.policy import verify_amendment, verify_policy
-            verify_amendment(amendment, controller.keys, controller.owners, controller.controllers)
+            from forgeproof.authority.policy import verify_amendment, verify_continuation, verify_policy
+            verifier = verify_continuation if change["kind"] == "continuation" else verify_amendment
+            verifier(amendment, controller.keys, controller.owners, controller.controllers)
             approved = verify_policy(controller.policy, controller.delegation, controller.keys, controller.owners)
             if approved["repository"] != evidence["admission"]["body"]["request"]["repository"]:
                 raise ValueError("amendment policy repository mismatch")
@@ -78,7 +112,14 @@ def _transition(controller, principal, task, intent, expected_version, change, a
         state = _initial_state(controller, task, parse_json(read_record(db, row[1])), evidence)
         event = {"actor": principal, "kind": change["kind"], "text": change["text"],
                  "fingerprint": fingerprint}
-        if amendment is not None:
+        if change["kind"] in ("pause", "cancel"):
+            lifecycle = state.setdefault("lifecycle", {"status": "pending", "epoch": state["submission"]["epoch"],
+                                                       "generation": 0, "deadline": None,
+                                                       "max_actions": 0, "retired": []})
+            if lifecycle["status"] == "canceled" or (change["kind"] == "pause" and lifecycle["status"] == "paused"):
+                raise StateConflict("lifecycle transition already applied")
+            lifecycle["status"] = "paused" if change["kind"] == "pause" else "canceled"
+        if amendment is not None and change["kind"] == "amendment":
             body = amendment.body
             if (set(body) != {"task", "expected_version", "expected_contract_version", "changes"} or
                     body["task"] != task or type(body["expected_version"]) is not int or
@@ -101,8 +142,34 @@ def _transition(controller, principal, task, intent, expected_version, change, a
                 state["plan_version"] += 1
             event["approval"] = {"body": body, "signer": amendment.signer,
                                  "signature": amendment.signature.hex()}
+        if amendment is not None and change["kind"] == "continuation":
+            import re
+            body = amendment.body
+            lifecycle = state.setdefault("lifecycle", {"status": "pending", "epoch": state["submission"]["epoch"],
+                                                       "generation": 0, "deadline": None,
+                                                       "max_actions": 0, "retired": []})
+            now = int(controller.clock())
+            may_continue = lifecycle["status"] in ("pending", "paused", "canceled")
+            if lifecycle["status"] == "active" and lifecycle["deadline"] is not None:
+                may_continue = now >= deadline_seconds(lifecycle["deadline"])
+            if (set(body) != {"task", "expected_version", "previous_epoch", "epoch", "deadline", "max_actions"} or
+                    body["task"] != task or type(body["expected_version"]) is not int or
+                    body["expected_version"] != expected_version or
+                    body["previous_epoch"] != lifecycle["epoch"] or
+                    type(body["epoch"]) is not str or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", body["epoch"], re.ASCII) or
+                    body["epoch"] == lifecycle["epoch"] or body["epoch"] in lifecycle["retired"] or
+                    not now < deadline_seconds(body["deadline"]) <= 2**53 - 1 or
+                    type(body["max_actions"]) is not int or not 0 < body["max_actions"] <= 2**53 - 1 or
+                    not may_continue):
+                raise ValueError("invalid or expired continuation")
+            lifecycle["retired"].append(lifecycle["epoch"])
+            lifecycle.update(status="active", epoch=body["epoch"], generation=lifecycle["generation"] + 1,
+                             deadline=body["deadline"], max_actions=body["max_actions"])
+            event["approval"] = {"body": body, "signer": amendment.signer,
+                                 "signature": amendment.signature.hex()}
         state["history"].append(event)
-        raw = canonical_json({"type": "TaskState", "version": 1, "body": state})
+        record_type = "LifecycleState" if "lifecycle" in state else "TaskState"
+        raw = canonical_json({"type": record_type, "version": 1, "body": state})
         digest = put_record(db, raw)
         sequence = compare_and_append_in_transaction(db, task, expected_version, digest, op)
         db.execute("COMMIT")
