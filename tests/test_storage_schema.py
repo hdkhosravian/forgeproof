@@ -20,7 +20,7 @@ class SchemaTest(unittest.TestCase):
             for path in (fresh, legacy):
                 db = open_store(path)
                 try:
-                    self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
+                    self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 4)
                     self.assertEqual(db.execute("PRAGMA foreign_keys").fetchone()[0], 1)
                     with self.assertRaises(sqlite3.IntegrityError):
                         db.execute("INSERT INTO record_refs VALUES (?, ?)", ("missing", "also-missing"))

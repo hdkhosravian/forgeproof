@@ -1,7 +1,7 @@
 """Versioned local SQLite projection schema."""
 import sqlite3
 
-CURRENT_VERSION = 3
+CURRENT_VERSION = 4
 
 
 def open_store(path):
@@ -35,6 +35,10 @@ def open_store(path):
                 connection.execute("CREATE TABLE events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, entity TEXT NOT NULL REFERENCES states(entity), expected_version INTEGER NOT NULL, version INTEGER NOT NULL, record_digest TEXT NOT NULL REFERENCES records(digest), operation_key TEXT NOT NULL UNIQUE)")
                 connection.execute("PRAGMA user_version = 3")
                 version = 3
+            if version == 3:
+                connection.execute("CREATE TABLE submissions (principal TEXT NOT NULL, intent TEXT NOT NULL, fingerprint TEXT NOT NULL, task_id TEXT NOT NULL REFERENCES states(entity), response BLOB NOT NULL, evidence BLOB NOT NULL, PRIMARY KEY(principal, intent))")
+                connection.execute("PRAGMA user_version = 4")
+                version = 4
             if version != CURRENT_VERSION:
                 raise ValueError("unsupported schema version")
             foreign_keys = {(row[3], row[2], row[4]) for row in
@@ -52,6 +56,9 @@ def open_store(path):
             ).fetchone()
             if unique_key is None:
                 raise ValueError("missing operation key constraint")
+            submission_fks = {(row[3], row[2], row[4]) for row in connection.execute("PRAGMA foreign_key_list(submissions)")}
+            if submission_fks != {("task_id", "states", "entity")}:
+                raise ValueError("invalid submission schema")
             if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise ValueError("dangling record reference")
             connection.execute("COMMIT")

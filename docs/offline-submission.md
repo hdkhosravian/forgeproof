@@ -1,0 +1,5 @@
+# Offline submission fixture
+
+`forgeproof.controller.submit.SubmitController.submit` accepts a caller identity supplied by its trusted in-process boundary, an intent key and a request. It checks the configured caller/repository grant, signed policy and fake route, then signs an admission binding the caller, intent, task, epoch, release, route and request text. The initial typed submission record, state, event, scoped intent, original response and signed evidence commit in one SQLite transaction. Exact retries return the stored response; reusing the key with changed content conflicts. Distinct keys create distinct tasks. Tests run with `python -m unittest discover -s tests -p test_submit.py`.
+
+This is an offline fixture entry point. The caller argument is trusted input and is not an authenticated socket peer; the local projection is not a rollback-resistant authority journal. A submitted fixture record is not an independently owner-signed complete TaskSpec, and this entry point does not qualify a real repository, live route, execution or delivery. Those boundaries remain subject to later tasks and gates.

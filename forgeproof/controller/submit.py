@@ -1,0 +1,87 @@
+"""Fixture submission with transactional intent deduplication."""
+import hashlib
+import uuid
+
+from forgeproof.authority.policy import admit, verify_policy
+from forgeproof.core.canonical import canonical_json, parse_json
+from forgeproof.core.routes import resolve_binding
+from forgeproof.storage.sqlite import StateConflict, initialize_state, put_record
+
+
+class SubmitController:
+    """The caller and grants are supplied by a trusted local boundary, not the request."""
+
+    def __init__(self, connection, *, repositories, policy, delegation, keys, owners,
+                 controllers, controller, sign, release):
+        self.connection = connection
+        self.repositories = {principal: frozenset(values) for principal, values in repositories.items()}
+        self.policy, self.delegation, self.keys, self.owners = policy, delegation, keys, owners
+        self.controllers, self.controller, self.sign, self.release = controllers, controller, sign, release
+
+    def submit(self, principal, intent, request):
+        if (type(principal) is not str or not principal or type(intent) is not str or not intent or
+                type(request) is not dict or set(request) != {"repository", "text", "scope", "criteria", "route"}):
+            raise ValueError("invalid submission")
+        # Snapshot mutable inputs before any admission or storage decision.
+        request = parse_json(canonical_json(request))
+        if (type(request["repository"]) is not str or type(request["text"]) is not str or not request["text"] or
+                request["repository"] not in self.repositories.get(principal, frozenset())):
+            raise ValueError("repository not authorized")
+        approved = verify_policy(self.policy, self.delegation, self.keys, self.owners)
+        if (request["repository"] != approved["repository"] or request["criteria"] != approved["criteria"] or
+                type(request["scope"]) is not list or not request["scope"] or
+                any(type(path) is not str for path in request["scope"]) or
+                len(set(request["scope"])) != len(request["scope"]) or
+                not set(request["scope"]).issubset(approved["scope"])):
+            raise ValueError("request exceeds approved policy")
+        # Reject unqualified routes before allocating an intent or signing anything.
+        resolve_binding("pending", "pending", self.release, "solver", {"solver": request["route"]})
+        payload = {"principal": principal, "request": request,
+                   "policy": approved, "policy_signer": self.policy.signer,
+                   "policy_signature": self.policy.signature.hex(), "release": self.release}
+        fingerprint = hashlib.sha256(b"forgeproof.submit.v1\0" + canonical_json(payload)).hexdigest()
+        connection = self.connection
+        if connection.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
+            raise ValueError("foreign keys disabled")
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            row = connection.execute("SELECT fingerprint, response FROM submissions WHERE principal=? AND intent=?",
+                                     (principal, intent)).fetchone()
+            if row:
+                if row[0] != fingerprint:
+                    raise StateConflict("intent reused with changed request")
+                connection.execute("COMMIT")
+                return parse_json(row[1])
+            task = uuid.uuid4().hex
+            epoch = uuid.uuid4().hex
+            binding = resolve_binding(task, epoch, self.release, "solver", {"solver": request["route"]})
+            scope_request = {name: request[name] for name in ("repository", "scope", "criteria")}
+            context = {"principal": principal, "intent": intent, "task": task, "epoch": epoch,
+                       "release": self.release, "route": binding.route, "text": request["text"]}
+            admission = admit(self.policy, self.delegation, self.keys, self.owners, self.controllers,
+                              scope_request, self.controller, self.sign, context=context)
+            body = {"task": task, "principal": principal, "repository": request["repository"],
+                    "text": request["text"], "epoch": epoch, "release": self.release,
+                    "route": binding.route, "policy_digest": admission.body["policy_digest"],
+                    "controller_signature": admission.signature.hex()}
+            digest = put_record(connection, canonical_json({"type": "SubmittedTask", "version": 1, "body": body}))
+            initialize_state(connection, task, digest)
+            op = hashlib.sha256(canonical_json({"principal": principal, "intent": intent})).hexdigest()
+            connection.execute("INSERT INTO events(entity, expected_version, version, record_digest, operation_key) VALUES (?, -1, 0, ?, ?)",
+                               (task, digest, "submit:" + op))
+            response = {"task": task, "epoch": epoch, "release": self.release, "route": binding.route}
+            def envelope(document):
+                if document is None:
+                    return None
+                return {"body": document.body, "signer": document.signer,
+                        "signature": document.signature.hex()}
+            evidence = {"policy": envelope(self.policy), "delegation": envelope(self.delegation),
+                        "admission": envelope(admission)}
+            connection.execute("INSERT INTO submissions VALUES (?, ?, ?, ?, ?, ?)",
+                               (principal, intent, fingerprint, task, canonical_json(response),
+                                canonical_json(evidence)))
+            connection.execute("COMMIT")
+            return response
+        except BaseException:
+            connection.execute("ROLLBACK")
+            raise
