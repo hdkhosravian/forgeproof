@@ -61,3 +61,12 @@ class PolicyTest(unittest.TestCase):
             admit(replacement, None, self.keys, {"owner"}, {"controller"},
                   replacement.body, "controller", sign)
         self.assertEqual(len(calls), 1)
+
+    def test_controller_cannot_alias_owner_key(self):
+        policy = self.signed("owner", "policy", self.body)
+        aliased = {**self.keys, "controller": self.keys["owner"]}
+        calls = []
+        with self.assertRaises(ValueError):
+            admit(policy, None, aliased, {"owner"}, {"controller"}, self.body,
+                  "controller", lambda data: calls.append(data))
+        self.assertEqual(calls, [])

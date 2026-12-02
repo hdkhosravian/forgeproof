@@ -73,6 +73,12 @@ def admit(policy, delegation, keys, owners, controllers, request, controller, si
     """
     import hashlib
 
+    if controller not in controllers or controller not in keys:
+        raise ValueError("unauthorized controller")
+    owner_keys = {keys[name] for name in owners if name in keys}
+    if keys[controller] in owner_keys or (policy.signer in keys and
+                                          keys[policy.signer] == keys[controller]):
+        raise ValueError("controller key overlaps policy authority")
     approved = verify_policy(policy, delegation, keys, owners)
     if type(request) is not dict or set(request) != {"repository", "scope", "criteria"}:
         raise ValueError("invalid request")
@@ -81,8 +87,6 @@ def admit(policy, delegation, keys, owners, controllers, request, controller, si
             request["criteria"] != approved["criteria"] or
             not set(request["scope"]).issubset(approved["scope"])):
         raise ValueError("request exceeds policy")
-    if controller not in controllers or controller not in keys:
-        raise ValueError("unauthorized controller")
     body = {"policy_digest": hashlib.sha256(signing_bytes("policy", approved)).hexdigest(),
             "request": parse_json(canonical_json(request))}
     document = SignedDocument(body, controller, sign(signing_bytes("admission", body)))
