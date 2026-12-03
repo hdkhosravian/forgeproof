@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Forgeproof — Agent Operations &amp; Communication Console</title>
+  <meta name="description" content="Inspect trust-separated Forgeproof agents, live inter-agent conversations, handoffs, and active engineering tasks." />
+  <meta property="og:title" content="Forgeproof — Agent Operations &amp; Communication Console" />
+  <meta property="og:description" content="Inspect trust-separated Forgeproof agents, live inter-agent conversations, handoffs, and active engineering tasks." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar" role="banner">
+    <div class="topbar-left">
+      <a href="/" class="brand" aria-label="Forgeproof Home">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-name">Forgeproof</span>
+      </a>
+      <span class="crumb-sep" aria-hidden="true">/</span>
+      <span class="crumb-page">Agent Operations</span>
+      <span class="meta-dot" aria-hidden="true">·</span>
+      <span class="runtime-port mono" id="port-readout">Port 47319</span>
+    </div>
+
+    <div class="topbar-controls">
+      <label class="sr-only" for="scenario-select">Active workflow scenario</label>
+      <select id="scenario-select" class="select-input" aria-label="Active workflow scenario"></select>
+
+      <button type="button" id="btn-play" class="btn" aria-pressed="false">
+        <span class="stream-indicator" id="stream-dot" aria-hidden="true"></span>
+        <span id="btn-play-label">Stream Live</span>
+      </button>
+
+      <button type="button" id="btn-step" class="btn">Step Next</button>
+
+      <button type="button" id="btn-open-dispatch" class="btn btn-primary">Dispatch Task</button>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <aside class="sidebar" aria-label="Agent roster and live activity">
+      <div class="panel-header">
+        <div>
+          <h1 class="panel-title">Agents &amp; Activity</h1>
+          <p class="panel-sub mono" id="roster-summary">8 agents · Epoch 1</p>
+        </div>
+        <button type="button" id="btn-all-agents" class="link-btn" hidden>Show all</button>
+      </div>
+
+      <nav class="agent-roster" id="agent-roster" aria-label="Filter by agent"></nav>
+    </aside>
+
+    <main class="main-canvas" id="main-content">
+      <section class="panel topology-panel" aria-labelledby="topology-heading">
+        <div class="panel-header topology-header">
+          <div class="scenario-meta">
+            <div class="scenario-title-row">
+              <span class="task-code mono" id="scenario-task-id">TSK-4108</span>
+              <h2 id="topology-heading" class="panel-title">Verified Feature Delivery</h2>
+            </div>
+            <p class="panel-sub" id="scenario-summary">Loading multi-agent topology...</p>
+          </div>
+
+          <div class="playback-strip">
+            <span class="step-counter mono" id="step-counter">Step 0 / 0</span>
+            <div class="btn-group" role="group" aria-label="Timeline controls">
+              <button type="button" id="btn-prev" class="btn btn-sm">Prev</button>
+              <button type="button" id="btn-reset" class="btn btn-sm">Reset</button>
+              <button type="button" id="btn-reveal-all" class="btn btn-sm">All Steps</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="graph-stage">
+          <svg id="agent-graph" class="agent-graph" viewBox="0 0 1040 326" role="img" aria-label="Interactive Forgeproof inter-agent communication diagram"></svg>
+        </div>
+
+        <div class="live-exchange-bar" id="live-exchange-bar" aria-live="polite">
+          <div class="live-exchange-meta">
+            <span class="live-exchange-label">Active Exchange</span>
+            <span class="meta-dot" aria-hidden="true">·</span>
+            <span class="live-exchange-route" id="live-route">—</span>
+            <span class="meta-dot" aria-hidden="true">·</span>
+            <span class="mono live-exchange-channel" id="live-channel">—</span>
+          </div>
+          <p class="live-exchange-utterance" id="live-utterance">Waiting for agent conversation...</p>
+        </div>
+      </section>
+
+      <div class="bottom-grid">
+        <section class="panel feed-panel" aria-labelledby="feed-heading">
+          <div class="panel-header feed-header">
+            <div>
+              <h2 id="feed-heading" class="panel-title">Inter-Agent Conversation</h2>
+              <p class="panel-sub" id="feed-filter-caption">Showing all visible agent exchanges</p>
+            </div>
+            <span class="mono feed-count" id="feed-count">0 messages</span>
+          </div>
+
+          <div class="feed-toolbar">
+            <div class="tab-bar" role="tablist" aria-label="Filter messages by category" id="category-tabs">
+              <button type="button" role="tab" class="tab-btn active" data-category="all" aria-selected="true">All</button>
+              <button type="button" role="tab" class="tab-btn" data-category="handoff" aria-selected="false">Handoffs</button>
+              <button type="button" role="tab" class="tab-btn" data-category="verification" aria-selected="false">Verifications</button>
+              <button type="button" role="tab" class="tab-btn" data-category="block" aria-selected="false">Blocks &amp; Holds</button>
+              <button type="button" role="tab" class="tab-btn" data-category="directive" aria-selected="false">Directives</button>
+            </div>
+
+            <div class="search-wrap">
+              <label class="sr-only" for="message-search">Search conversations</label>
+              <input
+                type="search"
+                id="message-search"
+                class="search-input"
+                placeholder="Filter messages..."
+                autocomplete="off"
+              />
+            </div>
+          </div>
+
+          <div class="message-feed" id="message-feed" role="list"></div>
+        </section>
+
+        <section class="panel inspector-panel" aria-labelledby="inspector-heading">
+          <div class="panel-header">
+            <div>
+              <h2 id="inspector-heading" class="panel-title">Exchange Inspector</h2>
+              <p class="panel-sub" id="inspector-sub">Select any message or agent to inspect authority checks</p>
+            </div>
+          </div>
+
+          <div class="inspector-body" id="inspector-body">
+            <div class="inspector-empty">Select a conversation entry to inspect its signed envelope and trust boundary.</div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <div class="modal-backdrop" id="dispatch-modal" hidden>
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="dispatch-title">
+      <div class="modal-header">
+        <div>
+          <h2 id="dispatch-title" class="panel-title">Dispatch Task to Agent Network</h2>
+          <p class="panel-sub">Submit a task from Owner and watch the agents plan, build, verify, and deliver it.</p>
+        </div>
+        <button type="button" id="btn-close-dispatch" class="btn btn-sm" aria-label="Close modal">Close</button>
+      </div>
+
+      <form id="dispatch-form" class="modal-form">
+        <div class="form-field">
+          <label for="task-title-input" class="field-label">Task Title</label>
+          <input
+            id="task-title-input"
+            name="title"
+            type="text"
+            required
+            maxlength="80"
+            class="text-input"
+            placeholder="e.g., Enforce strict Ed25519 witness checkpoint verification"
+          />
+        </div>
+
+        <div class="form-field">
+          <label for="task-goal-input" class="field-label">Verification Goal (optional)</label>
+          <textarea
+            id="task-goal-input"
+            name="goal"
+            rows="3"
+            maxlength="220"
+            class="text-input"
+            placeholder="Describe what the independent verifier must confirm before Mailbox delivery."
+          ></textarea>
+        </div>
+
+        <div class="form-error" id="dispatch-error" role="alert" hidden></div>
+
+        <div class="modal-actions">
+          <button type="button" id="btn-cancel-dispatch" class="btn">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="btn-submit-dispatch">Submit &amp; Stream Agents</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
