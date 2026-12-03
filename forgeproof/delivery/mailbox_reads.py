@@ -1,0 +1,125 @@
+"""Journal-fenced packet read grants with independent access windows (T046)."""
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass
+from typing import Callable
+
+from forgeproof.authority.journal import AuthorityJournal
+from forgeproof.authority.projection import AuthorityProjection
+from forgeproof.storage.blobs import BlobStore
+
+
+class PacketReadDeniedError(PermissionError):
+    """Packet is unavailable, expired, withdrawn, revoked, or outside caller ACL."""
+
+
+@dataclass(frozen=True)
+class FencedPacketRead:
+    dispatch_id: str
+    task: str
+    packet_id: str
+    recipient: str
+    manifest_bytes: bytes
+    dispatched_seq: int
+
+
+class FencedMailboxReader:
+    """Evaluates live ACL, trust, withdrawal, and independent access window at read time."""
+
+    def __init__(
+        self,
+        journal: AuthorityJournal,
+        projection: AuthorityProjection,
+        blob_store: BlobStore,
+        *,
+        clock: Callable[[], float],
+        acl_check: Callable[[str, str], bool],
+    ):
+        self.journal = journal
+        self.projection = projection
+        self.blob_store = blob_store
+        self.clock = clock
+        self.acl_check = acl_check
+
+    def read_packet(
+        self,
+        *,
+        task: str,
+        recipient: str,
+        operation_key: str | None = None,
+        before_bytes_hook: Callable[[str], None] | None = None,
+        require_fresh_target: bool = False,
+        target_observation_status: str | None = None,
+    ) -> FencedPacketRead:
+        """Authorize against current policy and persist READ_DISPATCHED before releasing bytes."""
+        if type(task) is not str or not task or type(recipient) is not str or not recipient:
+            raise ValueError("invalid task or recipient")
+
+        self.projection.replay()
+        row = self.projection.conn.execute(
+            """SELECT packet_id, recipient, manifest_blob, access_until_s, withdrawn
+               FROM auth_mailbox_packets WHERE task=?""",
+            (task,),
+        ).fetchone()
+        if row is None:
+            raise PacketReadDeniedError("packet unavailable")
+        packet_id, allowed_recipient, manifest_blob, access_until_s, withdrawn = row
+        if allowed_recipient != recipient:
+            raise PacketReadDeniedError("recipient mismatch")
+        if withdrawn:
+            raise PacketReadDeniedError("packet withdrawn")
+        if self.projection.is_revoked("principal", recipient) or self.projection.is_revoked("task", task):
+            raise PacketReadDeniedError("authority revoked")
+        contract = self.projection.get_contract(task)
+        if contract is not None and self.projection.is_revoked("release", contract["release"]):
+            raise PacketReadDeniedError("release revoked")
+        if self.acl_check(recipient, task) is not True:
+            raise PacketReadDeniedError("source ACL denied")
+        if require_fresh_target and target_observation_status != "MATCHED_AT_OBSERVATION":
+            raise PacketReadDeniedError(
+                f"fresh-target retrieval blocked: target status={target_observation_status or 'UNKNOWN'}"
+            )
+
+        now = float(self.clock())
+        # Independent packet access window: survives execution epoch expiry until access_until_s.
+        if now < 0 or now >= int(access_until_s):
+            raise PacketReadDeniedError("packet access window expired")
+
+        # Verify manifest bytes exist and match digest before recording grant.
+        manifest_bytes = self.blob_store.read(manifest_blob)
+
+        dispatch_id = uuid.uuid4().hex
+        op_key = operation_key or f"read-dispatch:{task}:{packet_id}:{dispatch_id}"
+        entry = self.journal.append(
+            "READ_DISPATCHED",
+            task,
+            op_key,
+            {
+                "dispatch_id": dispatch_id,
+                "packet_id": packet_id,
+                "recipient": recipient,
+                "manifest_blob": manifest_blob,
+            },
+            payload_digests=(manifest_blob,),
+        )
+        self.projection.replay()
+
+        if before_bytes_hook is not None:
+            before_bytes_hook(dispatch_id)
+
+        self.journal.append(
+            "READ_COMPLETED",
+            task,
+            f"read-complete:{dispatch_id}",
+            {"dispatch_id": dispatch_id, "packet_id": packet_id, "recipient": recipient},
+        )
+        self.projection.replay()
+        return FencedPacketRead(
+            dispatch_id=dispatch_id,
+            task=task,
+            packet_id=packet_id,
+            recipient=recipient,
+            manifest_bytes=manifest_bytes,
+            dispatched_seq=entry.sequence,
+        )

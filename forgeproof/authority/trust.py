@@ -1,0 +1,207 @@
+"""Trust custodian key enrollment, disjoint role custody, and interval revocation (T049)."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from forgeproof.core.canonical import canonical_json
+from .crypto import VerifyFn, ed25519_verify
+from .journal import AuthorityJournal
+from .projection import AuthorityProjection
+
+TRUST_ROLES = frozenset({"owner", "controller", "workload", "builder", "verifier", "custodian"})
+
+
+class TrustCustodyError(PermissionError):
+    """Key enrollment, role separation, witness interval, or signature check failed."""
+
+
+@dataclass(frozen=True)
+class EnrolledKey:
+    key_id: str
+    role: str
+    public_key: bytes
+    enrolled_seq: int
+    revoked_seq: int | None
+    compromised_at_seq: int | None
+
+
+@dataclass(frozen=True)
+class WitnessedReceipt:
+    receipt_id: str
+    signer_key_id: str
+    body: dict
+    signature: bytes
+    witnessed_seq: int | None
+    supplied_trust_root: bytes | None = None
+
+
+class TrustCustodian:
+    """Manages independently installed, role-separated keys and interval revocation policy."""
+
+    def __init__(
+        self,
+        journal: AuthorityJournal,
+        projection: AuthorityProjection,
+        *,
+        verify_fn: VerifyFn = ed25519_verify,
+    ):
+        self.journal = journal
+        self.projection = projection
+        self.verify_fn = verify_fn
+
+    def enroll_key(
+        self,
+        *,
+        custodian_id: str,
+        key_id: str,
+        role: str,
+        public_key: bytes,
+        operation_key: str,
+    ) -> EnrolledKey:
+        """Enroll a key under an explicit role, enforcing pairwise disjointness across roles."""
+        if (
+            type(custodian_id) is not str
+            or not custodian_id
+            or type(key_id) is not str
+            or not key_id
+            or role not in TRUST_ROLES
+            or type(public_key) is not bytes
+            or len(public_key) != 32
+        ):
+            raise ValueError("invalid key enrollment parameters")
+
+        self.projection.replay()
+        pub_hex = public_key.hex()
+        existing = self.projection.conn.execute(
+            "SELECT key_id, role FROM auth_trust_keys WHERE public_key_hex=? OR key_id=?",
+            (pub_hex, key_id),
+        ).fetchone()
+        if existing is not None:
+            if existing[0] == key_id and existing[1] == role:
+                row = self.projection.conn.execute(
+                    "SELECT enrolled_seq, revoked_seq, compromised_at_seq FROM auth_trust_keys WHERE key_id=?",
+                    (key_id,),
+                ).fetchone()
+                return EnrolledKey(key_id, role, public_key, row[0], row[1], row[2])
+            raise TrustCustodyError(
+                f"key material or key_id '{key_id}' conflicts with existing role '{existing[1]}'"
+            )
+
+        # Prevent self-enrollment of a verifier/builder claiming custodian authority.
+        if custodian_id == key_id and role != "custodian":
+            raise TrustCustodyError("self-approval of non-custodian key denied")
+
+        entry = self.journal.append(
+            "TRUST_KEY_ENROLLED",
+            key_id,
+            operation_key,
+            {
+                "custodian_id": custodian_id,
+                "key_id": key_id,
+                "role": role,
+                "public_key_hex": pub_hex,
+            },
+        )
+        self.projection.replay()
+        return EnrolledKey(key_id, role, public_key, entry.sequence, None, None)
+
+    def revoke_key(
+        self,
+        *,
+        custodian_id: str,
+        key_id: str,
+        compromised_at_seq: int,
+        reason: str,
+        operation_key: str,
+    ) -> int:
+        """Record interval-scoped key revocation in the authority journal."""
+        if (
+            type(custodian_id) is not str
+            or not custodian_id
+            or type(key_id) is not str
+            or not key_id
+            or type(compromised_at_seq) is not int
+            or compromised_at_seq < 0
+            or type(reason) is not str
+            or not reason
+        ):
+            raise ValueError("invalid key revocation parameters")
+        self.projection.replay()
+        row = self.projection.conn.execute(
+            "SELECT role FROM auth_trust_keys WHERE key_id=?", (key_id,)
+        ).fetchone()
+        if row is None:
+            raise LookupError(f"unknown key '{key_id}'")
+        entry = self.journal.append(
+            "TRUST_KEY_REVOKED",
+            key_id,
+            operation_key,
+            {
+                "custodian_id": custodian_id,
+                "key_id": key_id,
+                "compromised_at_seq": compromised_at_seq,
+                "reason": reason,
+            },
+        )
+        self.projection.replay()
+        return entry.sequence
+
+    def get_key(self, key_id: str) -> EnrolledKey | None:
+        self.projection.replay()
+        row = self.projection.conn.execute(
+            """SELECT key_id, role, public_key_hex, enrolled_seq, revoked_seq, compromised_at_seq
+               FROM auth_trust_keys WHERE key_id=?""",
+            (key_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return EnrolledKey(
+            key_id=row[0],
+            role=row[1],
+            public_key=bytes.fromhex(row[2]),
+            enrolled_seq=int(row[3]),
+            revoked_seq=int(row[4]) if row[4] is not None else None,
+            compromised_at_seq=int(row[5]) if row[5] is not None else None,
+        )
+
+    def verify_receipt(
+        self,
+        receipt: WitnessedReceipt,
+        *,
+        expected_role: str = "verifier",
+        require_current_unrevoked: bool = False,
+        reject_self_approval_of: str | None = None,
+    ) -> EnrolledKey:
+        """Verify receipt signature, role scope, and witnessed interval policy (AT-C01)."""
+        if receipt.supplied_trust_root is not None:
+            raise TrustCustodyError("packet-supplied trust root rejected")
+        if expected_role not in TRUST_ROLES:
+            raise ValueError("invalid expected_role")
+        if reject_self_approval_of is not None and receipt.signer_key_id == reject_self_approval_of:
+            raise TrustCustodyError("self-approval rejected")
+
+        key = self.get_key(receipt.signer_key_id)
+        if key is None or key.role != expected_role:
+            raise TrustCustodyError(f"signer '{receipt.signer_key_id}' not enrolled for role '{expected_role}'")
+
+        message = b"forgeproof.receipt.v1\x00" + canonical_json(receipt.body)
+        try:
+            self.verify_fn(key.public_key, receipt.signature, message)
+        except Exception as exc:
+            raise TrustCustodyError(f"signature verification failed: {exc}") from exc
+
+        if require_current_unrevoked and key.revoked_seq is not None:
+            raise TrustCustodyError(f"key '{key.key_id}' is currently revoked")
+
+        if key.revoked_seq is not None:
+            # Interval policy: a compromised key may only validate genuinely witnessed
+            # records committed strictly BEFORE compromised_at_seq and AFTER enrollment.
+            if receipt.witnessed_seq is None:
+                raise TrustCustodyError("unwitnessed backdated receipt rejected under revoked key")
+            if receipt.witnessed_seq < key.enrolled_seq:
+                raise TrustCustodyError("receipt witnessed before key enrollment")
+            if key.compromised_at_seq is not None and receipt.witnessed_seq >= key.compromised_at_seq:
+                raise TrustCustodyError(
+                    f"receipt witnessed at seq {receipt.witnessed_seq} >= compromise seq {key.compromised_at_seq}"
+                )
+        return key

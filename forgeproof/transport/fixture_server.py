@@ -3,8 +3,7 @@ import argparse
 import os
 import signal
 
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from forgeproof.authority.crypto import ed25519_public_key_from_private, ed25519_sign
 from forgeproof.authority.policy import SignedDocument, signing_bytes
 from forgeproof.controller.submit import SubmitController
 from forgeproof.storage.sqlite import open_store
@@ -20,12 +19,10 @@ def main():
     parser.add_argument('--fixture-store')
     parser.add_argument('--fake-attempt', action='store_true')
     args = parser.parse_args()
-    private = {name: Ed25519PrivateKey.from_private_bytes(bytes([n]) * 32)
-               for n, name in enumerate(('owner', 'controller'), 1)}
-    keys = {name: key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-            for name, key in private.items()}
+    private = {name: bytes([n]) * 32 for n, name in enumerate(('owner', 'controller'), 1)}
+    keys = {name: ed25519_public_key_from_private(seed) for name, seed in private.items()}
     policy_body = {'repository': 'fixture', 'scope': ['next_integer.py'], 'criteria': ['successor']}
-    policy = SignedDocument(policy_body, 'owner', private['owner'].sign(signing_bytes('policy', policy_body)))
+    policy = SignedDocument(policy_body, 'owner', ed25519_sign(private['owner'], signing_bytes('policy', policy_body)))
     db = open_store(args.db)
     server = None
     try:
@@ -40,12 +37,12 @@ def main():
             from forgeproof.storage.blobs import BlobStore
             grant_body = {'repository': 'fixture', 'base': BASE, 'ref': 'refs/heads/main', 'target': 'linux-x86_64',
                           'read_scope': ['next_integer.py'], 'write_scope': ['next_integer.py']}
-            grant = SignedDocument(grant_body, 'owner', private['owner'].sign(signing_bytes('fixture_grant', grant_body)))
+            grant = SignedDocument(grant_body, 'owner', ed25519_sign(private['owner'], signing_bytes('fixture_grant', grant_body)))
             patch = (Path(__file__).resolve().parents[2] / 'fixtures/reference/fake-proposal.patch').read_bytes()
             attempt = FakeAttempt(BlobStore(args.fixture_store), FakeGateway(), patch)
         controller = SubmitController(db, repositories={args.principal: {'fixture'}}, policy=policy,
             delegation=None, keys=keys, owners={'owner'}, controllers={'controller'}, controller='controller',
-            sign=private['controller'].sign, release='offline-fixture', fixture_grant=grant, attempt=attempt)
+            sign=lambda msg: ed25519_sign(private['controller'], msg), release='offline-fixture', fixture_grant=grant, attempt=attempt)
         packet_reader = None
         if args.fixture_store:
             import base64

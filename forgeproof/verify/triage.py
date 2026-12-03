@@ -1,8 +1,7 @@
 """Local, unwitnessed diagnostic triage for the synthetic fixture."""
 import hashlib
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from forgeproof.authority.crypto import ed25519_verify
 from forgeproof.authority.policy import SignedDocument, signing_bytes
 from forgeproof.controller.history import _initial_state
 from forgeproof.core.canonical import canonical_json, parse_json
@@ -32,8 +31,8 @@ def _verify(document, obligation, store, trust, revoked, excluded):
         raise ValueError('diagnostic identity mismatch')
     key = _verifier_key(document.signer, trust, revoked, excluded)
     try:
-        Ed25519PublicKey.from_public_bytes(key).verify(document.signature, signing_bytes('diagnostic', body))
-    except (InvalidSignature, TypeError, ValueError) as exc:
+        ed25519_verify(key, document.signature, signing_bytes('diagnostic', body))
+    except (TypeError, ValueError) as exc:
         raise ValueError('invalid diagnostic signature') from exc
     store.read(body['subject'])
     store.read(body['evidence'])

@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""Operator CLI for Forgeproof Ed25519 keygen, gate sign-offs, live HTTP qualification, and packaging checks."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from forgeproof.authority.crypto import (
+    ed25519_backend_name,
+    ed25519_generate_keypair,
+    ed25519_public_key_from_private,
+)
+from forgeproof.authority.journal import AuthorityJournal
+from forgeproof.authority.projection import AuthorityProjection
+from forgeproof.authority.signoffs import (
+    SIGNOFF_GATES,
+    GateSignoffLedger,
+    canonical_gate_body,
+    digest_artifacts,
+    sign_gate_body,
+)
+from forgeproof.authority.trust import TrustCustodian
+from forgeproof.gateway.http_adapters import (
+    AnthropicMessagesAdapter,
+    OpenAICompatibleAdapter,
+    qualify_live_http_profile,
+)
+from forgeproof.gateway.profiles import RouteProfile
+from forgeproof.ops.packaging import PackageManifest
+from forgeproof.ops.runners import run_os_packaging_harness
+from forgeproof.storage.blobs import BlobStore
+
+
+def _cmd_keygen(_args: argparse.Namespace) -> int:
+    sk, pk = ed25519_generate_keypair()
+    print(
+        json.dumps(
+            {
+                "backend": ed25519_backend_name(),
+                "private_key_hex": sk.hex(),
+                "public_key_hex": pk.hex(),
+            },
+            sort_keys=True,
+        )
+    )
+    return 0
+
+
+def _cmd_signoff(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir)
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    blobs = BlobStore(state_dir / "blobs")
+    journal = AuthorityJournal(state_dir / "journal.jsonl", state_dir / "witness.json", blobs)
+    proj = AuthorityProjection(state_dir / "projection.sqlite3", journal)
+    try:
+        trust = TrustCustodian(journal, proj)
+        ledger = GateSignoffLedger(journal, trust)
+        artifacts = {Path(p).name: Path(p).read_bytes() for p in args.artifact}
+        art_digest = digest_artifacts(artifacts)
+        sk = bytes.fromhex(args.private_key_hex)
+        pk = ed25519_public_key_from_private(sk)
+        if trust.get_key(args.signer_key_id) is None:
+            trust.enroll_key(
+                custodian_id=args.custodian_id,
+                key_id=args.signer_key_id,
+                role=args.role,
+                public_key=pk,
+                operation_key=f"enroll:{args.signer_key_id}",
+            )
+        body = canonical_gate_body(
+            gate_id=args.gate_id,
+            subject_id=args.subject_id,
+            artifact_digest=art_digest,
+            author_or_challenger_id=args.author_id,
+            decision=args.decision,
+            metadata={"artifacts": sorted(artifacts.keys())},
+        )
+        sig = sign_gate_body(sk, body)
+        rec = ledger.record_signoff(
+            gate_id=args.gate_id,
+            subject_id=args.subject_id,
+            artifact_digest=art_digest,
+            signer_key_id=args.signer_key_id,
+            expected_role=args.role,
+            author_or_challenger_id=args.author_id,
+            decision=args.decision,
+            signature=sig,
+            metadata={"artifacts": sorted(artifacts.keys())},
+            operation_key=f"signoff:{args.gate_id}:{args.subject_id}:{art_digest[:12]}",
+        )
+        print(
+            json.dumps(
+                {
+                    "status": "RECORDED",
+                    "gate_id": rec.gate_id,
+                    "subject_id": rec.subject_id,
+                    "artifact_digest": rec.artifact_digest,
+                    "signer_key_id": rec.signer_key_id,
+                    "journal_sequence": rec.journal_sequence,
+                    "backend": ed25519_backend_name(),
+                },
+                sort_keys=True,
+            )
+        )
+        return 0
+    finally:
+        proj.close()
+
+
+def _cmd_qualify_http(args: argparse.Namespace) -> int:
+    profile = RouteProfile(
+        profile_id=args.profile_id,
+        adapter_version="http-v1",
+        endpoint=args.endpoint,
+        auth_ref=f"env:{args.api_key_env}",
+        credential_source="broker_api_key",
+        requested_model=args.requested_model,
+        observed_effective_model=args.expected_effective_model,
+        alias_expires_at_s=None,
+        context_limit_tokens=200000,
+        supported_modes=frozenset({"text", "tool"}),
+        supports_lookup=False,
+        supports_idempotency=False,
+        settlement_unit="tokens",
+        max_exposure_units=50000,
+        allowed_compartments=frozenset({"default"}),
+        enabled_roles=frozenset({"solver"}),
+        evidence_digest="0" * 64,
+    )
+    adapter = (
+        AnthropicMessagesAdapter()
+        if args.protocol == "anthropic"
+        else OpenAICompatibleAdapter()
+    )
+    rep = qualify_live_http_profile(profile=profile, adapter=adapter)
+    print(
+        json.dumps(
+            {
+                "profile_id": rep.profile_id,
+                "effective_model": rep.effective_model,
+                "qualified": rep.qualified,
+                "tool_roundtrip_ok": rep.tool_roundtrip_ok,
+                "terminal_marker_ok": rep.terminal_marker_ok,
+                "cancellation_ok": rep.cancellation_ok,
+                "settlement_ok": rep.settlement_ok,
+                "disabled_operations": list(rep.disabled_operations),
+                "evidence_digest": rep.evidence_digest,
+            },
+            sort_keys=True,
+        )
+    )
+    return 0 if rep.qualified else 1
+
+
+def _cmd_verify_packaging(args: argparse.Namespace) -> int:
+    with tempfile.TemporaryDirectory() as tmp:
+        v1 = b"opencode-binary-v1"
+        v2 = b"opencode-binary-v2"
+        m1 = PackageManifest(
+            os_target=args.os_target,
+            release_version="1.0.0",
+            opencode_binary_sha256=hashlib.sha256(v1).hexdigest(),
+            plugin_entrypoint="plugin/forgeproof/v1",
+            config_rel_path=".config/opencode/config.json",
+            socket_rel_dir=".local/state/forgeproof/sock",
+        )
+        m2 = PackageManifest(
+            os_target=args.os_target,
+            release_version="1.1.0",
+            opencode_binary_sha256=hashlib.sha256(v2).hexdigest(),
+            plugin_entrypoint="plugin/forgeproof/v2",
+            config_rel_path=".config/opencode/config.json",
+            socket_rel_dir=".local/state/forgeproof/sock",
+        )
+        res = run_os_packaging_harness(
+            sandbox_home=Path(tmp) / "home",
+            v1_manifest=m1,
+            v2_manifest=m2,
+            v1_binary_bytes=v1,
+            v2_binary_bytes=v2,
+            preexisting_user_settings={"theme": "dark", "editor": "vim"},
+        )
+        print(
+            json.dumps(
+                {
+                    "os_target": res.os_target,
+                    "service_unit": res.service_unit_filename,
+                    "settings_preserved": res.lifecycle.settings_preserved,
+                    "conflicted_plugins_detected": res.lifecycle.conflicted_plugins_detected,
+                    "rollback_verified": res.lifecycle.rollback_verified,
+                    "pty_exit_code": res.pty_exit_code,
+                    "pty_output_ok": res.pty_output_ok,
+                },
+                sort_keys=True,
+            )
+        )
+        return 0 if (res.lifecycle.rollback_verified and res.pty_output_ok) else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("keygen", help="Generate a fresh RFC 8032 Ed25519 keypair")
+
+    p_sig = sub.add_parser("signoff", help="Record an Ed25519-signed human/owner gate approval")
+    p_sig.add_argument("--state-dir", required=True)
+    p_sig.add_argument("--gate-id", required=True, choices=sorted(SIGNOFF_GATES))
+    p_sig.add_argument("--subject-id", required=True)
+    p_sig.add_argument("--signer-key-id", required=True)
+    p_sig.add_argument("--role", required=True)
+    p_sig.add_argument("--custodian-id", default="root-custodian")
+    p_sig.add_argument("--author-id", required=True)
+    p_sig.add_argument("--decision", default="APPROVED", choices=("APPROVED", "REJECTED"))
+    p_sig.add_argument("--private-key-hex", required=True)
+    p_sig.add_argument("--artifact", action="append", required=True)
+
+    p_q = sub.add_parser("qualify-http", help="Qualify a managed HTTP provider profile")
+    p_q.add_argument("--protocol", required=True, choices=("anthropic", "openai-compat"))
+    p_q.add_argument("--profile-id", required=True)
+    p_q.add_argument("--endpoint", required=True)
+    p_q.add_argument("--api-key-env", required=True)
+    p_q.add_argument("--requested-model", required=True)
+    p_q.add_argument("--expected-effective-model", required=True)
+
+    p_pkg = sub.add_parser("verify-packaging", help="Run OS packaging, service unit, and PTY drill")
+    p_pkg.add_argument("--os-target", default="ubuntu-24.04-amd64", choices=("ubuntu-24.04-amd64", "macos-arm64"))
+
+    args = parser.parse_args(argv)
+    if args.cmd == "keygen":
+        return _cmd_keygen(args)
+    if args.cmd == "signoff":
+        return _cmd_signoff(args)
+    if args.cmd == "qualify-http":
+        return _cmd_qualify_http(args)
+    if args.cmd == "verify-packaging":
+        return _cmd_verify_packaging(args)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

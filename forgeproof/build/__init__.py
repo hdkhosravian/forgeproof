@@ -1,1 +1,1 @@
-"""Pre-materialization Git tree checks for fixture builds."""
+"""Isolated build execution, dependency resolution, metadata hooks, and multi-subject support."""

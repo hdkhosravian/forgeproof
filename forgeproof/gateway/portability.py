@@ -1,0 +1,99 @@
+"""Multi-deployment route portability, adapter reuse conformance, and namespace isolation (T071–T073)."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Callable
+
+from .profiles import ProfileBroker, RouteAuthorizationError, RouteProfile
+
+
+@dataclass(frozen=True)
+class IsolatedRouteSession:
+    profile_id: str
+    session_namespace: str
+    accounting_namespace: str
+    adapter_name: str
+    effective_model: str
+
+
+class MultiRouteResolver:
+    """Resolves independent deployments by config with isolated session/accounting namespaces and safe revocation."""
+
+    def __init__(self, broker: ProfileBroker):
+        self.broker = broker
+        self._adapters: dict[str, Callable[[RouteProfile, dict[str, Any]], dict[str, Any]]] = {}
+        self._profile_adapter: dict[str, str] = {}
+        self._accounting: dict[str, list[dict[str, Any]]] = {}
+
+    def register_adapter(
+        self,
+        adapter_name: str,
+        adapter_fn: Callable[[RouteProfile, dict[str, Any]], dict[str, Any]],
+    ) -> None:
+        if not adapter_name or not callable(adapter_fn):
+            raise ValueError("invalid adapter")
+        self._adapters[adapter_name] = adapter_fn
+
+    def bind_profile_adapter(self, profile_id: str, adapter_name: str) -> None:
+        if adapter_name not in self._adapters:
+            raise RouteAuthorizationError(f"unknown adapter '{adapter_name}'")
+        self._profile_adapter[profile_id] = adapter_name
+
+    def open_session(
+        self,
+        *,
+        profile_id: str,
+        role: str,
+        task: str,
+        required_compartments: frozenset[str],
+        requested_operation: str,
+        observed_runtime_model: str | None = None,
+    ) -> IsolatedRouteSession:
+        profile = self.broker.authorize_route(
+            requested_profile_id=profile_id,
+            role=role,
+            required_compartments=required_compartments,
+            requested_operation=requested_operation,
+            observed_runtime_model=observed_runtime_model,
+        )
+        adapter_name = self._profile_adapter.get(profile_id)
+        if adapter_name is None:
+            raise RouteAuthorizationError(f"no qualified adapter bound to '{profile_id}'")
+        return IsolatedRouteSession(
+            profile_id=profile.profile_id,
+            session_namespace=f"sess:{profile.profile_id}:{task}",
+            accounting_namespace=f"acct:{profile.profile_id}:{role}",
+            adapter_name=adapter_name,
+            effective_model=profile.observed_effective_model,
+        )
+
+    def invoke(
+        self,
+        *,
+        session: IsolatedRouteSession,
+        role: str,
+        required_compartments: frozenset[str],
+        requested_operation: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        # Re-authorize at every call so revoking an alternate profile takes immediate effect.
+        profile = self.broker.authorize_route(
+            requested_profile_id=session.profile_id,
+            role=role,
+            required_compartments=required_compartments,
+            requested_operation=requested_operation,
+        )
+        adapter = self._adapters[session.adapter_name]
+        result = adapter(profile, payload)
+        self._accounting.setdefault(session.accounting_namespace, []).append(
+            {
+                "profile_id": profile.profile_id,
+                "session": session.session_namespace,
+                "effective_model": result.get("effective_model", profile.observed_effective_model),
+                "units": result.get("units", 1),
+            }
+        )
+        return result
+
+    def accounting_entries(self, accounting_namespace: str) -> tuple[dict[str, Any], ...]:
+        return tuple(self._accounting.get(accounting_namespace, ()))

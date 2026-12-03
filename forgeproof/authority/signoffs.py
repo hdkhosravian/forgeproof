@@ -1,0 +1,331 @@
+"""Ed25519-signed human/owner gate sign-off ledger covering T040, T060, T102, T106, and T107."""
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+from typing import Any
+
+from forgeproof.authority.assisted_gate import AssistedGateDecision, AssistedGateInputs, evaluate_assisted_gate
+from forgeproof.authority.crypto import ed25519_sign
+from forgeproof.authority.journal import AuthorityJournal
+from forgeproof.authority.trust import TrustCustodian, TrustCustodyError, WitnessedReceipt
+from forgeproof.core.canonical import canonical_json
+from forgeproof.delivery.conditional_merge import DestinationAuthorityGrant
+from forgeproof.ops.release_matrix import ReleaseCompatibilityMatrix, ReleaseReadinessReport
+
+SIGNOFF_GATES = frozenset(
+    {
+        "T040_ADR_REVIEW",
+        "T060_ASSISTED_PILOT",
+        "T102_A4_EXPERT",
+        "T106_RELEASE_MATRIX",
+        "T107_DESTINATION_MERGE_GRANT",
+    }
+)
+
+
+class GateSignoffError(PermissionError):
+    """Gate sign-off is missing, tampered, self-approved, revoked, or bound to stale artifacts."""
+
+
+@dataclass(frozen=True)
+class SignedGateApproval:
+    gate_id: str
+    subject_id: str
+    artifact_digest: str
+    signer_key_id: str
+    signer_role: str
+    author_or_challenger_id: str
+    decision: str  # "APPROVED" | "REJECTED"
+    signature_hex: str
+    journal_sequence: int
+    payload: dict[str, Any]
+
+
+def canonical_gate_body(
+    *,
+    gate_id: str,
+    subject_id: str,
+    artifact_digest: str,
+    author_or_challenger_id: str,
+    decision: str,
+    metadata: dict[str, Any],
+) -> dict[str, Any]:
+    if gate_id not in SIGNOFF_GATES:
+        raise ValueError(f"unsupported signoff gate: {gate_id}")
+    if decision not in ("APPROVED", "REJECTED"):
+        raise ValueError(f"invalid decision: {decision}")
+    return {
+        "gate_id": gate_id,
+        "subject_id": subject_id,
+        "artifact_digest": artifact_digest,
+        "author_or_challenger_id": author_or_challenger_id,
+        "decision": decision,
+        "metadata": metadata,
+    }
+
+
+def sign_gate_body(private_key: bytes, body: dict[str, Any]) -> bytes:
+    """Create a real RFC 8032 Ed25519 signature over a canonical gate approval body."""
+    message = b"forgeproof.receipt.v1\x00" + canonical_json(body)
+    return ed25519_sign(private_key, message)
+
+
+def digest_artifacts(artifacts: dict[str, bytes]) -> str:
+    """Compute a deterministic domain-separated SHA-256 digest over named artifact bytes."""
+    if not artifacts:
+        raise ValueError("artifacts must be non-empty")
+    ordered = {k: hashlib.sha256(v).hexdigest() for k, v in sorted(artifacts.items())}
+    return hashlib.sha256(b"forgeproof.gate-artifacts.v1\x00" + canonical_json(ordered)).hexdigest()
+
+
+class GateSignoffLedger:
+    """Journaled Ed25519 gate approval ledger enforcing independent authority and exact artifact binding."""
+
+    def __init__(self, journal: AuthorityJournal, trust: TrustCustodian):
+        self.journal = journal
+        self.trust = trust
+
+    def record_signoff(
+        self,
+        *,
+        gate_id: str,
+        subject_id: str,
+        artifact_digest: str,
+        signer_key_id: str,
+        expected_role: str,
+        author_or_challenger_id: str,
+        decision: str,
+        signature: bytes,
+        metadata: dict[str, Any] | None = None,
+        operation_key: str,
+    ) -> SignedGateApproval:
+        """Verify Ed25519 signature, role scope, and non-self-approval before journaling a gate sign-off."""
+        if not subject_id or len(artifact_digest) != 64 or not author_or_challenger_id:
+            raise ValueError("subject_id, 64-char artifact_digest, and author_or_challenger_id are required")
+        body = canonical_gate_body(
+            gate_id=gate_id,
+            subject_id=subject_id,
+            artifact_digest=artifact_digest,
+            author_or_challenger_id=author_or_challenger_id,
+            decision=decision,
+            metadata=dict(metadata or {}),
+        )
+        receipt = WitnessedReceipt(
+            receipt_id=f"{gate_id}:{subject_id}:{signer_key_id}",
+            signer_key_id=signer_key_id,
+            body=body,
+            signature=signature,
+            witnessed_seq=None,
+        )
+        try:
+            key = self.trust.verify_receipt(
+                receipt,
+                expected_role=expected_role,
+                require_current_unrevoked=True,
+                reject_self_approval_of=author_or_challenger_id,
+            )
+        except TrustCustodyError as exc:
+            raise GateSignoffError(f"gate sign-off rejected for {gate_id}: {exc}") from exc
+
+        entry = self.journal.append(
+            "GATE_SIGNOFF_RECORDED",
+            f"{gate_id}:{subject_id}",
+            operation_key,
+            {
+                "gate_id": gate_id,
+                "subject_id": subject_id,
+                "artifact_digest": artifact_digest,
+                "signer_key_id": key.key_id,
+                "signer_role": key.role,
+                "author_or_challenger_id": author_or_challenger_id,
+                "decision": decision,
+                "signature_hex": signature.hex(),
+                "body": body,
+            },
+        )
+        return SignedGateApproval(
+            gate_id=gate_id,
+            subject_id=subject_id,
+            artifact_digest=artifact_digest,
+            signer_key_id=key.key_id,
+            signer_role=key.role,
+            author_or_challenger_id=author_or_challenger_id,
+            decision=decision,
+            signature_hex=signature.hex(),
+            journal_sequence=entry.sequence,
+            payload=body,
+        )
+
+    def verify_recorded_approval(
+        self,
+        *,
+        gate_id: str,
+        subject_id: str,
+        expected_artifact_digest: str,
+        expected_role: str,
+        author_or_challenger_id: str,
+    ) -> SignedGateApproval:
+        """Re-verify the journaled Ed25519 sign-off against current trust custody and exact artifact digest."""
+        self.journal.verify_continuity()
+        entity = f"{gate_id}:{subject_id}"
+        matched = [
+            e
+            for e in self.journal.read_entries()
+            if e.event_type == "GATE_SIGNOFF_RECORDED" and e.entity == entity
+        ]
+        if not matched:
+            raise GateSignoffError(f"no sign-off recorded for {entity}")
+        latest = matched[-1]
+        p = latest.body
+        if p["artifact_digest"] != expected_artifact_digest:
+            raise GateSignoffError(
+                f"sign-off artifact digest drift for {entity}: signed={p['artifact_digest']} current={expected_artifact_digest}"
+            )
+        if p["decision"] != "APPROVED":
+            raise GateSignoffError(f"gate {entity} was not approved (decision={p['decision']})")
+
+        sig = bytes.fromhex(p["signature_hex"])
+        receipt = WitnessedReceipt(
+            receipt_id=f"{entity}:{p['signer_key_id']}",
+            signer_key_id=p["signer_key_id"],
+            body=p["body"],
+            signature=sig,
+            witnessed_seq=latest.sequence,
+        )
+        try:
+            key = self.trust.verify_receipt(
+                receipt,
+                expected_role=expected_role,
+                require_current_unrevoked=True,
+                reject_self_approval_of=author_or_challenger_id,
+            )
+        except TrustCustodyError as exc:
+            raise GateSignoffError(f"sign-off re-verification failed for {entity}: {exc}") from exc
+
+        return SignedGateApproval(
+            gate_id=p["gate_id"],
+            subject_id=p["subject_id"],
+            artifact_digest=p["artifact_digest"],
+            signer_key_id=key.key_id,
+            signer_role=key.role,
+            author_or_challenger_id=p["author_or_challenger_id"],
+            decision=p["decision"],
+            signature_hex=p["signature_hex"],
+            journal_sequence=latest.sequence,
+            payload=p["body"],
+        )
+
+    def evaluate_t060_with_cryptographic_signoff(
+        self,
+        *,
+        pilot_id: str,
+        inputs_without_reviewer: AssistedGateInputs,
+        evidence_digest: str,
+        author_id: str,
+    ) -> AssistedGateDecision:
+        """Bind T060 assisted gate directly to an independently verified Ed25519 reviewer sign-off."""
+        try:
+            self.verify_recorded_approval(
+                gate_id="T060_ASSISTED_PILOT",
+                subject_id=pilot_id,
+                expected_artifact_digest=evidence_digest,
+                expected_role="custodian",
+                author_or_challenger_id=author_id,
+            )
+            reviewer_ok = True
+        except GateSignoffError:
+            reviewer_ok = False
+        effective = AssistedGateInputs(
+            owner_account_authorized=inputs_without_reviewer.owner_account_authorized,
+            owner_approved_data_view=inputs_without_reviewer.owner_approved_data_view,
+            observed_effective_model=inputs_without_reviewer.observed_effective_model,
+            required_model_family=inputs_without_reviewer.required_model_family,
+            isolation_evidence_passed=inputs_without_reviewer.isolation_evidence_passed,
+            recovery_drill_passed=inputs_without_reviewer.recovery_drill_passed,
+            trust_custody_enrolled=inputs_without_reviewer.trust_custody_enrolled,
+            deployment_verified=inputs_without_reviewer.deployment_verified,
+            reviewer_approved=reviewer_ok,
+        )
+        return evaluate_assisted_gate(effective)
+
+    def verify_t106_release_matrix_signoff(
+        self,
+        *,
+        matrix: ReleaseCompatibilityMatrix,
+        observed_at_results: dict[str, str],
+        observed_metrics: dict[str, float],
+        author_id: str,
+    ) -> ReleaseReadinessReport:
+        """Require a valid Ed25519 owner sign-off over exact matrix & AT evidence before declaring READY."""
+        report = matrix.evaluate_readiness(
+            observed_at_results=observed_at_results,
+            observed_metrics=observed_metrics,
+        )
+        canonical_metrics = {k: f"{float(v):.6f}" for k, v in sorted(observed_metrics.items())}
+        evidence_digest = hashlib.sha256(
+            b"forgeproof.t106-matrix.v1\x00"
+            + canonical_json(
+                {
+                    "release_id": matrix.release_id,
+                    "observed_at_results": observed_at_results,
+                    "observed_metrics": canonical_metrics,
+                }
+            )
+        ).hexdigest()
+        try:
+            self.verify_recorded_approval(
+                gate_id="T106_RELEASE_MATRIX",
+                subject_id=matrix.release_id,
+                expected_artifact_digest=evidence_digest,
+                expected_role="owner",
+                author_or_challenger_id=author_id,
+            )
+            return report
+        except GateSignoffError as exc:
+            return ReleaseReadinessReport(
+                status="HOLD",
+                release_id=report.release_id,
+                verified_combinations=report.verified_combinations,
+                excluded_denials_verified=report.excluded_denials_verified,
+                pending_owner_reviews=report.pending_owner_reviews + (f"ed25519_owner_signoff:{exc}",),
+                missing_evidence=report.missing_evidence,
+                alarm_breaches=report.alarm_breaches,
+            )
+
+    def materialize_t107_destination_grant(
+        self,
+        *,
+        grant_id: str,
+        repo: str,
+        target_ref: str,
+        authorized_principal: str,
+        requester_id: str,
+    ) -> DestinationAuthorityGrant:
+        """Materialize an enabled T107 DestinationAuthorityGrant ONLY if backed by a verified Ed25519 owner sign-off."""
+        grant_digest = hashlib.sha256(
+            b"forgeproof.t107-grant.v1\x00"
+            + canonical_json(
+                {
+                    "grant_id": grant_id,
+                    "repo": repo,
+                    "target_ref": target_ref,
+                    "authorized_principal": authorized_principal,
+                }
+            )
+        ).hexdigest()
+        self.verify_recorded_approval(
+            gate_id="T107_DESTINATION_MERGE_GRANT",
+            subject_id=grant_id,
+            expected_artifact_digest=grant_digest,
+            expected_role="owner",
+            author_or_challenger_id=requester_id,
+        )
+        return DestinationAuthorityGrant(
+            grant_id=grant_id,
+            repo=repo,
+            target_ref=target_ref,
+            authorized_principal=authorized_principal,
+            enabled=True,
+            revoked=False,
+        )

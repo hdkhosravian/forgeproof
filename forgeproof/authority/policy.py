@@ -1,9 +1,7 @@
 """Fixture policy authentication; trust keys come from the caller's manifest."""
 from dataclasses import dataclass
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-
+from forgeproof.authority.crypto import ed25519_verify
 from forgeproof.core.canonical import canonical_json, parse_json
 
 
@@ -28,10 +26,12 @@ def _verify(document, purpose, keys, allowed):
     if type(document.signature) is not bytes or len(document.signature) != 64:
         raise ValueError("invalid signature")
     try:
-        Ed25519PublicKey.from_public_bytes(keys[document.signer]).verify(
-            document.signature, signing_bytes(purpose, document.body)
+        ed25519_verify(
+            keys[document.signer],
+            document.signature,
+            signing_bytes(purpose, document.body),
         )
-    except (InvalidSignature, TypeError) as exc:
+    except (ValueError, TypeError) as exc:
         raise ValueError("invalid signature") from exc
 
 

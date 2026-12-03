@@ -1,0 +1,134 @@
+"""Owner-submitted assisted patch import with provenance binding and review-only gate (T061, T062)."""
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+
+from forgeproof.authority.assisted_gate import AssistedGateDecision
+from forgeproof.authority.journal import AuthorityJournal, JournalConflictError
+from forgeproof.authority.projection import AuthorityProjection
+from forgeproof.core.canonical import canonical_json
+from forgeproof.storage.blobs import BlobStore
+
+
+class AssistedImportError(ValueError):
+    """Owner patch import failed task, base, gate, provenance, or review-only checks."""
+
+
+@dataclass(frozen=True)
+class AssistedPatchImport:
+    import_id: str
+    task: str
+    base_oid: str
+    patch_digest: str
+    execution_mode: str  # always "assisted_import"
+    observed_model: str
+    profile_id: str
+    usage_disposition: str  # "UNKNOWN" when opaque
+    provider_dispatches: int  # strictly 0 in assisted lane
+
+
+class AssistedImportController:
+    """Imports owner-observed patches into the normal verification pipeline with zero provider dispatches."""
+
+    def __init__(self, journal: AuthorityJournal, projection: AuthorityProjection, blob_store: BlobStore):
+        self.journal = journal
+        self.projection = projection
+        self.blob_store = blob_store
+        self.provider_dispatch_count = 0
+        self._imports: dict[tuple[str, str], AssistedPatchImport] = {}  # (task, import_key) -> import
+
+    def import_patch(
+        self,
+        *,
+        gate: AssistedGateDecision,
+        task: str,
+        expected_task: str,
+        base_oid: str,
+        expected_base_oid: str,
+        patch_bytes: bytes,
+        observed_model: str,
+        profile_id: str,
+        operation_key: str,
+        opaque_usage: bool = True,
+        requested_action: str = "review_packet",
+        requested_roles: tuple[str, ...] = ("solver",),
+        search_enabled: bool = False,
+    ) -> AssistedPatchImport:
+        """Bind owner patch to exact task/base/profile; idempotent on exact replay; enforces review-only gate."""
+        if gate.status != "ADMITTED_ASSISTED":
+            raise AssistedImportError(f"assisted gate held: {gate.blocking_reasons}")
+        if requested_action != "review_packet":
+            raise AssistedImportError("review-only pilot denies production merge or deploy")
+        if tuple(requested_roles) != ("solver",):
+            raise AssistedImportError("assisted pilot denies non-solver roles")
+        if search_enabled:
+            raise AssistedImportError("assisted pilot denies search mode")
+        if task != expected_task:
+            raise AssistedImportError("import task mismatch")
+        if base_oid != expected_base_oid or len(base_oid) != 40:
+            raise AssistedImportError("import base OID mismatch")
+        if type(patch_bytes) is not bytes or not patch_bytes:
+            raise AssistedImportError("patch bytes required")
+        if not observed_model or not profile_id:
+            raise AssistedImportError("observed model and profile required")
+
+        patch_digest = self.blob_store.seal(self.blob_store.stage(patch_bytes))
+        usage_disp = "UNKNOWN" if opaque_usage else "OWNER_REPORTED"
+
+        key = (task, operation_key)
+        existing = self._imports.get(key)
+        if existing is not None:
+            if (
+                existing.base_oid != base_oid
+                or existing.patch_digest != patch_digest
+                or existing.observed_model != observed_model
+                or existing.profile_id != profile_id
+            ):
+                raise JournalConflictError("assisted import operation_key reused with changed payload")
+            return existing
+
+        import_id = hashlib.sha256(
+            b"forgeproof.assisted-import.v1\x00"
+            + canonical_json(
+                {
+                    "task": task,
+                    "base_oid": base_oid,
+                    "patch_digest": patch_digest,
+                    "observed_model": observed_model,
+                    "profile_id": profile_id,
+                    "operation_key": operation_key,
+                }
+            )
+        ).hexdigest()[:24]
+
+        self.journal.append(
+            "ASSISTED_PATCH_IMPORTED",
+            task,
+            f"assist:{operation_key}",
+            {
+                "import_id": import_id,
+                "base_oid": base_oid,
+                "patch_digest": patch_digest,
+                "execution_mode": "assisted_import",
+                "observed_model": observed_model,
+                "profile_id": profile_id,
+                "usage_disposition": usage_disp,
+            },
+            payload_digests=(patch_digest,),
+        )
+        self.projection.replay()
+
+        record = AssistedPatchImport(
+            import_id=import_id,
+            task=task,
+            base_oid=base_oid,
+            patch_digest=patch_digest,
+            execution_mode="assisted_import",
+            observed_model=observed_model,
+            profile_id=profile_id,
+            usage_disposition=usage_disp,
+            provider_dispatches=0,
+        )
+        self._imports[key] = record
+        return record
