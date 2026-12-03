@@ -56,6 +56,16 @@ def sha256_file(path: str | Path) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
+def _entry_entrypoint(entry: object) -> str:
+    if isinstance(entry, str):
+        return entry
+    if isinstance(entry, list) and entry and isinstance(entry[0], str):
+        return entry[0]
+    if isinstance(entry, dict) and isinstance(entry.get("entrypoint"), str):
+        return entry["entrypoint"]
+    return str(entry)
+
+
 def install_trusted_user_deployment(
     *,
     config_path: str | Path,
@@ -64,8 +74,9 @@ def install_trusted_user_deployment(
     expected_binary_sha256: str,
     plugin_entrypoint: str,
     socket_dir: str | Path,
+    plugin_options: dict | None = None,
 ) -> DeploymentVerification:
-    """Install Forgeproof plugin into user config while preserving unrelated user settings."""
+    """Install Forgeproof plugin into OpenCode user config while preserving unrelated settings and original backup."""
     cfg = Path(config_path)
     bak = Path(backup_path)
     bin_path = Path(binary_path)
@@ -97,17 +108,37 @@ def install_trusted_user_deployment(
         original = json.loads(cfg.read_text(encoding="utf-8"))
         if not isinstance(original, dict):
             raise DeploymentError("user configuration must be a JSON object")
-    _atomic_write_text(bak, json.dumps(original, sort_keys=True, indent=2))
 
-    plugins = list(original.get("plugins", []))
-    conflicting = [p for p in plugins if "forgeproof" in str(p) and p != plugin_entrypoint]
+    # Detect conflicts across OpenCode 'plugin' and legacy 'plugins' BEFORE touching backup or config.
+    plugin_list = list(original.get("plugin", []))
+    legacy_plugins = list(original.get("plugins", []))
+    all_entries = plugin_list + legacy_plugins
+    conflicting = [
+        _entry_entrypoint(p)
+        for p in all_entries
+        if "forgeproof" in _entry_entrypoint(p) and _entry_entrypoint(p) != plugin_entrypoint
+    ]
     if conflicting:
         raise DeploymentError(f"conflicting forgeproof plugin entries detected: {conflicting}")
-    if plugin_entrypoint not in plugins:
-        plugins.append(plugin_entrypoint)
+
+    # Never overwrite an existing pre-install backup on repeated or retried installs.
+    if not bak.exists():
+        _atomic_write_text(bak, json.dumps(original, sort_keys=True, indent=2))
+
+    desired_entry: object = (
+        [plugin_entrypoint, dict(plugin_options)] if plugin_options is not None else plugin_entrypoint
+    )
+    existing_idx = next(
+        (i for i, p in enumerate(plugin_list) if _entry_entrypoint(p) == plugin_entrypoint),
+        None,
+    )
+    if existing_idx is None:
+        plugin_list.append(desired_entry)
+    else:
+        plugin_list[existing_idx] = desired_entry
 
     updated = dict(original)
-    updated["plugins"] = plugins
+    updated["plugin"] = plugin_list
     _atomic_write_text(cfg, json.dumps(updated, sort_keys=True, indent=2))
     return DeploymentVerification(
         binary_sha256=actual_sha,
@@ -138,8 +169,8 @@ def inspect_deployment(
     if mode != 0o700:
         raise DeploymentError("socket dir permissions not owner-only")
     data = json.loads(cfg.read_text(encoding="utf-8")) if cfg.exists() else {}
-    plugins = data.get("plugins", [])
-    fp_entries = [p for p in plugins if "forgeproof" in str(p)]
+    entries = list(data.get("plugin", [])) + list(data.get("plugins", []))
+    fp_entries = [_entry_entrypoint(p) for p in entries if "forgeproof" in _entry_entrypoint(p)]
     if not fp_entries:
         state = "MISSING"
     elif fp_entries == [plugin_entrypoint]:

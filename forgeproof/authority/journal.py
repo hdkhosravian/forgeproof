@@ -1,15 +1,17 @@
 """Monotonic hash-chained authority journal with independent high-water witness (T041)."""
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import os
 import re
 import threading
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from forgeproof.core.canonical import canonical_json, parse_json
 from forgeproof.storage.blobs import BlobIntegrityError, BlobStore
@@ -173,6 +175,7 @@ class AuthorityJournal:
         *,
         domain_id: str = "default",
         clock: Callable[[], float] | None = None,
+        require_distinct_witness_domain: bool = False,
     ):
         if type(domain_id) is not str or not domain_id:
             raise ValueError("invalid domain_id")
@@ -181,11 +184,51 @@ class AuthorityJournal:
         self.journal_path = Path(journal_path)
         self.journal_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.witness = HighWaterWitness(witness_path, domain_id=domain_id)
+        if require_distinct_witness_domain and not self.has_distinct_witness_domain:
+            raise ValueError(
+                "witness_path must reside in an independently recoverable directory distinct from journal_path"
+            )
         self.blob_store = blob_store
         self.domain_id = domain_id
         self.clock = clock or (lambda: datetime.now(timezone.utc).timestamp())
         self._lock = threading.RLock()
+        self._lock_path = self.journal_path.with_name(f".{self.journal_path.name}.lock")
+        self._flock_fd: int | None = None
+        self._flock_depth = 0
         self._frozen_reason: str | None = None
+
+    @property
+    def has_distinct_witness_domain(self) -> bool:
+        """True when journal and witness reside in distinct directory/storage domains."""
+        return self.journal_path.parent.resolve() != self.witness.path.parent.resolve()
+
+    @contextmanager
+    def sequenced(self) -> Iterator[None]:
+        """Acquire both in-process and cross-process exclusive single-writer sequencer lock."""
+        with self._lock:
+            acquired_here = False
+            if self._flock_depth == 0:
+                self.journal_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                fd = os.open(self._lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                except BaseException:
+                    os.close(fd)
+                    raise
+                self._flock_fd = fd
+                acquired_here = True
+            self._flock_depth += 1
+            try:
+                yield
+            finally:
+                self._flock_depth -= 1
+                if acquired_here and self._flock_fd is not None:
+                    fd = self._flock_fd
+                    self._flock_fd = None
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    finally:
+                        os.close(fd)
 
     @property
     def frozen(self) -> bool:
@@ -295,7 +338,7 @@ class AuthorityJournal:
         reconcile_torn_tail: bool = False,
     ) -> WitnessCheckpoint:
         """Verify journal hash-chain continuity against the independent witness."""
-        with self._lock:
+        with self.sequenced():
             if self._frozen_reason is not None:
                 raise AuthorityFrozenError(
                     f"authority domain '{self.domain_id}' frozen: {self._frozen_reason}"
@@ -391,14 +434,14 @@ class AuthorityJournal:
         _sync_dir(self.journal_path.parent)
 
     def current_incarnation(self) -> int:
-        with self._lock:
+        with self.sequenced():
             checkpoint = self.verify_continuity()
             return checkpoint.incarnation
 
     def read_entries(self, after_sequence: int = 0, *, verify_payloads: bool = False) -> list[JournalEntry]:
         if type(after_sequence) is not int or after_sequence < 0:
             raise ValueError("invalid after_sequence")
-        with self._lock:
+        with self.sequenced():
             self.verify_continuity(verify_payloads=verify_payloads)
             entries, _ = self._load_entries_locked()
             return [entry for entry in entries if entry.sequence > after_sequence]
@@ -432,7 +475,7 @@ class AuthorityJournal:
         if any(type(d) is not str or not _HEX64.fullmatch(d) for d in digests):
             raise ValueError("invalid payload digest")
 
-        with self._lock:
+        with self.sequenced():
             checkpoint = self.verify_continuity()
             entries, _ = self._load_entries_locked()
             fingerprint = _compute_intent_fingerprint(event_type, entity, digests, snapshot_body)
@@ -530,7 +573,7 @@ class AuthorityJournal:
         """Mint a strictly higher authoritative incarnation to fence pre-restore executors."""
         if type(reason) is not str or not reason:
             raise ValueError("invalid incarnation reason")
-        with self._lock:
+        with self.sequenced():
             checkpoint = self.verify_continuity(reconcile_torn_tail=True)
             entries, _ = self._load_entries_locked()
             for existing in entries:

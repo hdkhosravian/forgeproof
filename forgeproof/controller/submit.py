@@ -14,7 +14,7 @@ class SubmitController:
     """The caller and grants are supplied by a trusted local boundary, not the request."""
 
     def __init__(self, connection, *, repositories, policy, delegation, keys, owners,
-                 controllers, controller, sign, release, clock=time.time, fixture_grant=None, attempt=None):
+                 controllers, controller, sign, release, clock=time.time, fixture_grant=None, attempt=None, pipeline=None):
         self.connection = connection
         self.repositories = {principal: frozenset(values) for principal, values in repositories.items()}
         self.policy, self.delegation, self.keys, self.owners = policy, delegation, keys, owners
@@ -22,6 +22,7 @@ class SubmitController:
         self.clock = clock
         self.fixture_grant = fixture_grant
         self.attempt = attempt
+        self.pipeline = pipeline
 
     def submit(self, principal, intent, request, *, mode="standard"):
         if type(mode) is not str or mode != "standard":
@@ -110,7 +111,16 @@ class SubmitController:
         if self.attempt is None:
             return response
         candidate = self.attempt.create(self, principal, response["task"])
-        return {**response, "candidate": candidate}
+        out = {**response, "candidate": candidate}
+        if self.pipeline is not None:
+            out["pipeline"] = self.pipeline.run_for_task(self, principal, response["task"])
+        return out
+
+    def recover_task(self, principal, task):
+        """Resume an interrupted task from its latest committed SQLite stage through build, verify, and publish/hold."""
+        if self.pipeline is None:
+            raise ValueError("pipeline unavailable")
+        return self.pipeline.run_for_task(self, principal, task)
 
     def _authorized_row(self, principal, task):
         """Resolve access without distinguishing an absent task from a foreign one."""
@@ -147,12 +157,30 @@ class SubmitController:
                 db.execute("ROLLBACK")
             raise
 
-    def replay(self, principal, task, cursor):
-        """Return this task's committed events after an authorized cursor."""
+    @staticmethod
+    def _compact_event_record(record):
+        """Compact per-event snapshot by retaining only the latest history delta so frames stay bounded."""
+        if type(record) is not dict or type(record.get("body")) is not dict:
+            return record
+        body = record["body"]
+        history = body.get("history")
+        if not isinstance(history, list) or len(history) <= 1:
+            return record
+        compact_body = {k: v for k, v in body.items() if k != "history"}
+        compact_body["history"] = [history[-1]]
+        compact_body["history_len"] = len(history)
+        return {**record, "body": compact_body}
+
+    def replay(self, principal, task, cursor, *, limit=None, max_bytes=48000, compact=False):
+        """Return bounded, paginated committed events after an authorized cursor."""
         from forgeproof.storage.sqlite import read_record
 
         if type(cursor) is not int or cursor < 0 or cursor > 2**53 - 1:
             raise ValueError("invalid cursor")
+        if limit is not None and (type(limit) is not int or limit <= 0 or limit > 1000):
+            raise ValueError("invalid replay limit")
+        if type(max_bytes) is not int or max_bytes < 1024:
+            raise ValueError("invalid replay max_bytes")
         db = self.connection
         db.execute("BEGIN")
         try:
@@ -160,12 +188,37 @@ class SubmitController:
             head = db.execute("SELECT COALESCE(MAX(sequence), 0) FROM events WHERE entity=?", (task,)).fetchone()[0]
             if cursor > head:
                 raise ValueError("cursor is ahead of task")
-            rows = db.execute("SELECT sequence, version, record_digest FROM events WHERE entity=? AND sequence>? ORDER BY sequence",
-                              (task, cursor)).fetchall()
-            events = [{"sequence": seq, "version": version, "record": parse_json(read_record(db, digest))}
-                      for seq, version, digest in rows]
+            rows = db.execute(
+                "SELECT sequence, version, record_digest FROM events WHERE entity=? AND sequence>? ORDER BY sequence",
+                (task, cursor),
+            ).fetchall()
+            events = []
+            used_bytes = 64
+            has_more = False
+            for idx, (seq, version, digest) in enumerate(rows):
+                if limit is not None and len(events) >= limit:
+                    has_more = True
+                    break
+                raw_rec = parse_json(read_record(db, digest))
+                event_obj = {"sequence": seq, "version": version, "record": raw_rec}
+                encoded_len = len(canonical_json(event_obj))
+                if compact or (used_bytes + encoded_len > max_bytes):
+                    compacted = self._compact_event_record(raw_rec)
+                    event_obj = {"sequence": seq, "version": version, "record": compacted}
+                    encoded_len = len(canonical_json(event_obj))
+                if events and used_bytes + encoded_len > max_bytes:
+                    has_more = True
+                    break
+                events.append(event_obj)
+                used_bytes += encoded_len
+            if not has_more and len(events) < len(rows):
+                has_more = True
             db.execute("COMMIT")
-            return {"events": events, "cursor": events[-1]["sequence"] if events else cursor}
+            return {
+                "events": events,
+                "cursor": events[-1]["sequence"] if events else cursor,
+                "has_more": has_more,
+            }
         except BaseException:
             if db.in_transaction:
                 db.execute("ROLLBACK")

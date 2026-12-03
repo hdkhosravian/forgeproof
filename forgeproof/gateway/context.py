@@ -4,6 +4,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable
 
+from forgeproof.core.canonical import canonical_json
+
 
 @dataclass(frozen=True)
 class OptionalExcerpt:
@@ -45,6 +47,35 @@ def default_token_estimator(text: str) -> int:
     return (len(text.encode("utf-8")) + 2) // 3
 
 
+def _build_envelope(
+    *,
+    system_policy: str,
+    restart_state: TypedRestartState,
+    tool_schemas_json: str,
+    excerpts: list[OptionalExcerpt],
+    output_reserve_tokens: int,
+) -> dict:
+    return {
+        "system_policy": system_policy,
+        "task": restart_state.task,
+        "contract_ref": restart_state.contract_ref,
+        "adr_refs": list(restart_state.adr_refs),
+        "unresolved_check_ids": list(restart_state.unresolved_check_ids),
+        "pending_effect_keys": list(restart_state.pending_effect_keys),
+        "paired_tool_results": [list(pair) for pair in restart_state.paired_tool_results],
+        "tool_schemas": tool_schemas_json,
+        "excerpts": [
+            {"id": e.excerpt_id, "source_version": e.source_version, "text": e.text}
+            for e in excerpts
+        ],
+        "output_reserve": output_reserve_tokens,
+    }
+
+
+def _measure_envelope_tokens(envelope: dict, token_estimator: Callable[[str], int]) -> int:
+    return int(token_estimator(canonical_json(envelope).decode("utf-8")))
+
+
 def preflight_native_context(
     *,
     system_policy: str,
@@ -55,21 +86,19 @@ def preflight_native_context(
     output_reserve_tokens: int,
     token_estimator: Callable[[str], int] = default_token_estimator,
 ) -> PreflightResult:
-    """Measure complete native envelope with output reserve; trim optional excerpts first; fail closed on mandatory overflow."""
+    """Measure complete serialized native envelope with output reserve; trim optional excerpts first; fail closed on mandatory overflow."""
     if context_limit_tokens <= 0 or output_reserve_tokens < 0 or output_reserve_tokens >= context_limit_tokens:
         raise ValueError("invalid context_limit_tokens or output_reserve_tokens")
 
-    mandatory_blocks = [
-        system_policy,
-        restart_state.contract_ref,
-        ",".join(restart_state.adr_refs),
-        ",".join(restart_state.unresolved_check_ids),
-        ",".join(restart_state.pending_effect_keys),
-        ";".join(f"{k}={v}" for k, v in restart_state.paired_tool_results),
-        tool_schemas_json,
-    ]
-    mandatory_tokens = sum(token_estimator(b) for b in mandatory_blocks)
     available_for_inputs = context_limit_tokens - output_reserve_tokens
+    mandatory_envelope = _build_envelope(
+        system_policy=system_policy,
+        restart_state=restart_state,
+        tool_schemas_json=tool_schemas_json,
+        excerpts=[],
+        output_reserve_tokens=output_reserve_tokens,
+    )
+    mandatory_tokens = _measure_envelope_tokens(mandatory_envelope, token_estimator)
 
     # Mandatory overflow: never drop immutable policy, contract refs, unresolved check IDs, or pending effects!
     if mandatory_tokens > available_for_inputs:
@@ -87,40 +116,35 @@ def preflight_native_context(
 
     # Sort optional excerpts so lower priority numbers are kept first, higher numbers trimmed first.
     ordered = sorted(optional_excerpts, key=lambda e: (e.priority, e.excerpt_id))
-    used = mandatory_tokens
     included: list[OptionalExcerpt] = []
     trimmed: list[str] = []
+    best_envelope = mandatory_envelope
+    best_tokens = mandatory_tokens
     for ex in ordered:
-        cost = token_estimator(ex.text)
-        if used + cost <= available_for_inputs:
-            included.append(ex)
-            used += cost
+        candidate_excerpts = included + [ex]
+        candidate_env = _build_envelope(
+            system_policy=system_policy,
+            restart_state=restart_state,
+            tool_schemas_json=tool_schemas_json,
+            excerpts=candidate_excerpts,
+            output_reserve_tokens=output_reserve_tokens,
+        )
+        candidate_tokens = _measure_envelope_tokens(candidate_env, token_estimator)
+        if candidate_tokens <= available_for_inputs:
+            included = candidate_excerpts
+            best_envelope = candidate_env
+            best_tokens = candidate_tokens
         else:
             trimmed.append(ex.excerpt_id)
 
-    envelope = {
-        "system_policy": system_policy,
-        "task": restart_state.task,
-        "contract_ref": restart_state.contract_ref,
-        "adr_refs": list(restart_state.adr_refs),
-        "unresolved_check_ids": list(restart_state.unresolved_check_ids),
-        "pending_effect_keys": list(restart_state.pending_effect_keys),
-        "paired_tool_results": list(restart_state.paired_tool_results),
-        "tool_schemas": tool_schemas_json,
-        "excerpts": [
-            {"id": e.excerpt_id, "source_version": e.source_version, "text": e.text}
-            for e in included
-        ],
-        "output_reserve": output_reserve_tokens,
-    }
     return PreflightResult(
         status="FIT",
-        total_tokens=used + output_reserve_tokens,
+        total_tokens=best_tokens + output_reserve_tokens,
         context_limit=context_limit_tokens,
         output_reserve=output_reserve_tokens,
         included_excerpts=tuple(e.excerpt_id for e in included),
         trimmed_excerpts=tuple(trimmed),
         unresolved_check_ids=restart_state.unresolved_check_ids,
         pending_effect_keys=restart_state.pending_effect_keys,
-        assembled_envelope=envelope,
+        assembled_envelope=best_envelope,
     )

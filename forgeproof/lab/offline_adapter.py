@@ -116,3 +116,9 @@ class OfflineAdapter(DemoAdapter):
 
     def deliverable_files(self, run_dir):
         return {"answer.txt": self._checked_answer(run_dir)}
+
+    def source_view_digest(self):
+        from .proposer import compute_adapter_source_view_digest
+
+        return compute_adapter_source_view_digest(self)
+

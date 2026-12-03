@@ -1,6 +1,7 @@
 """Standard and High quality mode feasibility and deterministic ranking (T079: AT-S3)."""
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from .ancestry import CandidateNode, SearchAncestryStore
@@ -9,11 +10,21 @@ from .ancestry import CandidateNode, SearchAncestryStore
 @dataclass(frozen=True)
 class ModeSelectionDecision:
     mode: str  # "standard" | "high"
-    status: str  # "SELECTED" | "REASONED_TIE" | "HOLD_INSUFFICIENT_ALTERNATIVES" | "HOLD_NO_ELIGIBLE"
+    status: str  # "SELECTED" | "REASONED_TIE" | "HOLD_INSUFFICIENT_ALTERNATIVES" | "HOLD_NO_ELIGIBLE" | "HOLD_MISSING_METRICS"
     selected_candidate_id: str | None
     ranked_candidate_ids: tuple[str, ...]
     distinct_verified_count: int
     reason: str
+
+
+def _valid_metric_value(metrics: dict, name: str) -> tuple[bool, float | None]:
+    """Return (is_valid, value_or_None). Non-numeric or non-finite values return (False, None)."""
+    if name not in metrics:
+        return True, None
+    raw = metrics[name]
+    if type(raw) not in (int, float) or not math.isfinite(float(raw)):
+        return False, None
+    return True, float(raw)
 
 
 def evaluate_quality_mode(
@@ -24,8 +35,9 @@ def evaluate_quality_mode(
     rank_priority: tuple[tuple[str, bool], ...] = (("latency_ms", False), ("complexity", False)),
     min_distinct_for_high: int = 2,
     tie_epsilon: float = 1e-6,
+    strict_metrics: bool = False,
 ) -> ModeSelectionDecision:
-    """Evaluate Standard vs High mode; failed mandatory gates are ALWAYS excluded regardless of metrics.
+    """Evaluate Standard vs High mode; failed mandatory gates and non-finite/missing ranking metrics never win.
 
     ``rank_priority`` is a tuple of ``(metric_name, higher_is_better)`` in deterministic priority order.
     """
@@ -58,10 +70,55 @@ def evaluate_quality_mode(
             reason=f"high mode requires {min_distinct_for_high} distinct verified approaches, found {distinct}",
         )
 
+    # Validate finite metrics across all rank_priority dimensions; reject non-finite values immediately.
+    active_metrics: list[tuple[str, bool]] = []
+    for m, higher_better in rank_priority:
+        seen_present = False
+        for c in eligible:
+            ok, val = _valid_metric_value(c.metrics, m)
+            if not ok:
+                return ModeSelectionDecision(
+                    mode="high",
+                    status="HOLD_MISSING_METRICS",
+                    selected_candidate_id=None,
+                    ranked_candidate_ids=tuple(x.candidate_id for x in eligible),
+                    distinct_verified_count=distinct,
+                    reason=f"candidate '{c.candidate_id}' has non-finite or invalid metric '{m}'",
+                )
+            if val is not None:
+                seen_present = True
+        if strict_metrics:
+            active_metrics.append((m, higher_better))
+        elif seen_present:
+            active_metrics.append((m, higher_better))
+
+    if not active_metrics:
+        return ModeSelectionDecision(
+            mode="high",
+            status="HOLD_MISSING_METRICS",
+            selected_candidate_id=None,
+            ranked_candidate_ids=tuple(c.candidate_id for c in eligible),
+            distinct_verified_count=distinct,
+            reason="no required ranking metrics measured on eligible candidates",
+        )
+
+    # If any eligible candidate is missing an active measured metric, hold rather than substituting 0.0!
+    for c in eligible:
+        for m, _ in active_metrics:
+            if m not in c.metrics:
+                return ModeSelectionDecision(
+                    mode="high",
+                    status="HOLD_MISSING_METRICS",
+                    selected_candidate_id=None,
+                    ranked_candidate_ids=tuple(x.candidate_id for x in eligible),
+                    distinct_verified_count=distinct,
+                    reason=f"candidate '{c.candidate_id}' missing required ranking metric '{m}'",
+                )
+
     def sort_key(cand: CandidateNode) -> tuple:
         parts = []
-        for metric, higher_better in rank_priority:
-            val = float(cand.metrics.get(metric, 0.0))
+        for metric, higher_better in active_metrics:
+            val = float(cand.metrics[metric])
             parts.append(-val if higher_better else val)
         parts.append(cand.candidate_id)
         return tuple(parts)
@@ -69,10 +126,10 @@ def evaluate_quality_mode(
     ranked = sorted(eligible, key=sort_key)
     top, second = ranked[0], ranked[1]
 
-    # Check if top two are within tie_epsilon across all declared ranking dimensions -> reasoned tie.
+    # Check if top two are within tie_epsilon across all active ranking dimensions -> reasoned tie.
     is_tie = all(
-        abs(float(top.metrics.get(m, 0.0)) - float(second.metrics.get(m, 0.0))) <= tie_epsilon
-        for m, _ in rank_priority
+        abs(float(top.metrics[m]) - float(second.metrics[m])) <= tie_epsilon
+        for m, _ in active_metrics
     )
     if is_tie:
         return ModeSelectionDecision(

@@ -5,11 +5,29 @@ import hashlib
 from dataclasses import dataclass
 
 from forgeproof.core.canonical import canonical_json
-from .crypto import VerifyFn, ed25519_verify
+from .crypto import VerifyFn, ed25519_sign, ed25519_verify
 from .journal import AuthorityJournal
 from .projection import AuthorityProjection
 
 TRUST_ROLES = frozenset({"owner", "controller", "workload", "builder", "verifier", "custodian"})
+
+
+def sign_enrollment_request(
+    custodian_private_key: bytes,
+    *,
+    custodian_id: str,
+    key_id: str,
+    role: str,
+    public_key: bytes,
+) -> bytes:
+    """Create an Ed25519 custodian authorization signature over a key enrollment request."""
+    payload = {
+        "custodian_id": custodian_id,
+        "key_id": key_id,
+        "role": role,
+        "public_key_hex": public_key.hex(),
+    }
+    return ed25519_sign(custodian_private_key, b"forgeproof.enroll.v1\x00" + canonical_json(payload))
 
 
 class TrustCustodyError(PermissionError):
@@ -58,6 +76,9 @@ class TrustCustodian:
         role: str,
         public_key: bytes,
         operation_key: str,
+        custodian_signature: bytes | None = None,
+        require_authenticated_custodian: bool = False,
+        bootstrap_root_custodian: bool = False,
     ) -> EnrolledKey:
         """Enroll a key under an explicit role, enforcing pairwise disjointness across roles."""
         if (
@@ -71,40 +92,73 @@ class TrustCustodian:
         ):
             raise ValueError("invalid key enrollment parameters")
 
-        self.projection.replay()
-        pub_hex = public_key.hex()
-        existing = self.projection.conn.execute(
-            "SELECT key_id, role, public_key_hex FROM auth_trust_keys WHERE public_key_hex=? OR key_id=?",
-            (pub_hex, key_id),
-        ).fetchone()
-        if existing is not None:
-            if existing[0] == key_id and existing[1] == role and existing[2] == pub_hex:
-                row = self.projection.conn.execute(
-                    "SELECT enrolled_seq, revoked_seq, compromised_at_seq FROM auth_trust_keys WHERE key_id=?",
-                    (key_id,),
-                ).fetchone()
-                return EnrolledKey(key_id, role, public_key, row[0], row[1], row[2])
-            raise TrustCustodyError(
-                f"key material or key_id '{key_id}' conflicts with existing role '{existing[1]}'"
+        with self.journal.sequenced():
+            self.projection.replay()
+            pub_hex = public_key.hex()
+            existing = self.projection.conn.execute(
+                "SELECT key_id, role, public_key_hex FROM auth_trust_keys WHERE public_key_hex=? OR key_id=?",
+                (pub_hex, key_id),
+            ).fetchone()
+            if existing is not None:
+                if existing[0] == key_id and existing[1] == role and existing[2] == pub_hex:
+                    row = self.projection.conn.execute(
+                        "SELECT enrolled_seq, revoked_seq, compromised_at_seq FROM auth_trust_keys WHERE key_id=?",
+                        (key_id,),
+                    ).fetchone()
+                    return EnrolledKey(key_id, role, public_key, row[0], row[1], row[2])
+                raise TrustCustodyError(
+                    f"key material or key_id '{key_id}' conflicts with existing role '{existing[1]}'"
+                )
+
+            # Prevent self-enrollment of a verifier/builder claiming custodian authority.
+            if custodian_id == key_id and role != "custodian":
+                raise TrustCustodyError("self-approval of non-custodian key denied")
+
+            if require_authenticated_custodian:
+                if bootstrap_root_custodian:
+                    existing_custodians = self.projection.conn.execute(
+                        "SELECT COUNT(*) FROM auth_trust_keys WHERE role='custodian' AND revoked_seq IS NULL"
+                    ).fetchone()[0]
+                    if int(existing_custodians) > 0:
+                        raise TrustCustodyError(
+                            "root custodian already enrolled; subsequent keys require signed custodian authorization"
+                        )
+                    if role != "custodian":
+                        raise TrustCustodyError("bootstrap enrollment may only install a custodian key")
+                else:
+                    if type(custodian_signature) is not bytes or not custodian_signature:
+                        raise TrustCustodyError("authenticated custodian signature required for key enrollment")
+                    cust_key = self.get_key(custodian_id)
+                    if cust_key is None or cust_key.role != "custodian" or cust_key.revoked_seq is not None:
+                        raise TrustCustodyError(
+                            f"custodian '{custodian_id}' is not an active enrolled custodian"
+                        )
+                    msg = b"forgeproof.enroll.v1\x00" + canonical_json(
+                        {
+                            "custodian_id": custodian_id,
+                            "key_id": key_id,
+                            "role": role,
+                            "public_key_hex": pub_hex,
+                        }
+                    )
+                    try:
+                        self.verify_fn(cust_key.public_key, custodian_signature, msg)
+                    except Exception as exc:
+                        raise TrustCustodyError(f"custodian enrollment signature invalid: {exc}") from exc
+
+            entry = self.journal.append(
+                "TRUST_KEY_ENROLLED",
+                key_id,
+                operation_key,
+                {
+                    "custodian_id": custodian_id,
+                    "key_id": key_id,
+                    "role": role,
+                    "public_key_hex": pub_hex,
+                },
             )
-
-        # Prevent self-enrollment of a verifier/builder claiming custodian authority.
-        if custodian_id == key_id and role != "custodian":
-            raise TrustCustodyError("self-approval of non-custodian key denied")
-
-        entry = self.journal.append(
-            "TRUST_KEY_ENROLLED",
-            key_id,
-            operation_key,
-            {
-                "custodian_id": custodian_id,
-                "key_id": key_id,
-                "role": role,
-                "public_key_hex": pub_hex,
-            },
-        )
-        self.projection.replay()
-        return EnrolledKey(key_id, role, public_key, entry.sequence, None, None)
+            self.projection.replay()
+            return EnrolledKey(key_id, role, public_key, entry.sequence, None, None)
 
     def revoke_key(
         self,

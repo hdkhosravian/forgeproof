@@ -24,7 +24,7 @@ class CapacityController:
     def __init__(self, *, caps: dict[str, int], verifier_reserve: int = 1):
         if set(caps) != set(RESOURCE_POOLS) or any(type(v) is not int or v < 1 for v in caps.values()):
             raise ValueError("caps must specify positive ints for host, build, verifier, gateway")
-        if verifier_reserve < 1 or verifier_reserve > caps["verifier"]:
+        if type(verifier_reserve) is not int or verifier_reserve < 1 or verifier_reserve > caps["verifier"] or verifier_reserve > caps["host"]:
             raise ValueError("invalid verifier_reserve")
         self.caps = dict(caps)
         self.verifier_reserve = verifier_reserve
@@ -35,7 +35,7 @@ class CapacityController:
 
     def _effective_cap(self, pool: str, *, is_verifier_critical: bool) -> int:
         if pool == "host" and not is_verifier_critical:
-            return max(1, self.caps["host"] - self.verifier_reserve)
+            return max(0, self.caps["host"] - self.verifier_reserve)
         return self.caps[pool]
 
     def acquire(self, pool: str, work_id: str, *, is_verifier_critical: bool = False) -> str:

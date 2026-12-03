@@ -1,6 +1,7 @@
 """Matched-condition search evaluation with family-clustered uncertainty and failure attribution (T084: AT-M4)."""
 from __future__ import annotations
 
+import math
 import random
 from dataclasses import dataclass
 
@@ -35,6 +36,8 @@ class FamilyClusteredReport:
     total_reviewer_interventions: int
     total_workload_calls: int
     total_resource_cost: float
+    missing_task_ids: tuple[str, ...] = ()
+    matched_population_complete: bool = True
 
 
 def _cluster_bootstrap_ci(
@@ -64,16 +67,53 @@ def compare_search_arms(
     observations: list[TaskRunObservation],
     *,
     seed: int = 20261202,
+    expected_task_ids: set[str] | frozenset[str] | None = None,
+    require_matched_arms: bool = True,
 ) -> dict[str, FamilyClusteredReport]:
     """Compare selected-correct and any-correct outcomes across matched arms with family-clustered CIs."""
+    if not observations:
+        raise ValueError("observations must be non-empty")
+
     by_arm: dict[str, list[TaskRunObservation]] = {}
+    seen_arm_task: set[tuple[str, str]] = set()
+    task_families: dict[str, str] = {}
+    all_observed_tasks: set[str] = set()
+
     for obs in observations:
         if obs.failure_category not in FAILURE_CATEGORIES:
             raise ValueError(f"unknown failure category '{obs.failure_category}'")
+        if type(obs.reviewer_interventions) is not int or obs.reviewer_interventions < 0:
+            raise ValueError("reviewer_interventions must be a non-negative integer")
+        if type(obs.workload_calls) is not int or obs.workload_calls < 0:
+            raise ValueError("workload_calls must be a non-negative integer")
+        if (
+            type(obs.resource_cost_units) not in (int, float)
+            or not math.isfinite(float(obs.resource_cost_units))
+            or obs.resource_cost_units < 0.0
+        ):
+            raise ValueError("resource_cost_units must be a finite non-negative number")
+        key = (obs.arm, obs.task_id)
+        if key in seen_arm_task:
+            raise ValueError(f"duplicate observation for arm='{obs.arm}' task_id='{obs.task_id}'")
+        seen_arm_task.add(key)
+        prev_fam = task_families.get(obs.task_id)
+        if prev_fam is not None and prev_fam != obs.family_id:
+            raise ValueError(f"conflicting family_id for task '{obs.task_id}'")
+        task_families[obs.task_id] = obs.family_id
+        all_observed_tasks.add(obs.task_id)
         by_arm.setdefault(obs.arm, []).append(obs)
 
+    population = set(expected_task_ids) if expected_task_ids is not None else all_observed_tasks
     reports: dict[str, FamilyClusteredReport] = {}
     for arm, items in sorted(by_arm.items()):
+        arm_tasks = {i.task_id for i in items}
+        missing = tuple(sorted(population - arm_tasks))
+        extra = tuple(sorted(arm_tasks - population))
+        if require_matched_arms and (missing or extra):
+            raise ValueError(
+                f"arm '{arm}' does not match frozen task population: missing={list(missing)}, extra={list(extra)}"
+            )
+
         # Group by family so repeated tasks from the same repo family do not inflate sample size.
         fam_sel: dict[str, list[float]] = {}
         fam_any: dict[str, list[float]] = {}
@@ -101,6 +141,8 @@ def compare_search_arms(
             failure_counts=failures,
             total_reviewer_interventions=sum(i.reviewer_interventions for i in items),
             total_workload_calls=sum(i.workload_calls for i in items),
-            total_resource_cost=round(sum(i.resource_cost_units for i in items), 6),
+            total_resource_cost=round(sum(float(i.resource_cost_units) for i in items), 6),
+            missing_task_ids=missing,
+            matched_population_complete=(len(missing) == 0 and len(extra) == 0),
         )
     return reports

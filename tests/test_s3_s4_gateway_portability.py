@@ -174,7 +174,7 @@ class S3S4GatewayPortabilityTests(unittest.TestCase):
             restart_state=state,
             tool_schemas_json='{"tools":[]}',
             optional_excerpts=excerpts,
-            context_limit_tokens=150,
+            context_limit_tokens=200,
             output_reserve_tokens=40,
         )
         self.assertEqual(fit.status, "FIT")

@@ -4,7 +4,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from .context import PreflightResult, preflight_native_context
 from .profiles import ProfileBroker, RouteAuthorizationError, RouteProfile
+
+
+class ContextShortfallError(RouteAuthorizationError):
+    """Raised when native context preflight fails closed with CONTEXT_SHORTFALL before provider dispatch."""
+
+    def __init__(self, message: str, *, preflight: PreflightResult):
+        super().__init__(message)
+        self.preflight = preflight
 
 
 @dataclass(frozen=True)
@@ -75,6 +84,8 @@ class MultiRouteResolver:
         required_compartments: frozenset[str],
         requested_operation: str,
         payload: dict[str, Any],
+        context_preflight: PreflightResult | None = None,
+        preflight_inputs: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         # Re-authorize at every call so revoking an alternate profile takes immediate effect.
         profile = self.broker.authorize_route(
@@ -83,6 +94,19 @@ class MultiRouteResolver:
             required_compartments=required_compartments,
             requested_operation=requested_operation,
         )
+        # Fail closed on context shortfall BEFORE invoking any provider adapter.
+        pf = context_preflight
+        if pf is None and preflight_inputs is not None:
+            pf_kwargs = dict(preflight_inputs)
+            pf_kwargs.setdefault("context_limit_tokens", profile.context_limit_tokens)
+            pf = preflight_native_context(**pf_kwargs)
+        if pf is not None:
+            if pf.status != "FIT" or pf.total_tokens > profile.context_limit_tokens:
+                raise ContextShortfallError(
+                    f"context shortfall on '{profile.profile_id}': {pf.total_tokens} > {profile.context_limit_tokens}",
+                    preflight=pf,
+                )
+
         adapter = self._adapters[session.adapter_name]
         result = adapter(profile, payload)
         if "effective_model" in result:
@@ -93,12 +117,19 @@ class MultiRouteResolver:
                 )
         else:
             observed_model = profile.observed_effective_model
+
+        units = result.get("units")
+        usage_disposition = result.get("usage_disposition")
+        if usage_disposition is None:
+            usage_disposition = "MEASURED" if (type(units) is int and units >= 0) else "UNKNOWN"
         self._accounting.setdefault(session.accounting_namespace, []).append(
             {
                 "profile_id": profile.profile_id,
                 "session": session.session_namespace,
                 "effective_model": observed_model,
-                "units": result.get("units", 1),
+                "units": units,
+                "usage_disposition": usage_disposition,
+                "usage": result.get("usage"),
             }
         )
         return result

@@ -1,6 +1,7 @@
 """Extreme quality mode: challenge waves, applicable axes, powered saturation, and shortfall (T081: AT-R06, AT-F07)."""
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 
@@ -38,30 +39,47 @@ def evaluate_extreme_mode(
     residual_risk_reviewer_approved: bool = False,
     expired: bool = False,
 ) -> ExtremeModeDecision:
-    """Enforce extreme mode challenge, axis coverage, saturation reset on incumbent change, and shortfall.
+    """Enforce extreme mode challenge, axis coverage, wave_id deduplication, saturation reset on incumbent change, and shortfall.
 
-    - Repeated (non-novel), underpowered, or infrastructure-failed waves add ZERO saturation credit.
+    - Duplicate wave_id entries add ZERO saturation credit.
+    - Repeated (non-novel), underpowered, non-finite-power, or infrastructure-failed waves add ZERO saturation credit.
     - When a wave confirms a material improvement and changes the incumbent, prior saturation credit resets to 0.
     - Expiry with any unmet criterion emits explicit QUALITY_SHORTFALL.
     """
     current_incumbent = initial_incumbent_id
+    retired_incumbents: set[str] = set()
+    seen_wave_ids: set[str] = set()
     covered_for_incumbent: set[str] = set()
     powered_no_gain = 0
 
     for wave in waves:
+        if not wave.wave_id or wave.wave_id in seen_wave_ids:
+            # Duplicate or unnamed wave_id replay adds ZERO saturation credit.
+            continue
+        seen_wave_ids.add(wave.wave_id)
         if wave.infrastructure_failure:
             continue
         if wave.target_incumbent_id != current_incumbent:
-            # Wave targeted an older incumbent; cannot credit current incumbent.
+            # Wave targeted an older or mismatched incumbent; cannot credit current incumbent.
             continue
         if wave.material_improvement_confirmed and wave.new_incumbent_id:
+            if wave.new_incumbent_id == current_incumbent or wave.new_incumbent_id in retired_incumbents:
+                # Reject cycling back to current or previously retired incumbent.
+                continue
             # Incumbent changed -> reset saturation credit and axis coverage for new incumbent!
+            retired_incumbents.add(current_incumbent)
             current_incumbent = wave.new_incumbent_id
             covered_for_incumbent = set()
             powered_no_gain = 0
             continue
-        if not wave.novel or not wave.powered or wave.statistical_power < min_statistical_power:
-            # Repeated or underpowered wave adds ZERO saturation credit.
+        if (
+            not wave.novel
+            or not wave.powered
+            or type(wave.statistical_power) not in (int, float)
+            or not math.isfinite(float(wave.statistical_power))
+            or float(wave.statistical_power) < min_statistical_power
+        ):
+            # Repeated, underpowered, or non-finite wave adds ZERO saturation credit.
             continue
         if wave.axis in applicable_axes:
             covered_for_incumbent.add(wave.axis)

@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 SPLIT_NAMES = frozenset({"dev", "restricted_promotion", "sealed_final"})
+_SPLIT_CHRONOLOGY_ORDER = ("dev", "restricted_promotion", "sealed_final")
 
 
 class SplitLeakageError(PermissionError):
@@ -21,13 +22,15 @@ class BenchmarkCase:
 
 
 class CustodySplitManifest:
-    """Enforces zero leakage between sealed_final cases and optimizer-visible dev/example/index/trace views."""
+    """Enforces zero leakage across ALL custody splits (dev, restricted_promotion, sealed_final)."""
 
     def __init__(self, cases: list[BenchmarkCase]):
         self._cases: dict[str, BenchmarkCase] = {}
         for c in cases:
             if c.split not in SPLIT_NAMES:
                 raise ValueError(f"invalid split '{c.split}'")
+            if type(c.timestamp_s) is not int:
+                raise ValueError(f"invalid timestamp_s for case '{c.case_id}'")
             if c.case_id in self._cases:
                 raise SplitLeakageError(f"duplicate benchmark case_id '{c.case_id}'")
             self._cases[c.case_id] = c
@@ -43,44 +46,59 @@ class CustodySplitManifest:
         return ancestors
 
     def _validate_disjointness(self) -> None:
-        sealed = [c for c in self._cases.values() if c.split == "sealed_final"]
-        non_sealed = [c for c in self._cases.values() if c.split != "sealed_final"]
+        by_split: dict[str, list[BenchmarkCase]] = {s: [] for s in _SPLIT_CHRONOLOGY_ORDER}
+        for c in self._cases.values():
+            by_split[c.split].append(c)
 
-        sealed_families = {c.family_id for c in sealed}
-        sealed_fps = {c.content_fingerprint for c in sealed}
-        sealed_ids = {c.case_id for c in sealed}
+        # Pairwise family, content fingerprint, and transitive derivation disjointness across ALL split pairs.
+        split_order = _SPLIT_CHRONOLOGY_ORDER
+        for i, earlier_split in enumerate(split_order):
+            earlier_cases = by_split[earlier_split]
+            if not earlier_cases:
+                continue
+            earlier_families = {c.family_id for c in earlier_cases}
+            earlier_fps = {c.content_fingerprint for c in earlier_cases}
+            earlier_ids = {c.case_id for c in earlier_cases}
+            max_earlier_ts = max(c.timestamp_s for c in earlier_cases)
 
-        min_sealed_ts = min((c.timestamp_s for c in sealed), default=None)
+            for later_split in split_order[i + 1 :]:
+                later_cases = by_split[later_split]
+                if not later_cases:
+                    continue
+                later_families = {c.family_id for c in later_cases}
+                later_fps = {c.content_fingerprint for c in later_cases}
+                later_ids = {c.case_id for c in later_cases}
+                min_later_ts = min(c.timestamp_s for c in later_cases)
 
-        for c in non_sealed:
-            if c.family_id in sealed_families:
-                raise SplitLeakageError(
-                    f"family '{c.family_id}' leaks between {c.split} ('{c.case_id}') and sealed_final"
-                )
-            if c.content_fingerprint in sealed_fps:
-                raise SplitLeakageError(
-                    f"duplicate content fingerprint leaks between {c.split} ('{c.case_id}') and sealed_final"
-                )
-            anc = self._ancestors(c)
-            leaked_sealed = anc & sealed_ids
-            if leaked_sealed:
-                raise SplitLeakageError(
-                    f"derivation '{c.case_id}' transitively descends from sealed case(s) {sorted(leaked_sealed)}"
-                )
-            if min_sealed_ts is not None and c.split == "dev" and c.timestamp_s > min_sealed_ts:
-                raise SplitLeakageError(
-                    f"chronology violation: dev case '{c.case_id}' post-dates sealed_final"
-                )
-
-        # Also check sealed cases aren't transitively derived from non-sealed cases.
-        non_sealed_ids = {c.case_id for c in non_sealed}
-        for c in sealed:
-            anc = self._ancestors(c)
-            leaked_non_sealed = anc & non_sealed_ids
-            if leaked_non_sealed:
-                raise SplitLeakageError(
-                    f"sealed case '{c.case_id}' transitively derived from non-sealed {sorted(leaked_non_sealed)}"
-                )
+                shared_families = earlier_families & later_families
+                if shared_families:
+                    raise SplitLeakageError(
+                        f"family {sorted(shared_families)} leaks between {earlier_split} and {later_split}"
+                    )
+                shared_fps = earlier_fps & later_fps
+                if shared_fps:
+                    raise SplitLeakageError(
+                        f"duplicate content fingerprint leaks between {earlier_split} and {later_split}"
+                    )
+                for c in earlier_cases:
+                    leaked = self._ancestors(c) & later_ids
+                    if leaked:
+                        raise SplitLeakageError(
+                            f"derivation '{c.case_id}' in {earlier_split} transitively descends from "
+                            f"{later_split} case(s) {sorted(leaked)}"
+                        )
+                for c in later_cases:
+                    leaked = self._ancestors(c) & earlier_ids
+                    if leaked:
+                        raise SplitLeakageError(
+                            f"derivation '{c.case_id}' in {later_split} transitively descends from "
+                            f"{earlier_split} case(s) {sorted(leaked)}"
+                        )
+                if max_earlier_ts > min_later_ts:
+                    raise SplitLeakageError(
+                        f"chronology violation: {earlier_split} case post-dates {later_split} "
+                        f"({max_earlier_ts} > {min_later_ts})"
+                    )
 
     def optimizer_visible_cases(self) -> tuple[BenchmarkCase, ...]:
         """Return ONLY dev cases; sealed_final and restricted_promotion stay strictly inaccessible."""

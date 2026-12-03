@@ -51,34 +51,83 @@ def _send(connection, document):
     connection.sendall(raw)
 
 
-def _dispatch(controller, principal, request, packet_reader=None):
+def _parse_signed_document(raw):
+    from forgeproof.authority.policy import SignedDocument
+    if type(raw) is not dict or set(raw) != {'body', 'signer', 'signature'}:
+        raise ValueError('invalid signed document envelope')
+    if type(raw['signer']) is not str or not raw['signer'] or type(raw['signature']) is not str:
+        raise ValueError('invalid signed document fields')
+    return SignedDocument(raw['body'], raw['signer'], bytes.fromhex(raw['signature']))
+
+
+def _dispatch(controller, principal, request, packet_reader=None, assisted_importer=None):
     if (type(request) is not dict or set(request) != {'version', 'op', 'params'} or
             type(request['version']) is not int or request['version'] != 1 or
             type(request['op']) is not str or type(request['params']) is not dict):
         raise ValueError('invalid protocol frame or version')
     op, params = request['op'], request['params']
-    shapes = {'submit': {'intent', 'request'}, 'status': {'task'}, 'replay': {'task', 'cursor'},
-              'steer': {'task', 'intent', 'expected_version', 'text'},
-              'pause': {'task', 'intent', 'expected_version'}, 'cancel': {'task', 'intent', 'expected_version'},
-              'fetch': {'task'}}
-    if op not in shapes or set(params) != shapes[op]:
+    shapes = {
+        'submit': ({'intent', 'request'}, set()),
+        'status': ({'task'}, set()),
+        'replay': ({'task', 'cursor'}, {'limit', 'compact'}),
+        'steer': ({'task', 'intent', 'expected_version', 'text'}, set()),
+        'pause': ({'task', 'intent', 'expected_version'}, set()),
+        'cancel': ({'task', 'intent', 'expected_version'}, set()),
+        'amend': ({'task', 'intent', 'expected_version', 'document'}, set()),
+        'continue_epoch': ({'task', 'intent', 'expected_version', 'document'}, set()),
+        'assisted_import': (
+            {'task', 'expected_task', 'base_oid', 'expected_base_oid', 'patch_b64', 'observed_model', 'profile_id', 'operation_key'},
+            {'opaque_usage', 'requested_action', 'requested_roles', 'search_enabled'},
+        ),
+        'recover': ({'task'}, set()),
+        'fetch': ({'task'}, set()),
+    }
+    if op not in shapes:
+        raise ValueError('unsupported operation or parameters')
+    required_keys, optional_keys = shapes[op]
+    param_keys = set(params)
+    if not required_keys.issubset(param_keys) or not param_keys.issubset(required_keys | optional_keys):
         raise ValueError('unsupported operation or parameters')
     if op == 'fetch':
         if packet_reader is None:
             raise ValueError('fixture packet reads unavailable')
         return packet_reader(principal, params['task'])
+    if op == 'recover':
+        return controller.recover_task(principal, params['task'])
+    if op in ('amend', 'continue_epoch'):
+        doc = _parse_signed_document(params['document'])
+        return getattr(controller, op)(
+            principal,
+            params['task'],
+            params['intent'],
+            params['expected_version'],
+            doc,
+        )
+    if op == 'assisted_import':
+        import base64
+        if assisted_importer is None:
+            raise ValueError('assisted import unavailable')
+        if type(params['patch_b64']) is not str:
+            raise ValueError('invalid patch_b64')
+        patch_bytes = base64.b64decode(params['patch_b64'].encode('ascii'), validate=True)
+        call_kwargs = {k: v for k, v in params.items() if k != 'patch_b64'}
+        call_kwargs['patch_bytes'] = patch_bytes
+        if 'requested_roles' in call_kwargs and isinstance(call_kwargs['requested_roles'], list):
+            call_kwargs['requested_roles'] = tuple(call_kwargs['requested_roles'])
+        return assisted_importer(principal, **call_kwargs)
     return getattr(controller, op)(principal, **params)
 
 
 class FixtureSocketServer:
     """One single-writer fixture controller; the embedding process owns its lifecycle."""
-    def __init__(self, path, controller, *, principal, allowed_uid, packet_reader=None):
+    def __init__(self, path, controller, *, principal, allowed_uid, packet_reader=None, assisted_importer=None):
         if type(principal) is not str or not principal or type(allowed_uid) is not int or allowed_uid < 0:
             raise ValueError('invalid fixture identity mapping')
         self.path = Path(path).absolute()
         _directory(self.path, os.geteuid())
         self.controller, self.principal, self.allowed_uid = controller, principal, allowed_uid
         self.packet_reader = packet_reader
+        self.assisted_importer = assisted_importer
         self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         bound = False
         try:
@@ -104,7 +153,13 @@ class FixtureSocketServer:
                 if _peer_uid(connection) != self.allowed_uid:
                     raise PermissionError('unauthorized peer')
                 request = _receive(connection)
-                result = _dispatch(self.controller, self.principal, request, self.packet_reader)
+                result = _dispatch(
+                    self.controller,
+                    self.principal,
+                    request,
+                    self.packet_reader,
+                    self.assisted_importer,
+                )
                 _send(connection, {'ok': True, 'result': result})
             except (ValueError, TypeError, LookupError, PermissionError, OSError, sqlite3.Error):
                 try:

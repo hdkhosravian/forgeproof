@@ -6,22 +6,25 @@ import os
 import pty
 import select
 import subprocess
+import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from forgeproof.authority.assisted_gate import AssistedGateInputs
-from forgeproof.authority.crypto import ed25519_sign
+from forgeproof.authority.crypto import ed25519_public_key_from_private, ed25519_sign
 from forgeproof.authority.evidence import EvidenceLedger
 from forgeproof.authority.journal import AuthorityJournal
 from forgeproof.authority.leases import LeaseManager, SuspendAwareClock
 from forgeproof.authority.mailbox import JournaledMailbox
 from forgeproof.authority.projection import AuthorityProjection
 from forgeproof.authority.signoffs import GateSignoffLedger, canonical_gate_body, sign_gate_body
-from forgeproof.authority.trust import TrustCustodian
+from forgeproof.authority.trust import TrustCustodian, WitnessedReceipt
 from forgeproof.build.isolated import run_isolated_build
 from forgeproof.controller.assisted_import import AssistedImportController
+from forgeproof.core.canonical import canonical_json
 from forgeproof.delivery.mailbox_reads import FencedMailboxReader
 from forgeproof.gateway.http_adapters import (
     AnthropicMessagesAdapter,
@@ -67,28 +70,57 @@ def run_assisted_pilot_e2e(
     root = Path(work_dir)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     blobs = BlobStore(root / "blobs")
-    journal_path = root / "journal.jsonl"
-    witness_path = root / "witness.json"
+    journal_path = root / "journal" / "journal.jsonl"
+    witness_path = root / "witness" / "witness.json"
     db_path = root / "projection.sqlite3"
     now = [1000.0]
     clock = SuspendAwareClock(lambda: now[0], lambda: now[0], lambda: now[0], clock_uncertainty_s=1.0)
 
-    journal = AuthorityJournal(journal_path, witness_path, blobs, clock=lambda: now[0])
+    journal = AuthorityJournal(
+        journal_path,
+        witness_path,
+        blobs,
+        clock=lambda: now[0],
+        require_distinct_witness_domain=True,
+    )
     proj = AuthorityProjection(db_path, journal)
     trust = TrustCustodian(journal, proj)  # Uses REAL RFC 8032 Ed25519 default!
     signoffs = GateSignoffLedger(journal, trust)
     leases = LeaseManager(journal, proj, clock)
     evidence = EvidenceLedger(journal, proj)
-    mailbox = JournaledMailbox(journal, proj, leases, evidence)
-    reader = FencedMailboxReader(journal, proj, blobs, clock=lambda: now[0], acl_check=lambda _r, _t: True)
+    mailbox = JournaledMailbox(
+        journal,
+        proj,
+        leases,
+        evidence,
+        trust=trust,
+        target_observer=lambda _t, _s: "MATCHED_AT_OBSERVATION",
+        require_verified_evidence=True,
+    )
+    reader = FencedMailboxReader(
+        journal,
+        proj,
+        blobs,
+        clock=lambda: now[0],
+        acl_check=lambda _r, _t: True,
+        target_observer=lambda _t, _s: "MATCHED_AT_OBSERVATION",
+        require_trusted_target_observer=True,
+    )
 
-    # Enroll independent reviewer key for T060 Ed25519 signoff.
+    # Enroll independent reviewer key for T060 Ed25519 signoff and independent verifier key for receipt verification.
     trust.enroll_key(
         custodian_id="root-custodian",
         key_id=reviewer_key_id,
         role="custodian",
         public_key=reviewer_public_key,
         operation_key="enroll-reviewer",
+    )
+    trust.enroll_key(
+        custodian_id="root-custodian",
+        key_id="verifier-1",
+        role="verifier",
+        public_key=ed25519_public_key_from_private(verifier_private_key),
+        operation_key="enroll-verifier-1",
     )
     evidence_digest = hashlib.sha256(b"t060-isolation-recovery-deployment-evidence").hexdigest()
     body = canonical_gate_body(
@@ -159,8 +191,34 @@ def run_assisted_pilot_e2e(
         operation_key="lease-pilot-1",
     )
 
-    base_oid = "a" * 40
-    patch_bytes = b"def next_int(x: int) -> int:\n    return x + 1\n"
+    # Create a real pinned local Git base commit and unified diff patch for exact Git application.
+    repo_dir = root / "pinned_repo"
+    repo_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    base_source = b"def next_int(x: int) -> int:\n    return x\n"
+    (repo_dir / "next_integer.py").write_bytes(base_source)
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Forgeproof Pilot",
+        "GIT_AUTHOR_EMAIL": "pilot@forgeproof.local",
+        "GIT_COMMITTER_NAME": "Forgeproof Pilot",
+        "GIT_COMMITTER_EMAIL": "pilot@forgeproof.local",
+    }
+    subprocess.run(["git", "init", "-q"], cwd=repo_dir, env=git_env, check=True)
+    subprocess.run(["git", "add", "next_integer.py"], cwd=repo_dir, env=git_env, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "pinned base"], cwd=repo_dir, env=git_env, check=True)
+    base_oid = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=repo_dir, env=git_env, text=True
+    ).strip()
+
+    patch_bytes = (
+        b"diff --git a/next_integer.py b/next_integer.py\n"
+        b"--- a/next_integer.py\n"
+        b"+++ b/next_integer.py\n"
+        b"@@ -1,2 +1,2 @@\n"
+        b" def next_int(x: int) -> int:\n"
+        b"-    return x\n"
+        b"+    return x + 1\n"
+    )
     importer = AssistedImportController(journal, proj, blobs)
     imported = importer.import_patch(
         gate=gate,
@@ -198,7 +256,47 @@ def run_assisted_pilot_e2e(
         except ValueError:
             denials += 1
 
-    # Isolated build & external independent verification.
+    # Isolated build applying exact imported patch via git apply onto pinned base.
+    def _apply_git_patch(base_files: dict[str, bytes], raw_patch: bytes) -> dict[str, bytes]:
+        with tempfile.TemporaryDirectory(dir=root) as apply_tmp:
+            wt = Path(apply_tmp) / "wt"
+            subprocess.run(["git", "clone", "-q", str(repo_dir), str(wt)], env=git_env, check=True)
+            subprocess.run(["git", "checkout", "-q", base_oid], cwd=wt, env=git_env, check=True)
+            proc = subprocess.run(
+                ["git", "apply", "--check", "-"],
+                input=raw_patch,
+                cwd=wt,
+                env=git_env,
+                capture_output=True,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"git apply --check failed: {proc.stderr.decode('utf-8', errors='replace')}")
+            subprocess.run(["git", "apply", "-"], input=raw_patch, cwd=wt, env=git_env, check=True)
+            return {**base_files, "next_integer.py": (wt / "next_integer.py").read_bytes()}
+
+    def _external_behavioral_driver(raw_artifact: bytes, _challenge: bytes) -> tuple[bool, str]:
+        with tempfile.TemporaryDirectory(dir=root) as vtmp:
+            art = Path(vtmp) / "next_integer.py"
+            art.write_bytes(raw_artifact)
+            driver_code = (
+                "import importlib.util, sys\n"
+                "spec = importlib.util.spec_from_file_location('cand', sys.argv[1])\n"
+                "mod = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(mod)\n"
+                "for x in (-5, -1, 0, 1, 41, 999):\n"
+                "    assert mod.next_int(x) == x + 1, f'failed for {x}'\n"
+                "print('BEHAVIORAL_OK')\n"
+            )
+            res = subprocess.run(
+                [sys.executable, "-I", "-c", driver_code, str(art)],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+            )
+            ok = res.returncode == 0 and "BEHAVIORAL_OK" in res.stdout
+            detail = "external subprocess behavioral check passed" if ok else f"behavioral failure: {res.stderr.strip()}"
+            return ok, detail
+
     img_digest = "b" * 64
     host = QualifiedWorkerHost(
         HostProfile(
@@ -207,7 +305,7 @@ def run_assisted_pilot_e2e(
             arch="x86_64",
             service_identity="forgeproof-worker",
             image_digest=img_digest,
-            isolation_backend="synthetic-isolated-fixture",
+            isolation_backend="local-process-isolated",
             boot_path="/usr/libexec/forgeproof-guest-boot",
         ),
         approved_image_digests=frozenset({img_digest}),
@@ -221,9 +319,9 @@ def run_assisted_pilot_e2e(
         blob_store=blobs,
         lease_id="lease-pilot-1",
         incarnation=inc,
-        base_files={"next_integer.py": b"def next_int(x: int) -> int:\n    return x\n"},
+        base_files={"next_integer.py": base_source},
         patch_bytes=patch_bytes,
-        apply_patch_fn=lambda base, patch: {**base, "next_integer.py": patch},
+        apply_patch_fn=_apply_git_patch,
         recipe_fn=lambda _sb, files: {"out/next_integer.py": files["next_integer.py"]},
         declared_outputs=("out/next_integer.py",),
         environment_digest="c" * 64,
@@ -239,12 +337,31 @@ def run_assisted_pilot_e2e(
     v_rcpt = iso_verifier.verify_subject(
         criterion="successor",
         expected_subject_digest=build_res.products[0].sha256,
-        driver_id="successor-external-driver",
-        driver_fn=lambda raw, _ch: (b"return x + 1" in raw, "external check passed"),
+        driver_id="successor-external-subprocess-driver",
+        driver_fn=_external_behavioral_driver,
         guest_runner_fn=lambda _raw: {"self_report": "PASS"},
     )
     if v_rcpt.observation.outcome != "PASS":
         raise RuntimeError("isolated verification failed during pilot")
+
+    receipt_body = {
+        "task": task,
+        "subject": build_res.manifest_digest,
+        "build_digest": build_res.manifest_digest,
+        "product_digest": build_res.products[0].sha256,
+        "criterion": "successor",
+        "outcome": v_rcpt.observation.outcome,
+        "driver_id": "successor-external-subprocess-driver",
+    }
+    pilot_receipt = WitnessedReceipt(
+        receipt_id=f"rcpt-{task}-successor",
+        signer_key_id="verifier-1",
+        body=receipt_body,
+        signature=ed25519_sign(
+            verifier_private_key,
+            b"forgeproof.receipt.v1\x00" + canonical_json(receipt_body),
+        ),
+    )
 
     packet_blob = blobs.seal(
         blobs.stage(
@@ -264,19 +381,32 @@ def run_assisted_pilot_e2e(
         epoch_id="ep-pilot-1",
         incarnation=inc,
         lease_id="lease-pilot-1",
-        target_status="MATCHED_AT_OBSERVATION",
         access_until_s=1900,
         operation_key="pub-pilot-1",
+        receipts=(pilot_receipt,),
+        build_record_digest=build_res.manifest_digest,
     )
     if pub.status != "PUBLISHED":
         raise RuntimeError(f"pilot publish failed: {pub.status} ({pub.reason})")
 
     # Simulate full controller restart: close SQLite projection, reopen fresh journal + projection, read packet.
     proj.close()
-    restarted_journal = AuthorityJournal(journal_path, witness_path, blobs, clock=lambda: now[0])
+    restarted_journal = AuthorityJournal(
+        journal_path,
+        witness_path,
+        blobs,
+        clock=lambda: now[0],
+        require_distinct_witness_domain=True,
+    )
     restarted_proj = AuthorityProjection(db_path, restarted_journal)
     restarted_reader = FencedMailboxReader(
-        restarted_journal, restarted_proj, blobs, clock=lambda: now[0], acl_check=lambda _r, _t: True
+        restarted_journal,
+        restarted_proj,
+        blobs,
+        clock=lambda: now[0],
+        acl_check=lambda _r, _t: True,
+        target_observer=lambda _t, _s: "MATCHED_AT_OBSERVATION",
+        require_trusted_target_observer=True,
     )
     fenced_read = restarted_reader.read_packet(task=task, recipient=owner_key_id)
     reconstructed_ok = (
@@ -323,6 +453,10 @@ def run_managed_dual_route_integration(
 
     q_primary = qualify_live_http_profile(profile=primary_profile, adapter=haiku_adapter)
     q_secondary = qualify_live_http_profile(profile=secondary_profile, adapter=secondary_adapter)
+    if not q_primary.qualified:
+        raise RouteAuthorizationError(f"primary route '{primary_profile.profile_id}' failed qualification")
+    if not q_secondary.qualified:
+        raise RouteAuthorizationError(f"secondary route '{secondary_profile.profile_id}' failed qualification")
 
     broker = ProfileBroker(
         allowlisted_profiles={primary_profile.profile_id, secondary_profile.profile_id},
@@ -331,21 +465,32 @@ def run_managed_dual_route_integration(
     broker.register_profile(primary_profile, broker_credential_ref=primary_profile.auth_ref)
     broker.register_profile(secondary_profile, broker_credential_ref=secondary_profile.auth_ref)
 
+    def _extract_usage(usage: dict[str, int | str]) -> tuple[int | None, str]:
+        if isinstance(usage, dict):
+            if isinstance(usage.get("total_tokens"), int):
+                return int(usage["total_tokens"]), "MEASURED"
+            if isinstance(usage.get("input_tokens"), int) and isinstance(usage.get("output_tokens"), int):
+                return int(usage["input_tokens"]) + int(usage["output_tokens"]), "MEASURED"
+            if isinstance(usage.get("prompt_tokens"), int) and isinstance(usage.get("completion_tokens"), int):
+                return int(usage["prompt_tokens"]) + int(usage["completion_tokens"]), "MEASURED"
+        return None, "UNKNOWN"
+
+    def _wrap_adapter(adapter: AnthropicMessagesAdapter | OpenAICompatibleAdapter):
+        def _call(prof: RouteProfile, pay: dict[str, Any]) -> dict[str, Any]:
+            res = adapter.invoke(prof, pay)
+            units, disposition = _extract_usage(res.usage)
+            return {
+                "effective_model": res.effective_model,
+                "units": units,
+                "usage_disposition": disposition,
+                "usage": res.usage,
+                "provider_request_id": res.provider_request_id,
+            }
+        return _call
+
     resolver = MultiRouteResolver(broker)
-    resolver.register_adapter(
-        "anthropic_http",
-        lambda prof, pay: {
-            "effective_model": haiku_adapter.invoke(prof, pay).effective_model,
-            "units": 1,
-        },
-    )
-    resolver.register_adapter(
-        "openai_compat_http",
-        lambda prof, pay: {
-            "effective_model": secondary_adapter.invoke(prof, pay).effective_model,
-            "units": 1,
-        },
-    )
+    resolver.register_adapter("anthropic_http", _wrap_adapter(haiku_adapter))
+    resolver.register_adapter("openai_compat_http", _wrap_adapter(secondary_adapter))
     resolver.bind_profile_adapter(primary_profile.profile_id, "anthropic_http")
     resolver.bind_profile_adapter(secondary_profile.profile_id, "openai_compat_http")
 
@@ -504,9 +649,13 @@ def run_linux_pty_smoke(command: list[str], *, timeout_s: float = 5.0) -> tuple[
                         break
                 break
         if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=2)
-            return -1, output.decode("utf-8", errors="replace")
+            remaining = max(0.05, deadline - time.monotonic())
+            try:
+                proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2)
+                return -1, output.decode("utf-8", errors="replace")
         return int(proc.returncode), output.decode("utf-8", errors="replace")
     finally:
         if slave_fd >= 0:
@@ -544,7 +693,7 @@ def run_os_packaging_harness(
     )
     unit_name, unit_content = generate_service_unit(
         os_target=v2_manifest.os_target,
-        exec_path=str(Path(sandbox_home) / "bin" / "opencode-v2"),
+        exec_path=str(Path(sandbox_home) / "bin" / "forgeproof-controller"),
         socket_path=str(Path(sandbox_home) / v2_manifest.socket_rel_dir / "controller.sock"),
     )
     unit_path = Path(sandbox_home) / "services" / unit_name

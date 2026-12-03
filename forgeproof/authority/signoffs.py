@@ -23,6 +23,14 @@ SIGNOFF_GATES = frozenset(
     }
 )
 
+SIGNOFF_GATE_ROLES: dict[str, frozenset[str]] = {
+    "T040_ADR_REVIEW": frozenset({"owner", "custodian"}),
+    "T060_ASSISTED_PILOT": frozenset({"custodian"}),
+    "T102_A4_EXPERT": frozenset({"owner"}),
+    "T106_RELEASE_MATRIX": frozenset({"owner"}),
+    "T107_DESTINATION_MERGE_GRANT": frozenset({"owner"}),
+}
+
 
 class GateSignoffError(PermissionError):
     """Gate sign-off is missing, tampered, self-approved, revoked, or bound to stale artifacts."""
@@ -81,11 +89,26 @@ def digest_artifacts(artifacts: dict[str, bytes]) -> str:
 
 def compute_t106_matrix_digest(
     matrix: ReleaseCompatibilityMatrix,
-    observed_at_results: dict[str, str],
+    observed_at_results: dict[str | tuple[str, str, str, str, str], str],
     observed_metrics: dict[str, float],
 ) -> str:
     """Compute canonical digest binding full release matrix combinations, alarms, excluded modes, and evidence."""
-    canonical_metrics = {k: f"{float(v):.6f}" for k, v in sorted(observed_metrics.items())}
+    import math
+
+    canonical_metrics: dict[str, str] = {}
+    for k, v in sorted(observed_metrics.items()):
+        if type(v) not in (int, float) or not math.isfinite(float(v)):
+            raise ValueError(f"non-finite observed metric for '{k}'")
+        canonical_metrics[k] = f"{float(v):.6f}"
+
+    canonical_at: dict[str, str] = {}
+    for raw_key, status in observed_at_results.items():
+        if isinstance(raw_key, tuple) and len(raw_key) == 5:
+            norm_key = f"{'/'.join(raw_key[:4])}:{raw_key[4]}"
+        else:
+            norm_key = str(raw_key)
+        canonical_at[norm_key] = str(status)
+
     combos_payload = [
         {
             "role": c.role,
@@ -117,7 +140,7 @@ def compute_t106_matrix_digest(
                 "combinations": combos_payload,
                 "alarms": alarms_payload,
                 "excluded_modes": sorted(matrix.excluded_modes),
-                "observed_at_results": dict(sorted(observed_at_results.items())),
+                "observed_at_results": dict(sorted(canonical_at.items())),
                 "observed_metrics": canonical_metrics,
             }
         )
@@ -148,6 +171,13 @@ class GateSignoffLedger:
         """Verify Ed25519 signature, role scope, and non-self-approval before journaling a gate sign-off."""
         if not subject_id or len(artifact_digest) != 64 or not author_or_challenger_id:
             raise ValueError("subject_id, 64-char artifact_digest, and author_or_challenger_id are required")
+        allowed_roles = SIGNOFF_GATE_ROLES.get(gate_id)
+        if allowed_roles is None:
+            raise ValueError(f"unsupported signoff gate: {gate_id}")
+        if expected_role not in allowed_roles:
+            raise GateSignoffError(
+                f"role '{expected_role}' is not authorized for gate '{gate_id}' (allowed: {sorted(allowed_roles)})"
+            )
         body = canonical_gate_body(
             gate_id=gate_id,
             subject_id=subject_id,
@@ -212,6 +242,9 @@ class GateSignoffLedger:
         author_or_challenger_id: str,
     ) -> SignedGateApproval:
         """Re-verify the journaled Ed25519 sign-off against current trust custody and exact artifact digest."""
+        allowed_roles = SIGNOFF_GATE_ROLES.get(gate_id)
+        if allowed_roles is None or expected_role not in allowed_roles:
+            raise GateSignoffError(f"role '{expected_role}' is not authorized for gate '{gate_id}'")
         self.journal.verify_continuity()
         entity = f"{gate_id}:{subject_id}"
         matched = [

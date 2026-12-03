@@ -97,8 +97,8 @@ class S6LearningRegistryOpsTests(unittest.TestCase):
             self.assertEqual(s2.planned_improvement_stages, 6 * k)
 
         # T087 (AT-H2, AT-R08): Triggers, scoped conflict on model B only, exact 23,999/24,000/24,001 char cap!
-        sk1 = DeclarativeSkill("sk1", "1.0", "rev1", "py", r"sqlite\s+lock", ("postgres error",), "use WAL mode")
-        sk2 = DeclarativeSkill("sk2", "1.0", "rev1", "py", r"timeout", (), "retry with backoff")
+        sk1 = DeclarativeSkill("sk1", "1.0", "rev1", "py", r"sqlite\s+lock", ("postgres error",), "use WAL mode", supported_models=frozenset({"haiku", "model-A", "model-B"}))
+        sk2 = DeclarativeSkill("sk2", "1.0", "rev1", "py", r"timeout", (), "retry with backoff", supported_models=frozenset({"haiku", "model-A", "model-B"}))
         self.assertTrue(skill_activates(sk1, "hit sqlite lock error"))
         self.assertFalse(skill_activates(sk1, "postgres error"))
 

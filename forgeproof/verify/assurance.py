@@ -1,17 +1,21 @@
 """A3 adverse-condition verification gate and A4 incumbent-controlled formal approval gate (T101, T102: AT-R03, AT-C01)."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Callable
 
 from forgeproof.authority.crypto import CryptoError, ed25519_verify
 from forgeproof.authority.trust import TrustCustodian, TrustCustodyError, WitnessedReceipt
+from forgeproof.storage.blobs import BlobIntegrityError, BlobStore
 from forgeproof.verify.isolated import (
     IsolatedVerificationReceipt,
     IsolatedVerifier,
     VerificationIsolationError,
     verify_isolated_receipt,
 )
+
+_HEX64 = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
 
 
 @dataclass(frozen=True)
@@ -174,8 +178,11 @@ def evaluate_a4_gate(
     incumbent_verifier_receipt: WitnessedReceipt | None,
     expert_approval_receipt: WitnessedReceipt | None,
     incumbent_verifier_key_ids: frozenset[str],
+    blob_store: BlobStore | None = None,
+    formal_checker_receipts: tuple[WitnessedReceipt, ...] | None = None,
+    require_verified_formal_artifacts: bool = False,
 ) -> A4GateDecision:
-    """Enforce incumbent-controlled A4 approval, policy-required formal evidence, and independent expert sign-off (T102, AT-C01)."""
+    """Enforce incumbent-controlled A4 approval, blob- & receipt-verified formal evidence, and independent expert sign-off (T102, AT-C01)."""
     reasons: list[str] = []
 
     if a3_decision.status != "PASSED" or a3_decision.subject_digest != subject_digest:
@@ -203,12 +210,59 @@ def evaluate_a4_gate(
         if incumbent_verifier_receipt.body.get("outcome") != "PASS":
             reasons.append("incumbent verifier receipt did not pass")
 
-    # 2. Verify policy-required formal evidence (proof / model-check) bound to exact subject.
-    passing_kinds = {
-        a.kind
-        for a in formal_artifacts
-        if a.subject_digest == subject_digest and a.outcome == "PASS" and len(a.artifact_digest) == 64
-    }
+    # 2. Verify policy-required formal evidence (proof / model-check) bound to exact subject, blob, and checker receipt.
+    verified_checker_bodies: list[dict] = []
+    if formal_checker_receipts is not None:
+        for rcpt in formal_checker_receipts:
+            if rcpt.signer_key_id not in incumbent_verifier_key_ids:
+                reasons.append(
+                    f"formal checker receipt signer '{rcpt.signer_key_id}' not in incumbent verifier set"
+                )
+                continue
+            try:
+                trust_custodian.verify_receipt(
+                    rcpt,
+                    expected_role="verifier",
+                    require_current_unrevoked=True,
+                    reject_self_approval_of=challenger_id,
+                )
+            except TrustCustodyError as exc:
+                reasons.append(f"formal checker receipt verification failed: {exc}")
+                continue
+            verified_checker_bodies.append(rcpt.body)
+
+    passing_kinds: set[str] = set()
+    for a in formal_artifacts:
+        if a.subject_digest != subject_digest or a.outcome != "PASS":
+            continue
+        if not _HEX64.fullmatch(a.artifact_digest) or not _HEX64.fullmatch(a.verifier_tool_digest):
+            reasons.append(f"formal artifact '{a.artifact_id}' has invalid digest format")
+            continue
+        if require_verified_formal_artifacts or blob_store is not None:
+            if blob_store is None:
+                reasons.append(f"blob_store required to verify formal artifact '{a.artifact_id}'")
+                continue
+            try:
+                blob_store.read(a.artifact_digest)
+            except (FileNotFoundError, BlobIntegrityError, ValueError) as exc:
+                reasons.append(f"formal artifact '{a.artifact_id}' blob missing or corrupt: {exc}")
+                continue
+        if require_verified_formal_artifacts or formal_checker_receipts is not None:
+            matched_checker = any(
+                body.get("subject_digest") == subject_digest
+                and body.get("artifact_digest") == a.artifact_digest
+                and body.get("verifier_tool_digest") == a.verifier_tool_digest
+                and body.get("kind") == a.kind
+                and body.get("outcome") == "PASS"
+                for body in verified_checker_bodies
+            )
+            if not matched_checker:
+                reasons.append(
+                    f"formal artifact '{a.artifact_id}' lacks signed incumbent checker receipt bound to subject and tool"
+                )
+                continue
+        passing_kinds.add(a.kind)
+
     missing_formal = sorted(required_formal_kinds - passing_kinds)
     if missing_formal:
         reasons.append(f"missing required formal evidence: {missing_formal}")

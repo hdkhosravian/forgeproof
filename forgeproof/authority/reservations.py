@@ -102,7 +102,7 @@ class ReservationLedger:
             raise ValueError("invalid PREPARE reservation arguments")
 
         fp = effect_fingerprint(destination, payload)
-        with self._lock:
+        with self._lock, self.journal.sequenced():
             self.projection.validate_fence(incarnation=incarnation, epoch_id=epoch_id, task=task)
             existing = self.projection.conn.execute(
                 """SELECT task, epoch_id, incarnation, budget_pool, amount, fingerprint,

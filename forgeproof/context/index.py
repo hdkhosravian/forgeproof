@@ -1,4 +1,4 @@
-"""Immutable scoped source index with per-attempt overlay invalidation and telemetry (T103: AT-M2, AT-F03)."""
+"""Immutable scoped source index with transactional per-attempt overlay invalidation and telemetry (T103: AT-M2, AT-F03)."""
 from __future__ import annotations
 
 import hashlib
@@ -8,6 +8,8 @@ from dataclasses import dataclass
 
 from forgeproof.core.canonical import canonical_json
 from forgeproof.core.data_scope import DataScopeViolationError
+
+VALID_EDGE_KINDS = frozenset({"static", "dynamic_unknown", "generated_unknown"})
 
 
 @dataclass(frozen=True)
@@ -97,7 +99,7 @@ class ImmutableScopedSourceIndex:
 
 
 class AttemptIndexOverlay:
-    """Per-attempt mutable overlay that invalidates edited files without leaking across attempts or compartments."""
+    """Per-attempt mutable overlay that atomically validates & replaces file entries without leaking across attempts or compartments."""
 
     def __init__(
         self,
@@ -118,24 +120,56 @@ class AttemptIndexOverlay:
         self._memory_samples: list[float] = [float(base_index.base_memory_bytes)]
         self._latency_ms_samples: list[float] = []
 
-    def edit_file(self, *, file_path: str, compartment: str, source_id: str, updated_symbols: tuple[IndexedSymbol, ...]) -> None:
-        """Invalidate base entries for file_path strictly in this attempt's overlay and install new symbols."""
+    def edit_file(
+        self,
+        *,
+        file_path: str,
+        compartment: str,
+        source_id: str,
+        updated_symbols: tuple[IndexedSymbol, ...],
+    ) -> None:
+        """Atomically validate the complete edit batch BEFORE mutating overlay or invalidating base entries."""
+        if not file_path:
+            raise ValueError("file_path required")
         if compartment not in self.allowed_compartments:
             raise DataScopeViolationError(f"overlay edit outside allowed compartments: {compartment}")
         if source_id not in self.live_active_sources:
             raise DataScopeViolationError(f"overlay edit on revoked/inactive source: {source_id}")
-        self._invalidated_files.add(file_path)
-        # Remove prior overlay entries for this file_path.
-        for sym in list(self._overlay_symbols):
-            remaining = [s for s in self._overlay_symbols[sym] if s.file_path != file_path]
-            if remaining:
-                self._overlay_symbols[sym] = remaining
-            else:
-                del self._overlay_symbols[sym]
+
+        # Validate the ENTIRE replacement batch before applying any mutation.
+        validated_batch: list[IndexedSymbol] = []
         for sym_entry in updated_symbols:
-            if sym_entry.compartment not in self.allowed_compartments:
-                raise DataScopeViolationError("edited symbol crosses compartment boundary")
-            self._overlay_symbols.setdefault(sym_entry.symbol, []).append(sym_entry)
+            if not isinstance(sym_entry, IndexedSymbol):
+                raise ValueError("updated_symbols must contain IndexedSymbol instances")
+            if sym_entry.compartment not in self.allowed_compartments or sym_entry.compartment != compartment:
+                raise DataScopeViolationError(
+                    f"edited symbol '{sym_entry.symbol}' crosses compartment boundary "
+                    f"('{sym_entry.compartment}' != '{compartment}')"
+                )
+            if sym_entry.source_id not in self.live_active_sources or sym_entry.source_id != source_id:
+                raise DataScopeViolationError(
+                    f"edited symbol '{sym_entry.symbol}' crosses source boundary "
+                    f"('{sym_entry.source_id}' != '{source_id}')"
+                )
+            if sym_entry.file_path != file_path:
+                raise ValueError(
+                    f"edited symbol '{sym_entry.symbol}' file_path '{sym_entry.file_path}' != '{file_path}'"
+                )
+            if sym_entry.edge_kind not in VALID_EDGE_KINDS:
+                raise ValueError(f"invalid edge_kind '{sym_entry.edge_kind}'")
+            validated_batch.append(sym_entry)
+
+        # Build replacement overlay dictionary atomically and swap.
+        new_overlay: dict[str, list[IndexedSymbol]] = {}
+        for sym, entries in self._overlay_symbols.items():
+            remaining = [s for s in entries if s.file_path != file_path]
+            if remaining:
+                new_overlay[sym] = remaining
+        for sym_entry in validated_batch:
+            new_overlay.setdefault(sym_entry.symbol, []).append(sym_entry)
+
+        self._invalidated_files.add(file_path)
+        self._overlay_symbols = new_overlay
 
         overlay_bytes = sum(
             len(s.symbol) + len(s.file_path) + len(s.definition)
@@ -151,16 +185,20 @@ class AttemptIndexOverlay:
         live_active_sources: frozenset[str] | None = None,
         requested_compartment: str | None = None,
     ) -> LookupResult:
-        """Query overlay first, then non-invalidated base entries, enforcing compartment and live source boundaries."""
+        """Query overlay first, then non-invalidated base entries, honoring requested_compartment strictly."""
         start = time.perf_counter()
         active_sources = live_active_sources if live_active_sources is not None else self.live_active_sources
         if requested_compartment is not None and requested_compartment not in self.allowed_compartments:
             raise DataScopeViolationError(f"compartment '{requested_compartment}' not permitted in this view")
 
+        target_compartments = (
+            frozenset({requested_compartment}) if requested_compartment is not None else self.allowed_compartments
+        )
+
         overlay_hits = [
             s
             for s in self._overlay_symbols.get(symbol, ())
-            if s.compartment in self.allowed_compartments and s.source_id in active_sources
+            if s.compartment in target_compartments and s.source_id in active_sources
         ]
         if overlay_hits:
             res = self._classify_hits(symbol, tuple(overlay_hits), from_overlay=True)
@@ -169,10 +207,10 @@ class AttemptIndexOverlay:
                 s
                 for s in self.base_index.raw_lookup(symbol)
                 if s.file_path not in self._invalidated_files
-                and s.compartment in self.allowed_compartments
+                and s.compartment in target_compartments
                 and s.source_id in active_sources
             ]
-            # Check if a symbol exists ONLY in a forbidden compartment or revoked source: never leak it.
+            # Never leak symbols from another compartment or revoked source.
             res = self._classify_hits(symbol, tuple(base_hits), from_overlay=False)
 
         elapsed_ms = (time.perf_counter() - start) * 1000.0

@@ -63,25 +63,26 @@ class EvidenceLedger:
             raise ValueError(f"unsupported evidence kind: {kind}")
         if any(type(v) is not str or not v for v in (task, diagnostic_id, subject, criterion, payload_digest, signer, operation_key)):
             raise ValueError("invalid evidence intake arguments")
-        entry = self.journal.append(
-            "EVIDENCE_INTAKE",
-            task,
-            operation_key,
-            {
-                "diagnostic_id": diagnostic_id,
-                "subject": subject,
-                "criterion": criterion,
-                "kind": kind,
-                "payload_digest": payload_digest,
-                "signer": signer,
-            },
-            payload_digests=(payload_digest,),
-        )
-        self.projection.replay()
-        row = self.projection.conn.execute(
-            "SELECT revision FROM auth_evidence_state WHERE task=?", (task,)
-        ).fetchone()
-        return int(row[0]) if row else entry.sequence
+        with self.journal.sequenced():
+            entry = self.journal.append(
+                "EVIDENCE_INTAKE",
+                task,
+                operation_key,
+                {
+                    "diagnostic_id": diagnostic_id,
+                    "subject": subject,
+                    "criterion": criterion,
+                    "kind": kind,
+                    "payload_digest": payload_digest,
+                    "signer": signer,
+                },
+                payload_digests=(payload_digest,),
+            )
+            self.projection.replay()
+            row = self.projection.conn.execute(
+                "SELECT revision FROM auth_evidence_state WHERE task=?", (task,)
+            ).fetchone()
+            return int(row[0]) if row else entry.sequence
 
     def triage(
         self,
@@ -93,41 +94,57 @@ class EvidenceLedger:
         operation_key: str,
         amended_plan: dict[str, Any] | None = None,
     ) -> EvidenceFrontier:
-        """Record typed triage disposition and optionally advance amended plan version."""
+        """Record typed triage disposition and atomically advance amended plan version when approved."""
         if disposition not in VALID_DISPOSITIONS:
             raise ValueError(f"unsupported disposition: {disposition}")
         if any(type(v) is not str or not v for v in (task, diagnostic_id, reason, operation_key)):
             raise ValueError("invalid triage arguments")
-        self.projection.replay()
-        row = self.projection.conn.execute(
-            "SELECT subject, kind FROM auth_diagnostics WHERE task=? AND diagnostic_id=?",
-            (task, diagnostic_id),
-        ).fetchone()
-        if row is None:
-            raise LookupError(f"unknown diagnostic '{diagnostic_id}'")
-        subject = row[0]
 
-        self.journal.append(
-            "EVIDENCE_TRIAGED",
-            task,
-            operation_key,
-            {
+        with self.journal.sequenced():
+            self.projection.replay()
+            row = self.projection.conn.execute(
+                "SELECT subject, kind FROM auth_diagnostics WHERE task=? AND diagnostic_id=?",
+                (task, diagnostic_id),
+            ).fetchone()
+            if row is None:
+                raise LookupError(f"unknown diagnostic '{diagnostic_id}'")
+            subject = row[0]
+
+            body: dict[str, Any] = {
                 "diagnostic_id": diagnostic_id,
                 "disposition": disposition,
                 "reason": reason,
-            },
-        )
-        if disposition == "NEW_REQUIREMENT_APPROVED":
-            if type(amended_plan) is not dict or "plan_version" not in amended_plan:
-                raise ValueError("NEW_REQUIREMENT_APPROVED requires amended_plan with plan_version")
+            }
+            if disposition == "NEW_REQUIREMENT_APPROVED":
+                if type(amended_plan) is not dict or "plan_version" not in amended_plan:
+                    raise ValueError("NEW_REQUIREMENT_APPROVED requires amended_plan with plan_version")
+                new_plan_ver = amended_plan["plan_version"]
+                if type(new_plan_ver) is not int or new_plan_ver <= 0:
+                    raise ValueError("amended_plan.plan_version must be a positive integer")
+                contract = self.projection.get_contract(task)
+                current_plan_ver = int(contract["plan_version"]) if contract is not None else 0
+                if new_plan_ver <= current_plan_ver:
+                    raise ValueError(
+                        f"amended_plan.plan_version ({new_plan_ver}) must exceed current plan_version ({current_plan_ver})"
+                    )
+                if "contract_version" in amended_plan:
+                    cv = amended_plan["contract_version"]
+                    if type(cv) is not int or cv <= 0:
+                        raise ValueError("amended_plan.contract_version must be a positive integer")
+                if "scope" in amended_plan and not isinstance(amended_plan["scope"], (list, dict)):
+                    raise ValueError("amended_plan.scope must be a list or object")
+                if "criteria" in amended_plan and not isinstance(amended_plan["criteria"], (list, dict)):
+                    raise ValueError("amended_plan.criteria must be a list or object")
+                body["amended_plan"] = dict(amended_plan)
+
             self.journal.append(
-                "CONTRACT_AMENDED",
+                "EVIDENCE_TRIAGED",
                 task,
-                f"{operation_key}:amend",
-                amended_plan,
+                operation_key,
+                body,
             )
-        self.projection.replay()
-        return self.frontier(task, subject)
+            self.projection.replay()
+            return self.frontier(task, subject)
 
     def frontier(self, task: str, subject: str) -> EvidenceFrontier:
         """Return live replayed evidence frontier and blocking contradictions for a subject."""

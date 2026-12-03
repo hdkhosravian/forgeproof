@@ -153,8 +153,16 @@ class SearchAncestryStore:
             self._ancestors(parent, seen)
         return seen
 
+    def _inherited_exposures(self, ancestor_ids: set[str]) -> set[str]:
+        exposures: set[str] = set()
+        for cid in ancestor_ids:
+            node = self.get_candidate(cid)
+            if node is not None:
+                exposures.update(node.exposure_ids)
+        return exposures
+
     def are_design_independent(self, cand_a: str, cand_b: str) -> bool:
-        """False if candidates share mechanism family, ancestry, patch digest, or cross-branch exposure."""
+        """False if candidates share mechanism family, ancestry, patch digest, or direct/inherited cross-branch exposure."""
         a = self.get_candidate(cand_a)
         b = self.get_candidate(cand_b)
         if a is None or b is None:
@@ -163,22 +171,49 @@ class SearchAncestryStore:
             return False
         if a.mechanism_family == b.mechanism_family:
             return False
-        if set(a.exposure_ids) & set(b.exposure_ids):
-            return False
         anc_a = self._ancestors(a.candidate_id)
         anc_b = self._ancestors(b.candidate_id)
         if anc_a & anc_b:
             return False
+        if self._inherited_exposures(anc_a) & self._inherited_exposures(anc_b):
+            return False
         return True
 
     def count_distinct_eligible_approaches(self, task: str) -> int:
-        """Greedy maximal count of pairwise design-independent eligible candidates."""
+        """Exact permutation-invariant maximum independent set size over pairwise design-independent eligible candidates."""
         eligible = [c for c in self.list_candidates(task) if c.eligible and c.mandatory_passed]
-        chosen: list[CandidateNode] = []
-        for cand in eligible:
-            if all(self.are_design_independent(cand.candidate_id, prev.candidate_id) for prev in chosen):
-                chosen.append(cand)
-        return len(chosen)
+        n = len(eligible)
+        if n <= 1:
+            return n
+
+        # Precompute compatibility bitmasks (bit j set iff i and j are design-independent).
+        compat: list[int] = [0] * n
+        for i in range(n):
+            mask = 0
+            for j in range(n):
+                if i != j and self.are_design_independent(eligible[i].candidate_id, eligible[j].candidate_id):
+                    mask |= 1 << j
+            compat[i] = mask
+
+        best = 0
+
+        def _search(candidates_mask: int, chosen_size: int) -> None:
+            nonlocal best
+            if chosen_size > best:
+                best = chosen_size
+            if candidates_mask == 0:
+                return
+            if chosen_size + candidates_mask.bit_count() <= best:
+                return
+            # Branch on lowest set bit vertex v: either include v or exclude v.
+            lsb = candidates_mask & -candidates_mask
+            v = lsb.bit_length() - 1
+            rest = candidates_mask ^ lsb
+            _search(rest & compat[v], chosen_size + 1)
+            _search(rest, chosen_size)
+
+        _search((1 << n) - 1, 0)
+        return best
 
     @staticmethod
     def _row_to_node(row) -> CandidateNode:

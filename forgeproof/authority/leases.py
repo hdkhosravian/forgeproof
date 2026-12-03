@@ -99,46 +99,47 @@ class LeaseManager:
         if any(type(v) is not int or v <= 0 for v in (request_deadline_s, lease_deadline_s)):
             raise ValueError("deadlines must be positive integers")
 
-        self.projection.validate_fence(
-            incarnation=incarnation,
-            epoch_id=epoch_id,
-            generation=generation,
-            task=task,
-        )
-        epoch = self.projection.get_epoch(epoch_id)
-        if epoch is None or epoch["task"] != task:
-            raise FenceViolationError("epoch does not match task")
+        with self.journal.sequenced():
+            self.projection.validate_fence(
+                incarnation=incarnation,
+                epoch_id=epoch_id,
+                generation=generation,
+                task=task,
+            )
+            epoch = self.projection.get_epoch(epoch_id)
+            if epoch is None or epoch["task"] != task:
+                raise FenceViolationError("epoch does not match task")
 
-        now = self.clock.read()
-        effective_wall = min(request_deadline_s, lease_deadline_s, int(epoch["deadline"]))
-        # Subtract uncertainty conservatively when converting to elapsed deadlines.
-        remaining = (effective_wall - now.wall_s) - self.clock.clock_uncertainty_s
-        if remaining <= 0:
-            raise LeaseExpiredError("earliest deadline already elapsed")
+            now = self.clock.read()
+            effective_wall = min(request_deadline_s, lease_deadline_s, int(epoch["deadline"]))
+            # Subtract uncertainty conservatively when converting to elapsed deadlines.
+            remaining = (effective_wall - now.wall_s) - self.clock.clock_uncertainty_s
+            if remaining <= 0:
+                raise LeaseExpiredError("earliest deadline already elapsed")
 
-        mono_deadline = now.monotonic_s + remaining
-        boot_deadline = now.boottime_s + remaining
+            mono_deadline = now.monotonic_s + remaining
+            boot_deadline = now.boottime_s + remaining
 
-        self.journal.append(
-            "LEASE_ISSUED",
-            task,
-            operation_key,
-            {
-                "lease_id": lease_id,
-                "epoch_id": epoch_id,
-                "workload": workload,
-                "incarnation": incarnation,
-                "generation": generation,
-                "issued_wall_s": int(now.wall_s),
-                "effective_deadline_wall_s": effective_wall,
-                "monotonic_deadline_ms": int(mono_deadline * 1000),
-                "boottime_deadline_ms": int(boot_deadline * 1000),
-                "clock_uncertainty_ms": int(self.clock.clock_uncertainty_s * 1000),
-            },
-            fence=f"inc:{incarnation}:gen:{generation}",
-            incarnation=incarnation,
-        )
-        self.projection.replay()
+            self.journal.append(
+                "LEASE_ISSUED",
+                task,
+                operation_key,
+                {
+                    "lease_id": lease_id,
+                    "epoch_id": epoch_id,
+                    "workload": workload,
+                    "incarnation": incarnation,
+                    "generation": generation,
+                    "issued_wall_s": int(now.wall_s),
+                    "effective_deadline_wall_s": effective_wall,
+                    "monotonic_deadline_ms": int(mono_deadline * 1000),
+                    "boottime_deadline_ms": int(boot_deadline * 1000),
+                    "clock_uncertainty_ms": int(self.clock.clock_uncertainty_s * 1000),
+                },
+                fence=f"inc:{incarnation}:gen:{generation}",
+                incarnation=incarnation,
+            )
+            self.projection.replay()
         return BoundedLease(
             lease_id=lease_id,
             epoch_id=epoch_id,
@@ -221,13 +222,51 @@ class LeaseManager:
             "effective_deadline_wall_s": eff_wall,
         }
 
-    def close_lease(self, lease_id: str, *, task: str, status: str, operation_key: str) -> None:
+    def close_lease(
+        self,
+        lease_id: str,
+        *,
+        task: str,
+        status: str,
+        operation_key: str,
+        epoch_id: str | None = None,
+        incarnation: int | None = None,
+    ) -> None:
         if status not in ("completed", "canceled", "expired", "fenced"):
             raise ValueError("invalid lease closure status")
-        self.journal.append(
-            "LEASE_CLOSED",
-            task,
-            operation_key,
-            {"lease_id": lease_id, "status": status},
-        )
-        self.projection.replay()
+        if any(type(v) is not str or not v for v in (lease_id, task, operation_key)):
+            raise ValueError("invalid lease closure arguments")
+        with self.journal.sequenced():
+            self.projection.replay()
+            row = self.projection.conn.execute(
+                "SELECT task, epoch_id, incarnation, status FROM auth_leases WHERE lease_id=?",
+                (lease_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"cannot close unknown lease '{lease_id}'")
+            bound_task, bound_epoch_id, bound_incarnation, _current_status = row
+            if bound_task != task:
+                raise FenceViolationError(
+                    f"lease '{lease_id}' belongs to task '{bound_task}', not '{task}'"
+                )
+            if epoch_id is not None and bound_epoch_id != epoch_id:
+                raise FenceViolationError(
+                    f"lease '{lease_id}' belongs to epoch '{bound_epoch_id}', not '{epoch_id}'"
+                )
+            if incarnation is not None:
+                if int(bound_incarnation) != incarnation:
+                    raise FenceViolationError(
+                        f"lease '{lease_id}' belongs to incarnation {bound_incarnation}, not {incarnation}"
+                    )
+                live_inc = self.projection.active_incarnation()
+                if live_inc > 0 and incarnation != live_inc:
+                    raise FenceViolationError(
+                        f"stale incarnation {incarnation} cannot close lease under live incarnation {live_inc}"
+                    )
+            self.journal.append(
+                "LEASE_CLOSED",
+                bound_task,
+                operation_key,
+                {"lease_id": lease_id, "epoch_id": bound_epoch_id, "status": status},
+            )
+            self.projection.replay()

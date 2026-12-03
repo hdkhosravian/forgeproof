@@ -24,7 +24,7 @@ def _digest(value):
 
 
 def _initial_state(controller, task, record, evidence):
-    if record["type"] in ("TaskState", "LifecycleState", "CandidateState"):
+    if record["type"] in ("TaskState", "LifecycleState", "CandidateState", "BuiltState", "VerifiedState", "DecisionState"):
         state = record["body"]
         if state["task"] != task:
             raise ValueError("task state mismatch")

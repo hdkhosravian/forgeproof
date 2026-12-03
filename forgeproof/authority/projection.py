@@ -26,6 +26,7 @@ class AuthorityProjection:
         self.conn = sqlite3.connect(str(self.db_path), isolation_level=None, check_same_thread=False)
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.execute("PRAGMA synchronous = FULL")
+        self.conn.execute("PRAGMA busy_timeout = 5000")
         self._init_schema()
 
     def close(self) -> None:
@@ -182,29 +183,30 @@ class AuthorityProjection:
 
     def replay(self, *, verify_payloads: bool = False) -> int:
         """Deterministically catch up SQLite projection to authoritative journal head."""
-        checkpoint = self.journal.verify_continuity(verify_payloads=verify_payloads)
-        applied = self.applied_sequence()
-        if applied > checkpoint.sequence:
-            raise AuthorityFrozenError(
-                f"projection ahead of journal (projection={applied}, journal={checkpoint.sequence})"
-            )
-        entries = self.journal.read_entries(after_sequence=applied, verify_payloads=verify_payloads)
-        if not entries:
-            return applied
-        self.conn.execute("BEGIN IMMEDIATE")
-        try:
-            for entry in entries:
-                self._apply_entry_locked(entry)
-                self.conn.execute(
-                    "UPDATE auth_meta SET value=? WHERE key='applied_seq'",
-                    (str(entry.sequence),),
+        with self.journal.sequenced():
+            checkpoint = self.journal.verify_continuity(verify_payloads=verify_payloads)
+            applied = self.applied_sequence()
+            if applied > checkpoint.sequence:
+                raise AuthorityFrozenError(
+                    f"projection ahead of journal (projection={applied}, journal={checkpoint.sequence})"
                 )
-            self.conn.execute("COMMIT")
-            return entries[-1].sequence
-        except BaseException:
-            if self.conn.in_transaction:
-                self.conn.execute("ROLLBACK")
-            raise
+            entries = self.journal.read_entries(after_sequence=applied, verify_payloads=verify_payloads)
+            if not entries:
+                return applied
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                for entry in entries:
+                    self._apply_entry_locked(entry)
+                    self.conn.execute(
+                        "UPDATE auth_meta SET value=? WHERE key='applied_seq'",
+                        (str(entry.sequence),),
+                    )
+                self.conn.execute("COMMIT")
+                return entries[-1].sequence
+            except BaseException:
+                if self.conn.in_transaction:
+                    self.conn.execute("ROLLBACK")
+                raise
 
     def _apply_entry_locked(self, entry: JournalEntry) -> None:
         et = entry.event_type
@@ -336,8 +338,8 @@ class AuthorityProjection:
             )
         elif et == "LEASE_CLOSED":
             self.conn.execute(
-                "UPDATE auth_leases SET status=? WHERE lease_id=?",
-                (b["status"], b["lease_id"]),
+                "UPDATE auth_leases SET status=? WHERE lease_id=? AND task=?",
+                (b["status"], b["lease_id"], entry.entity),
             )
         elif et == "EVIDENCE_INTAKE":
             row = self.conn.execute(
@@ -385,6 +387,23 @@ class AuthorityProjection:
                     "UPDATE auth_evidence_state SET triaged_through=? WHERE task=?",
                     (contiguous, entry.entity),
                 )
+            amended = b.get("amended_plan")
+            if b["disposition"] == "NEW_REQUIREMENT_APPROVED" and isinstance(amended, dict):
+                c_row = self.conn.execute(
+                    "SELECT contract_version, plan_version, scope_json, criteria_json FROM auth_contracts WHERE task=?",
+                    (entry.entity,),
+                ).fetchone()
+                if c_row is not None:
+                    c_ver = int(amended.get("contract_version", c_row[0]))
+                    p_ver = int(amended.get("plan_version", c_row[1]))
+                    scope = canonical_json(amended["scope"]) if "scope" in amended else c_row[2]
+                    criteria = canonical_json(amended["criteria"]) if "criteria" in amended else c_row[3]
+                    self.conn.execute(
+                        """UPDATE auth_contracts
+                        SET contract_version=?, plan_version=?, scope_json=?, criteria_json=?
+                        WHERE task=?""",
+                        (c_ver, p_ver, scope, criteria, entry.entity),
+                    )
         elif et == "MAILBOX_PUBLISHED":
             self.conn.execute(
                 """INSERT OR REPLACE INTO auth_mailbox_packets
@@ -427,13 +446,13 @@ class AuthorityProjection:
             )
         elif et == "EFFECT_CLAIMED":
             self.conn.execute(
-                "UPDATE auth_reservations SET state='CLAIMED' WHERE operation_key=?",
-                (b["effect_key"],),
+                "UPDATE auth_reservations SET state='CLAIMED' WHERE operation_key=? AND task=?",
+                (b["effect_key"], entry.entity),
             )
         elif et == "EFFECT_SETTLED":
             self.conn.execute(
-                "UPDATE auth_reservations SET state=?, provider_id=?, settlement=? WHERE operation_key=?",
-                (b["settlement"], b.get("provider_id", ""), b["settlement"], b["effect_key"]),
+                "UPDATE auth_reservations SET state=?, provider_id=?, settlement=? WHERE operation_key=? AND task=?",
+                (b["settlement"], b.get("provider_id", ""), b["settlement"], b["effect_key"], entry.entity),
             )
         elif et == "TRUST_KEY_ENROLLED":
             self.conn.execute(

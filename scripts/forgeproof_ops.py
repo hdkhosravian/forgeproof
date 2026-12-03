@@ -21,13 +21,20 @@ from forgeproof.authority.crypto import (
 from forgeproof.authority.journal import AuthorityJournal
 from forgeproof.authority.projection import AuthorityProjection
 from forgeproof.authority.signoffs import (
+    SIGNOFF_GATE_ROLES,
     SIGNOFF_GATES,
+    GateSignoffError,
     GateSignoffLedger,
     canonical_gate_body,
     digest_artifacts,
     sign_gate_body,
 )
-from forgeproof.authority.trust import TrustCustodian
+from forgeproof.authority.trust import (
+    TRUST_ROLES,
+    TrustCustodian,
+    TrustCustodyError,
+    sign_enrollment_request,
+)
 from forgeproof.gateway.http_adapters import (
     AnthropicMessagesAdapter,
     OpenAICompatibleAdapter,
@@ -37,6 +44,20 @@ from forgeproof.gateway.profiles import RouteProfile
 from forgeproof.ops.packaging import PackageManifest
 from forgeproof.ops.runners import run_os_packaging_harness
 from forgeproof.storage.blobs import BlobStore
+
+
+def _open_ops_authority(state_dir: Path) -> tuple[AuthorityJournal, AuthorityProjection, TrustCustodian]:
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    blobs = BlobStore(state_dir / "blobs")
+    journal = AuthorityJournal(
+        state_dir / "journal" / "journal.jsonl",
+        state_dir / "witness" / "witness.json",
+        blobs,
+        require_distinct_witness_domain=True,
+    )
+    proj = AuthorityProjection(state_dir / "projection.sqlite3", journal)
+    trust = TrustCustodian(journal, proj)
+    return journal, proj, trust
 
 
 def _cmd_keygen(_args: argparse.Namespace) -> int:
@@ -54,27 +75,112 @@ def _cmd_keygen(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_enroll_key(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir)
+    journal, proj, trust = _open_ops_authority(state_dir)
+    try:
+        pk = bytes.fromhex(args.public_key_hex)
+        custodian_sig: bytes | None = None
+        if not args.bootstrap_custodian:
+            if not args.custodian_private_key_hex:
+                print(json.dumps({"status": "DENIED", "error": "--custodian-private-key-hex required"}), file=sys.stderr)
+                return 1
+            cust_sk = bytes.fromhex(args.custodian_private_key_hex)
+            custodian_sig = sign_enrollment_request(
+                cust_sk,
+                custodian_id=args.custodian_id,
+                key_id=args.key_id,
+                role=args.role,
+                public_key=pk,
+            )
+        enrolled = trust.enroll_key(
+            custodian_id=args.custodian_id,
+            key_id=args.key_id,
+            role=args.role,
+            public_key=pk,
+            operation_key=f"enroll:{args.key_id}",
+            custodian_signature=custodian_sig,
+            require_authenticated_custodian=True,
+            bootstrap_root_custodian=bool(args.bootstrap_custodian),
+        )
+        print(
+            json.dumps(
+                {
+                    "status": "ENROLLED",
+                    "key_id": enrolled.key_id,
+                    "role": enrolled.role,
+                    "enrolled_seq": enrolled.enrolled_seq,
+                },
+                sort_keys=True,
+            )
+        )
+        return 0
+    except (TrustCustodyError, ValueError) as exc:
+        print(json.dumps({"status": "DENIED", "error": str(exc)}), file=sys.stderr)
+        return 1
+    finally:
+        proj.close()
+
+
+def _cmd_revoke_key(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir)
+    journal, proj, trust = _open_ops_authority(state_dir)
+    try:
+        seq = trust.revoke_key(
+            custodian_id=args.custodian_id,
+            key_id=args.key_id,
+            compromised_at_seq=args.compromised_at_seq,
+            reason=args.reason,
+            operation_key=f"revoke:{args.key_id}:{args.compromised_at_seq}",
+        )
+        print(json.dumps({"status": "REVOKED", "key_id": args.key_id, "revoked_seq": seq}, sort_keys=True))
+        return 0
+    except (TrustCustodyError, LookupError, ValueError) as exc:
+        print(json.dumps({"status": "DENIED", "error": str(exc)}), file=sys.stderr)
+        return 1
+    finally:
+        proj.close()
+
+
 def _cmd_signoff(args: argparse.Namespace) -> int:
     state_dir = Path(args.state_dir)
-    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    blobs = BlobStore(state_dir / "blobs")
-    journal = AuthorityJournal(state_dir / "journal.jsonl", state_dir / "witness.json", blobs)
-    proj = AuthorityProjection(state_dir / "projection.sqlite3", journal)
+    journal, proj, trust = _open_ops_authority(state_dir)
     try:
-        trust = TrustCustodian(journal, proj)
         ledger = GateSignoffLedger(journal, trust)
         artifacts = {Path(p).name: Path(p).read_bytes() for p in args.artifact}
         art_digest = digest_artifacts(artifacts)
         sk = bytes.fromhex(args.private_key_hex)
         pk = ed25519_public_key_from_private(sk)
-        if trust.get_key(args.signer_key_id) is None:
-            trust.enroll_key(
-                custodian_id=args.custodian_id,
-                key_id=args.signer_key_id,
-                role=args.role,
-                public_key=pk,
-                operation_key=f"enroll:{args.signer_key_id}",
+        enrolled = trust.get_key(args.signer_key_id)
+        if enrolled is None:
+            print(
+                json.dumps(
+                    {
+                        "status": "DENIED",
+                        "error": f"signer '{args.signer_key_id}' is not enrolled; enroll independently first",
+                    }
+                ),
+                file=sys.stderr,
             )
+            return 1
+        if enrolled.public_key != pk:
+            print(
+                json.dumps({"status": "DENIED", "error": "private key does not match enrolled public key"}),
+                file=sys.stderr,
+            )
+            return 1
+        allowed_roles = SIGNOFF_GATE_ROLES.get(args.gate_id, frozenset())
+        if args.role not in allowed_roles:
+            print(
+                json.dumps(
+                    {
+                        "status": "DENIED",
+                        "error": f"role '{args.role}' is not authorized for gate '{args.gate_id}'",
+                    }
+                ),
+                file=sys.stderr,
+            )
+            return 1
         body = canonical_gate_body(
             gate_id=args.gate_id,
             subject_id=args.subject_id,
@@ -111,6 +217,9 @@ def _cmd_signoff(args: argparse.Namespace) -> int:
             )
         )
         return 0
+    except (GateSignoffError, TrustCustodyError, ValueError) as exc:
+        print(json.dumps({"status": "DENIED", "error": str(exc)}), file=sys.stderr)
+        return 1
     finally:
         proj.close()
 
@@ -211,13 +320,28 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("keygen", help="Generate a fresh RFC 8032 Ed25519 keypair")
 
-    p_sig = sub.add_parser("signoff", help="Record an Ed25519-signed human/owner gate approval")
+    p_enr = sub.add_parser("enroll-key", help="Independently enroll a role-scoped public key under custodian authority")
+    p_enr.add_argument("--state-dir", required=True)
+    p_enr.add_argument("--key-id", required=True)
+    p_enr.add_argument("--role", required=True, choices=sorted(TRUST_ROLES))
+    p_enr.add_argument("--public-key-hex", required=True)
+    p_enr.add_argument("--custodian-id", default="root-custodian")
+    p_enr.add_argument("--custodian-private-key-hex", default="")
+    p_enr.add_argument("--bootstrap-custodian", action="store_true")
+
+    p_rev = sub.add_parser("revoke-key", help="Revoke a compromised enrolled key at a sequence boundary")
+    p_rev.add_argument("--state-dir", required=True)
+    p_rev.add_argument("--key-id", required=True)
+    p_rev.add_argument("--custodian-id", default="root-custodian")
+    p_rev.add_argument("--compromised-at-seq", type=int, required=True)
+    p_rev.add_argument("--reason", required=True)
+
+    p_sig = sub.add_parser("signoff", help="Record an Ed25519-signed human/owner gate approval using an enrolled key")
     p_sig.add_argument("--state-dir", required=True)
     p_sig.add_argument("--gate-id", required=True, choices=sorted(SIGNOFF_GATES))
     p_sig.add_argument("--subject-id", required=True)
     p_sig.add_argument("--signer-key-id", required=True)
-    p_sig.add_argument("--role", required=True)
-    p_sig.add_argument("--custodian-id", default="root-custodian")
+    p_sig.add_argument("--role", required=True, choices=sorted(TRUST_ROLES))
     p_sig.add_argument("--author-id", required=True)
     p_sig.add_argument("--decision", default="APPROVED", choices=("APPROVED", "REJECTED"))
     p_sig.add_argument("--private-key-hex", required=True)
@@ -237,6 +361,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.cmd == "keygen":
         return _cmd_keygen(args)
+    if args.cmd == "enroll-key":
+        return _cmd_enroll_key(args)
+    if args.cmd == "revoke-key":
+        return _cmd_revoke_key(args)
     if args.cmd == "signoff":
         return _cmd_signoff(args)
     if args.cmd == "qualify-http":

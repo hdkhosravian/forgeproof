@@ -1,7 +1,9 @@
 """Release compatibility matrix, excluded entry-point denials, and operational alarm thresholds (T106: AT-F10)."""
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
+from typing import Mapping
 
 
 class EntryPointDeniedError(PermissionError):
@@ -19,6 +21,10 @@ class SupportedCombination:
     rollback_ref: str
     rollback_tested: bool
     owner_approved: bool
+
+    @property
+    def combo_label(self) -> str:
+        return f"{self.role}/{self.profile}/{self.host}/{self.target}"
 
 
 @dataclass(frozen=True)
@@ -38,6 +44,12 @@ class ReleaseReadinessReport:
     pending_owner_reviews: tuple[str, ...]
     missing_evidence: tuple[str, ...]
     alarm_breaches: tuple[str, ...]
+    unevaluated_exclusions: tuple[str, ...] = ()
+
+
+def combination_at_key(combo: SupportedCombination, at_id: str) -> str:
+    """Canonical key binding an acceptance scenario observation to an exact matrix combination."""
+    return f"{combo.combo_label}:{at_id}"
 
 
 class ReleaseCompatibilityMatrix:
@@ -85,62 +97,137 @@ class ReleaseCompatibilityMatrix:
             )
         return combo
 
+    @staticmethod
+    def _resolve_at_status(
+        observed_at_results: Mapping[str | tuple[str, str, str, str, str], str],
+        *,
+        key: tuple[str, str, str, str],
+        label: str,
+        at_id: str,
+        multi_combo: bool,
+        require_scoped_at_keys: bool,
+    ) -> str:
+        scoped_str_key = f"{label}:{at_id}"
+        if scoped_str_key in observed_at_results:
+            return str(observed_at_results[scoped_str_key])
+        scoped_tuple_key = (*key, at_id)
+        if scoped_tuple_key in observed_at_results:
+            return str(observed_at_results[scoped_tuple_key])
+        if require_scoped_at_keys:
+            return "MISSING_SCOPED_OBSERVATION"
+        # If ANY combination supplied a scoped observation for this AT, never let an unscoped flat key mask a missing one.
+        has_any_scoped_for_at = any(
+            (isinstance(k, str) and k.endswith(f":{at_id}"))
+            or (isinstance(k, tuple) and len(k) == 5 and k[4] == at_id)
+            for k in observed_at_results
+        )
+        if has_any_scoped_for_at:
+            return "MISSING_SCOPED_OBSERVATION"
+        if multi_combo and at_id in observed_at_results:
+            # Flat unscoped AT observation cannot prove per-combination pass across distinct matrix rows!
+            return "UNSCOPED_AMBIGUOUS"
+        return str(observed_at_results.get(at_id, "MISSING"))
+
     def evaluate_readiness(
         self,
         *,
-        observed_at_results: dict[str, str],  # at_id -> "PASS" | "FAIL" | "PENDING"
-        observed_metrics: dict[str, float],
+        observed_at_results: Mapping[str | tuple[str, str, str, str, str], str],
+        observed_metrics: Mapping[str, float],
         probe_excluded_modes: tuple[str, ...] = ("lab", "search"),
+        require_scoped_at_keys: bool = False,
     ) -> ReleaseReadinessReport:
-        """Verify AT evidence, excluded entry-point denials, tested scoped rollback, operational alarms, and owner review."""
+        """Verify non-empty matrix, combination-bound AT evidence, exhaustive exclusion denials, rollback, alarms, and owner review."""
         missing: list[str] = []
         pending_owners: list[str] = []
         alarm_breaches: list[str] = []
+        unevaluated_exclusions: list[str] = []
 
+        if not self._combos:
+            missing.append("empty_compatibility_matrix: at least one supported combination required")
+            unevaluated_exclusions.extend(sorted(self.excluded_modes))
+            return ReleaseReadinessReport(
+                status="HOLD",
+                release_id=self.release_id,
+                verified_combinations=0,
+                excluded_denials_verified=False,
+                pending_owner_reviews=(),
+                missing_evidence=tuple(missing),
+                alarm_breaches=(),
+                unevaluated_exclusions=tuple(unevaluated_exclusions),
+            )
+
+        multi_combo = len(self._combos) > 1
+        verified_count = 0
         for key, combo in sorted(self._combos.items()):
             label = "/".join(key)
+            combo_ok = True
             if not combo.rollback_ref or not combo.rollback_tested:
                 missing.append(f"{label}: untested or missing scoped rollback")
+                combo_ok = False
             if not combo.owner_approved:
                 pending_owners.append(label)
+                combo_ok = False
+            if not combo.required_at_ids:
+                missing.append(f"{label}: no required acceptance scenarios declared")
+                combo_ok = False
             for at_id in combo.required_at_ids:
-                if observed_at_results.get(at_id) != "PASS":
-                    missing.append(f"{label}: required {at_id} status={observed_at_results.get(at_id, 'MISSING')}")
+                status = self._resolve_at_status(
+                    observed_at_results,
+                    key=key,
+                    label=label,
+                    at_id=at_id,
+                    multi_combo=multi_combo,
+                    require_scoped_at_keys=require_scoped_at_keys,
+                )
+                if status != "PASS":
+                    missing.append(f"{label}: required {at_id} status={status}")
+                    combo_ok = False
+            if combo_ok:
+                verified_count += 1
 
         for alarm in self.alarms:
             val = observed_metrics.get(alarm.metric)
-            if val is None:
-                alarm_breaches.append(f"missing telemetry for alarm metric '{alarm.metric}'")
-            elif val > alarm.max_threshold:
+            if val is None or type(val) not in (int, float) or not math.isfinite(float(val)):
+                alarm_breaches.append(f"missing or non-finite telemetry for alarm metric '{alarm.metric}'")
+            elif float(val) > alarm.max_threshold:
                 alarm_breaches.append(
                     f"alarm '{alarm.metric}' breached: {val}{alarm.unit} > {alarm.max_threshold}{alarm.unit} ({alarm.severity})"
                 )
 
-        # Actively verify excluded entry points are denied.
+        # Actively verify excluded entry points are denied across EVERY supported combination!
         excluded_ok = True
-        sample_combo = next(iter(self._combos.values()), None)
-        if sample_combo is not None:
-            for excluded_mode in probe_excluded_modes:
-                try:
-                    self.admit_entry_point(
-                        role=sample_combo.role,
-                        profile=sample_combo.profile,
-                        host=sample_combo.host,
-                        target=sample_combo.target,
-                        mode=excluded_mode,
-                    )
-                    excluded_ok = False
-                    missing.append(f"excluded mode '{excluded_mode}' was not denied")
-                except EntryPointDeniedError:
-                    pass
+        if not probe_excluded_modes:
+            excluded_ok = False
+            unevaluated_exclusions.extend(sorted(self.excluded_modes))
+            missing.append("excluded_modes_not_probed: at least one excluded mode must be actively probed")
+        else:
+            probed_set = set(probe_excluded_modes)
+            for m in sorted(self.excluded_modes - probed_set):
+                unevaluated_exclusions.append(m)
+            for key, combo in sorted(self._combos.items()):
+                label = "/".join(key)
+                for excluded_mode in probe_excluded_modes:
+                    try:
+                        self.admit_entry_point(
+                            role=combo.role,
+                            profile=combo.profile,
+                            host=combo.host,
+                            target=combo.target,
+                            mode=excluded_mode,
+                        )
+                        excluded_ok = False
+                        missing.append(f"{label}: excluded mode '{excluded_mode}' was not denied")
+                    except EntryPointDeniedError:
+                        pass
 
         ready = not missing and not pending_owners and not alarm_breaches and excluded_ok
         return ReleaseReadinessReport(
             status="READY" if ready else "HOLD",
             release_id=self.release_id,
-            verified_combinations=len(self._combos),
+            verified_combinations=verified_count,
             excluded_denials_verified=excluded_ok,
             pending_owner_reviews=tuple(pending_owners),
             missing_evidence=tuple(missing),
             alarm_breaches=tuple(alarm_breaches),
+            unevaluated_exclusions=tuple(unevaluated_exclusions),
         )

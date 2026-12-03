@@ -5,7 +5,7 @@ import hashlib
 import re
 from dataclasses import dataclass
 
-from forgeproof.authority.journal import AuthorityJournal
+from forgeproof.authority.journal import AuthorityJournal, JournalConflictError
 from forgeproof.authority.projection import AuthorityProjection
 from forgeproof.authority.reservations import ReservationLedger
 from forgeproof.core.canonical import canonical_json
@@ -74,47 +74,75 @@ class WaveAdmissionController:
         failure_trace: str,
         operation_key: str,
     ) -> WaveAdmission:
-        """Reserve budget and score novelty; identical failure across rename/hash/restart gets 0 novelty."""
+        """Reserve budget and score novelty; idempotent on exact operation_key retry; identical failure across rename/hash/restart gets 0 novelty."""
         disc = canonical_failure_discriminator(criterion, error_class, failure_location, failure_trace)
-        seen = self._seen_discriminators(task)
-        if disc in seen:
+        with self.journal.sequenced():
+            self.journal.verify_continuity()
+            entries = self.journal.read_entries()
+            # 1) Check exact operation_key idempotency FIRST so lost-ACK retries return the original admission!
+            for entry in entries:
+                if entry.operation_key == operation_key:
+                    if (
+                        entry.event_type != "WAVE_DISCRIMINATOR_RECORDED"
+                        or entry.entity != task
+                        or entry.body.get("wave_id") != wave_id
+                        or entry.body.get("discriminator") != disc
+                        or entry.body.get("hypothesis_label") != hypothesis_label
+                    ):
+                        raise JournalConflictError(f"wave operation_key '{operation_key}' reused with mutated payload")
+                    return WaveAdmission(
+                        wave_id=wave_id,
+                        admitted=True,
+                        novelty_credit=1,
+                        discriminator=disc,
+                        reservation_key=str(entry.body["reservation_key"]),
+                        reason="admitted_novel",
+                    )
+
+            # 2) Check semantic discriminator novelty across all prior waves for this task.
+            seen = {
+                entry.body["discriminator"]
+                for entry in entries
+                if entry.event_type == "WAVE_DISCRIMINATOR_RECORDED" and entry.entity == task
+            }
+            if disc in seen:
+                return WaveAdmission(
+                    wave_id=wave_id,
+                    admitted=False,
+                    novelty_credit=0,
+                    discriminator=disc,
+                    reservation_key=None,
+                    reason="duplicate failure discriminator; zero novelty credit",
+                )
+
+            res = self.reservations.prepare(
+                effect_key=f"wave:{task}:{wave_id}",
+                task=task,
+                epoch_id=epoch_id,
+                incarnation=incarnation,
+                budget_pool=budget_pool,
+                amount=budget_amount,
+                destination="search-wave",
+                payload={"wave_id": wave_id, "discriminator": disc, "hypothesis": hypothesis_label},
+            )
+            self.journal.append(
+                "WAVE_DISCRIMINATOR_RECORDED",
+                task,
+                operation_key,
+                {
+                    "wave_id": wave_id,
+                    "discriminator": disc,
+                    "hypothesis_label": hypothesis_label,
+                    "reservation_key": res.effect_key,
+                },
+                incarnation=incarnation,
+            )
+            self.projection.replay()
             return WaveAdmission(
                 wave_id=wave_id,
-                admitted=False,
-                novelty_credit=0,
+                admitted=True,
+                novelty_credit=1,
                 discriminator=disc,
-                reservation_key=None,
-                reason="duplicate failure discriminator; zero novelty credit",
+                reservation_key=res.effect_key,
+                reason="admitted_novel",
             )
-
-        res = self.reservations.prepare(
-            effect_key=f"wave:{task}:{wave_id}",
-            task=task,
-            epoch_id=epoch_id,
-            incarnation=incarnation,
-            budget_pool=budget_pool,
-            amount=budget_amount,
-            destination="search-wave",
-            payload={"wave_id": wave_id, "discriminator": disc, "hypothesis": hypothesis_label},
-        )
-        self.journal.append(
-            "WAVE_DISCRIMINATOR_RECORDED",
-            task,
-            operation_key,
-            {
-                "wave_id": wave_id,
-                "discriminator": disc,
-                "hypothesis_label": hypothesis_label,
-                "reservation_key": res.effect_key,
-            },
-            incarnation=incarnation,
-        )
-        self.projection.replay()
-        return WaveAdmission(
-            wave_id=wave_id,
-            admitted=True,
-            novelty_credit=1,
-            discriminator=disc,
-            reservation_key=res.effect_key,
-            reason="admitted_novel",
-        )

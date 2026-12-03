@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from forgeproof.authority.journal import AuthorityJournal
-from forgeproof.authority.projection import AuthorityProjection
+from forgeproof.authority.projection import AuthorityProjection, FenceViolationError
 
 VALID_SETTLEMENTS = frozenset({"APPLIED", "ABSENT", "UNKNOWN_EFFECT"})
 
@@ -36,46 +36,68 @@ class SettlementManager:
         provider_id: str = "",
         reason: str = "",
         operation_key: str | None = None,
+        epoch_id: str | None = None,
+        incarnation: int | None = None,
+        live_incarnation: int | None = None,
     ) -> SettlementRecord:
         if settlement not in VALID_SETTLEMENTS:
             raise ValueError(f"invalid settlement disposition '{settlement}'")
         if settlement == "APPLIED" and not provider_id:
             raise ValueError("APPLIED settlement requires observed provider_id")
+        if type(effect_key) is not str or not effect_key or type(task) is not str or not task:
+            raise ValueError("effect_key and task are required")
 
-        self.projection.replay()
-        row = self.projection.conn.execute(
-            "SELECT state FROM auth_reservations WHERE operation_key=?", (effect_key,)
-        ).fetchone()
-        if row is None:
-            raise ValueError(f"cannot settle unknown effect_key '{effect_key}'")
-        current_state = row[0]
-        if current_state in ("APPLIED", "ABSENT") and settlement != current_state:
-            raise ValueError(
-                f"cannot reverse terminal settlement '{current_state}' to '{settlement}' for '{effect_key}'"
+        with self.journal.sequenced():
+            self.projection.replay()
+            if live_incarnation is not None:
+                self.projection.validate_fence(incarnation=live_incarnation, task=task)
+            row = self.projection.conn.execute(
+                "SELECT task, epoch_id, incarnation, state FROM auth_reservations WHERE operation_key=?",
+                (effect_key,),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"cannot settle unknown effect_key '{effect_key}'")
+            bound_task, bound_epoch_id, bound_incarnation, current_state = row
+            if bound_task != task:
+                raise FenceViolationError(
+                    f"effect_key '{effect_key}' belongs to task '{bound_task}', not '{task}'"
+                )
+            if epoch_id is not None and bound_epoch_id != epoch_id:
+                raise FenceViolationError(
+                    f"effect_key '{effect_key}' belongs to epoch '{bound_epoch_id}', not '{epoch_id}'"
+                )
+            if incarnation is not None and int(bound_incarnation) != incarnation:
+                raise FenceViolationError(
+                    f"effect_key '{effect_key}' belongs to incarnation {bound_incarnation}, not {incarnation}"
+                )
+            if current_state in ("APPLIED", "ABSENT") and settlement != current_state:
+                raise ValueError(
+                    f"cannot reverse terminal settlement '{current_state}' to '{settlement}' for '{effect_key}'"
+                )
+
+            op_key = operation_key or f"settle:{effect_key}:{settlement}"
+            self.journal.append(
+                "EFFECT_SETTLED",
+                bound_task,
+                op_key,
+                {
+                    "effect_key": effect_key,
+                    "epoch_id": bound_epoch_id,
+                    "settlement": settlement,
+                    "provider_id": provider_id,
+                    "reason": reason,
+                },
             )
-
-        op_key = operation_key or f"settle:{effect_key}:{settlement}"
-        self.journal.append(
-            "EFFECT_SETTLED",
-            task,
-            op_key,
-            {
-                "effect_key": effect_key,
-                "settlement": settlement,
-                "provider_id": provider_id,
-                "reason": reason,
-            },
-        )
-        self.projection.replay()
-        # Only proven ABSENT releases reserved exposure; APPLIED and UNKNOWN_EFFECT keep exposure held.
-        return SettlementRecord(
-            effect_key=effect_key,
-            settlement=settlement,
-            provider_id=provider_id,
-            capacity_released=(settlement == "ABSENT"),
-            retry_permitted=(settlement == "ABSENT"),
-            reason=reason,
-        )
+            self.projection.replay()
+            # Only proven ABSENT releases reserved exposure; APPLIED and UNKNOWN_EFFECT keep exposure held.
+            return SettlementRecord(
+                effect_key=effect_key,
+                settlement=settlement,
+                provider_id=provider_id,
+                capacity_released=(settlement == "ABSENT"),
+                retry_permitted=(settlement == "ABSENT"),
+                reason=reason,
+            )
 
     def reconcile_lost_ack(
         self,

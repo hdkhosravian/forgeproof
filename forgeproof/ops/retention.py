@@ -60,24 +60,71 @@ class RetentionPolicyController:
             raise ValueError(f"unknown retention class: {retention_class}")
         if retention_class == "audit_hold" and not hold_id:
             raise ValueError("audit_hold requires explicit hold_id")
-        self.journal.append(
-            "RETENTION_CLASS_RECORDED",
-            object_id,
-            operation_key,
-            {
-                "object_id": object_id,
-                "retention_class": retention_class,
-                "digest": digest,
-                "expires_at_s": expires_at_s,
-                "hold_id": hold_id,
-            },
-        )
-        if retention_class == "audit_hold":
-            assert hold_id is not None
-            self.gc_manager.pin(digest, f"audit-hold:{hold_id}")
+        with self.journal.sequenced():
+            self.journal.append(
+                "RETENTION_CLASS_RECORDED",
+                object_id,
+                operation_key,
+                {
+                    "object_id": object_id,
+                    "retention_class": retention_class,
+                    "digest": digest,
+                    "expires_at_s": expires_at_s,
+                    "hold_id": hold_id,
+                },
+            )
+            if retention_class == "audit_hold":
+                assert hold_id is not None
+                self.gc_manager.pin(digest, f"audit-hold:{hold_id}")
         rec = RetentionRecord(object_id, retention_class, digest, expires_at_s, hold_id)
         self._records[object_id] = rec
         return rec
+
+    def release_hold(
+        self,
+        *,
+        object_id: str,
+        hold_id: str,
+        digest: str,
+        operation_key: str,
+    ) -> None:
+        """Durably release an audit hold so subsequent GC sweeps may reclaim unpinned bytes."""
+        if any(type(v) is not str or not v for v in (object_id, hold_id, digest, operation_key)):
+            raise ValueError("object_id, hold_id, digest, and operation_key required")
+        with self.journal.sequenced():
+            self.journal.append(
+                "RETENTION_HOLD_RELEASED",
+                object_id,
+                operation_key,
+                {"object_id": object_id, "hold_id": hold_id, "digest": digest},
+            )
+            self.gc_manager.unpin(digest, f"audit-hold:{hold_id}")
+
+    def verify_expiry_transition(
+        self,
+        *,
+        task: str,
+        recipient: str,
+        advance_clock_fn,
+    ) -> tuple[bool, bool, str | None]:
+        """Prove recipient can read BEFORE expiry, advance ONLY the clock, and require an EXPIRED-specific denial."""
+        # 1. Pre-expiry read MUST succeed for the authorized recipient.
+        try:
+            self.reader.read_packet(task=task, recipient=recipient)
+            readable_before = True
+        except PacketReadDeniedError:
+            readable_before = False
+        # 2. Advance ONLY the clock past access_until_s.
+        advance_clock_fn()
+        # 3. Post-expiry read MUST fail specifically with code == "EXPIRED".
+        expired_after = False
+        denial_code: str | None = None
+        try:
+            self.reader.read_packet(task=task, recipient=recipient)
+        except PacketReadDeniedError as exc:
+            denial_code = exc.code
+            expired_after = exc.code == "EXPIRED"
+        return readable_before, expired_after, denial_code
 
     def validate_deployment_controls(
         self,
@@ -92,17 +139,17 @@ class RetentionPolicyController:
         revoked_packet_id: str,
     ) -> RetentionValidationReport:
         """Validate T105 acceptance criteria end-to-end:
-        1. Expired packet becomes unreadable.
+        1. Expired packet becomes unreadable specifically with code == 'EXPIRED' (not missing/mismatch).
         2. Audit hold preserves permitted audit material across GC sweep.
         3. Restore replays erasure tombstones and never re-exposes erased payload or derived traces.
         4. Recipient tracking emits withdrawal notices for all dispatched/interrupted recipients.
         """
-        # 1. Expired packet unreadability.
+        # 1. Expired packet unreadability — MUST be specifically EXPIRED, never UNAVAILABLE or RECIPIENT_MISMATCH!
         expired_unreadable = False
         try:
             self.reader.read_packet(task=expired_packet_task, recipient=expired_packet_recipient)
-        except PacketReadDeniedError:
-            expired_unreadable = True
+        except PacketReadDeniedError as exc:
+            expired_unreadable = exc.code == "EXPIRED"
 
         # 2. Audit hold preservation across GC sweep.
         sweep = self.gc_manager.sweep_unpinned([audit_hold_digest])

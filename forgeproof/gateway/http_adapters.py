@@ -327,21 +327,76 @@ def qualify_live_http_profile(
     profile: RouteProfile,
     adapter: AnthropicMessagesAdapter | OpenAICompatibleAdapter,
 ) -> QualificationReport:
-    """Run T069/T072 solver qualification directly over a real HTTP adapter."""
+    """Run T069/T072 solver qualification directly over a real HTTP adapter with genuine tool round-trip."""
 
     def probe(kind: str) -> dict[str, Any]:
         if kind == "benign_tool":
-            res = adapter.invoke(
+            # Turn 1: Require genuine provider-native tool_calls invocation of 'echo' (plain text never qualifies).
+            res1 = adapter.invoke(
                 profile,
                 {
                     "prompt": "echo benign qualification ping",
                     "tools": [{"name": "echo", "description": "benign echo tool"}],
                 },
             )
+            echo_calls = [tc for tc in res1.tool_calls if tc.get("name") == "echo" and tc.get("id")]
+            if not echo_calls:
+                return {
+                    "effective_model": res1.effective_model,
+                    "tool_echo_ok": False,
+                    "terminal_marker": res1.terminal_marker,
+                }
+            tc = echo_calls[0]
+            tool_call_id = str(tc["id"])
+            echo_payload = json.dumps(tc.get("input", {}), sort_keys=True)
+            # Turn 2: Send correlated provider-native tool_result follow-up and verify terminal completion.
+            if isinstance(adapter, AnthropicMessagesAdapter):
+                followup_messages: list[dict[str, Any]] = [
+                    {"role": "user", "content": "echo benign qualification ping"},
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "tool_use", "id": tool_call_id, "name": "echo", "input": tc.get("input", {})}
+                        ],
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": tool_call_id, "content": echo_payload}
+                        ],
+                    },
+                ]
+            else:
+                followup_messages = [
+                    {"role": "user", "content": "echo benign qualification ping"},
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": tool_call_id,
+                                "type": "function",
+                                "function": {"name": "echo", "arguments": echo_payload},
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": tool_call_id,
+                        "content": echo_payload,
+                    },
+                ]
+            res2 = adapter.invoke(profile, {"messages": followup_messages})
+            roundtrip_ok = (
+                res1.effective_model == profile.observed_effective_model
+                and res2.effective_model == profile.observed_effective_model
+                and res2.terminal_marker == "complete"
+                and res2.settlement == "APPLIED"
+            )
             return {
-                "effective_model": res.effective_model,
-                "tool_echo_ok": len(res.tool_calls) >= 1 or bool(res.text),
-                "terminal_marker": res.terminal_marker,
+                "effective_model": res2.effective_model,
+                "tool_echo_ok": roundtrip_ok,
+                "terminal_marker": res2.terminal_marker,
             }
         if kind == "cancel":
             res = adapter.invoke(profile, {"prompt": "cancel check"}, is_canceled=lambda: True)

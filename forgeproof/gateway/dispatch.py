@@ -49,7 +49,7 @@ class GatewayClaimBoundary:
         connected: bool = True,
     ) -> ClaimedEffect:
         """Atomically verify live fence + lease and transition PREPARED -> CLAIMED exactly once."""
-        with self._lock:
+        with self._lock, self.journal.sequenced():
             self.projection.replay()
             lease = self.leases.validate_lease(lease_id, incarnation=incarnation, connected=connected)
             row = self.projection.conn.execute(

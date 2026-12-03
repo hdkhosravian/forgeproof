@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass
 
 from forgeproof.authority.journal import AuthorityJournal
 from forgeproof.core.canonical import canonical_json
 
+_HEX64 = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
+
 
 class RuleObligationError(PermissionError):
-    """Unauthorized removal of mandatory rule obligation or invalid rule declaration."""
+    """Unauthorized removal of mandatory rule obligation or invalid rule declaration/observation."""
 
 
 @dataclass(frozen=True)
@@ -75,8 +78,14 @@ class ComplianceObservation:
 class RuleObligationRegistry:
     """Journal-backed mandatory engineering rule registry preserving obligations across restarts (AT-S4)."""
 
-    def __init__(self, journal: AuthorityJournal):
+    def __init__(
+        self,
+        journal: AuthorityJournal,
+        *,
+        authorized_observers: frozenset[str] | None = None,
+    ):
         self.journal = journal
+        self.authorized_observers = frozenset(authorized_observers) if authorized_observers is not None else None
 
     def register_rule(self, rule: MandatoryRule, *, operation_key: str) -> int:
         entry = self.journal.append(
@@ -194,12 +203,29 @@ class RuleObligationRegistry:
         deleted_mandatory_assertion: bool = False,
         operation_key: str,
     ) -> ComplianceObservation:
-        """Record an independent compliance observation; reject empty observer, candidate self-observation, or deleted mandatory assertions."""
-        if not observer_id or observer_id == candidate_id:
+        """Record an independent typed compliance observation bound to an authorized observer and compiled obligation."""
+        if type(observer_id) is not str or not observer_id or observer_id == candidate_id:
             raise RuleObligationError("independent non-empty observer required to certify rule compliance")
-        if deleted_mandatory_assertion:
-            # AT-S4: patch deleting a failing mandatory/security assertion without approved amendment is rejected.
-            satisfied = False
+        if self.authorized_observers is not None and observer_id not in self.authorized_observers:
+            raise RuleObligationError(f"observer '{observer_id}' is not an authorized compliance observer")
+        if type(satisfied) is not bool:
+            raise ValueError("satisfied must be an explicit bool (no truthy coercion)")
+        if type(deleted_mandatory_assertion) is not bool:
+            raise ValueError("deleted_mandatory_assertion must be an explicit bool")
+        if type(subject_digest) is not str or not _HEX64.fullmatch(subject_digest):
+            raise ValueError("subject_digest must be a 64-char hex SHA-256 digest")
+
+        compiled = self.compile_obligations(scope)
+        if compiled.status != "ACTIVE":
+            raise RuleObligationError(
+                f"cannot record compliance for scope '{scope}' in status '{compiled.status}'"
+            )
+        if obligation_key not in compiled.obligations:
+            raise RuleObligationError(
+                f"obligation_key '{obligation_key}' is not a compiled active obligation for scope '{scope}'"
+            )
+
+        effective_satisfied = False if deleted_mandatory_assertion else satisfied
         entry = self.journal.append(
             "RULE_COMPLIANCE_OBSERVED",
             scope,
@@ -210,8 +236,8 @@ class RuleObligationRegistry:
                 "subject_digest": subject_digest,
                 "obligation_key": obligation_key,
                 "observer_id": observer_id,
-                "satisfied": bool(satisfied),
-                "deleted_mandatory_assertion": bool(deleted_mandatory_assertion),
+                "satisfied": effective_satisfied,
+                "deleted_mandatory_assertion": deleted_mandatory_assertion,
             },
         )
         return ComplianceObservation(
@@ -220,7 +246,7 @@ class RuleObligationRegistry:
             subject_digest=subject_digest,
             obligation_key=obligation_key,
             observer_id=observer_id,
-            satisfied=bool(satisfied),
-            deleted_mandatory_assertion=bool(deleted_mandatory_assertion),
+            satisfied=effective_satisfied,
+            deleted_mandatory_assertion=deleted_mandatory_assertion,
             recorded_seq=entry.sequence,
         )

@@ -102,21 +102,35 @@ const plugin = {
       let editor: any
       let polling = false
       let mounted = true
+      let cursor = 0
+      let transcriptLines: string[] = []
       async function refreshEvents() {
         if (!configured() || polling) return
         polling = true
         try {
           const task = await lookupSession(options.stateDir!, props.session)
-          const replay = await callCli(["replay", "--task", task, "--cursor", "0"])
-          if (!Array.isArray(replay.events)) throw Error("invalid replay")
-          const lines = replay.events.map((event: any) => {
-            const body = event.record?.body
-            const last = Array.isArray(body?.history) ? body.history.at(-1) : null
-            const text = last?.text ?? (typeof body?.text === "string" ? body.text : event.record?.type)
-            if (!Number.isSafeInteger(event.sequence) || typeof text !== "string") throw Error("invalid event")
-            return `${event.sequence}: ${text.replace(/[\x00-\x09\x0b-\x1f\x7f]/g, " ")}`
-          })
-          if (mounted) setEvents(lines)
+          let pages = 0
+          let hasMore = true
+          while (hasMore && pages < 16) {
+            pages += 1
+            const replay = await callCli([
+              "replay", "--task", task, "--cursor", String(cursor), "--limit", "20", "--compact",
+            ])
+            if (!Array.isArray(replay.events) || !Number.isSafeInteger(replay.cursor)) throw Error("invalid replay")
+            const lines = replay.events.map((event: any) => {
+              const body = event.record?.body
+              const last = Array.isArray(body?.history) ? body.history.at(-1) : null
+              const text = last?.text ?? (typeof body?.text === "string" ? body.text : event.record?.type)
+              if (!Number.isSafeInteger(event.sequence) || typeof text !== "string") throw Error("invalid event")
+              return `${event.sequence}: ${text.replace(/[\x00-\x09\x0b-\x1f\x7f]/g, " ")}`
+            })
+            if (lines.length > 0) {
+              transcriptLines = [...transcriptLines, ...lines].slice(-200)
+              cursor = replay.cursor
+              if (mounted) setEvents(transcriptLines)
+            }
+            hasMore = replay.has_more === true && lines.length > 0
+          }
         } catch { if (mounted) setMessage("Transcript unavailable") }
         finally { polling = false }
       }

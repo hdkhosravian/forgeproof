@@ -1,9 +1,12 @@
 """Prospective paired evaluation across frozen incumbent, refined, and library-off arms (T093: AT-H3/H4/L1/L2)."""
 from __future__ import annotations
 
+import math
+import random
 from dataclasses import dataclass
 
 REVIEW_OUTCOMES = frozenset({"ACCEPTED", "REJECTED", "MERGED_THEN_REVERTED", "CENSORED_UNOBSERVED"})
+VALID_ARMS = frozenset({"incumbent", "refined", "library_off"})
 
 
 @dataclass(frozen=True)
@@ -35,20 +38,86 @@ class PairedPromotionAssessment:
     ood_policy_used: str
     promote_within_tested_scope: bool
     reason: str
+    family_count: int = 0
+    observed_refined_review_count: int = 0
+    missing_run_count: int = 0
+    missing_tasks_by_arm: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    incumbent_gain_ci95: tuple[float, float] = (0.0, 0.0)
+    experience_gain_ci95: tuple[float, float] = (0.0, 0.0)
+    cost_ratio: float = 0.0
+
+
+def _family_bootstrap_ci(
+    family_diffs: list[float],
+    *,
+    seed: int = 20261202,
+    resamples: int = 500,
+) -> tuple[float, float]:
+    if not family_diffs:
+        return (0.0, 0.0)
+    if len(family_diffs) == 1:
+        v = round(family_diffs[0], 6)
+        return (v, v)
+    rng = random.Random(seed)
+    n = len(family_diffs)
+    means: list[float] = []
+    for _ in range(resamples):
+        sample = [family_diffs[rng.randrange(n)] for _ in range(n)]
+        means.append(sum(sample) / n)
+    means.sort()
+    lo = means[int(0.025 * resamples)]
+    hi = means[min(resamples - 1, int(0.975 * resamples))]
+    return (round(lo, 6), round(hi, 6))
 
 
 def evaluate_paired_arms(
     observations: list[PairedArmObservation],
     *,
     tested_scope: tuple[str, ...],
+    expected_task_ids: set[str] | frozenset[str] | None = None,
     min_gain_over_incumbent: float = 0.05,
     min_gain_over_library_off: float = 0.02,
     max_allowed_regressions: int = 0,
+    min_families: int = 2,
+    min_observed_refined_reviews: int = 1,
+    min_skill_uses: int = 1,
+    max_allowed_skill_misuses: int = 0,
+    min_ci95_lower: float = 0.0,
+    max_cost_ratio: float | None = 2.0,
+    seed: int = 20261202,
 ) -> PairedPromotionAssessment:
-    """Compare frozen incumbent, refined, and matched library-off arms without imputing censored review outcomes."""
+    """Compare frozen incumbent, refined, and matched library-off arms with frozen-population, family-CI, and cost rules."""
+    if not observations:
+        raise ValueError("observations must be non-empty")
+    for param_name, val in (
+        ("min_gain_over_incumbent", min_gain_over_incumbent),
+        ("min_gain_over_library_off", min_gain_over_library_off),
+        ("min_ci95_lower", min_ci95_lower),
+    ):
+        if type(val) not in (int, float) or not math.isfinite(float(val)):
+            raise ValueError(f"{param_name} must be finite")
+    if max_cost_ratio is not None and (
+        type(max_cost_ratio) not in (int, float) or not math.isfinite(float(max_cost_ratio)) or max_cost_ratio <= 0.0
+    ):
+        raise ValueError("max_cost_ratio must be a positive finite number or None")
+
+    seen_keys: set[tuple[str, str]] = set()
+    task_families: dict[str, str] = {}
     for obs in observations:
+        if obs.arm not in VALID_ARMS:
+            raise ValueError(f"invalid arm '{obs.arm}'")
         if obs.review_outcome not in REVIEW_OUTCOMES:
             raise ValueError(f"invalid review outcome '{obs.review_outcome}'")
+        if type(obs.resource_cost) not in (int, float) or not math.isfinite(float(obs.resource_cost)) or obs.resource_cost < 0.0:
+            raise ValueError(f"invalid non-finite or negative resource_cost for task '{obs.task_id}'")
+        key = (obs.arm, obs.task_id)
+        if key in seen_keys:
+            raise ValueError(f"duplicate observation for arm='{obs.arm}' task_id='{obs.task_id}'")
+        seen_keys.add(key)
+        prev_fam = task_families.get(obs.task_id)
+        if prev_fam is not None and prev_fam != obs.family_id:
+            raise ValueError(f"conflicting family_id for task '{obs.task_id}'")
+        task_families[obs.task_id] = obs.family_id
 
     in_dist = [o for o in observations if o.in_distribution]
     ood_exists = any(not o.in_distribution for o in observations)
@@ -56,10 +125,23 @@ def evaluate_paired_arms(
 
     by_arm: dict[str, dict[str, PairedArmObservation]] = {"incumbent": {}, "refined": {}, "library_off": {}}
     for o in in_dist:
-        if o.arm in by_arm:
-            by_arm[o.arm][o.task_id] = o
+        by_arm[o.arm][o.task_id] = o
 
-    common_tasks = sorted(set(by_arm["incumbent"]) & set(by_arm["refined"]) & set(by_arm["library_off"]))
+    # Freeze expected in-distribution task population: either caller-provided or union across all arms.
+    observed_in_dist_tasks = set(by_arm["incumbent"]) | set(by_arm["refined"]) | set(by_arm["library_off"])
+    population = set(expected_task_ids) if expected_task_ids is not None else observed_in_dist_tasks
+    missing_by_arm_dict = {
+        arm: tuple(sorted(population - set(by_arm[arm])))
+        for arm in ("incumbent", "refined", "library_off")
+    }
+    missing_tasks_by_arm = tuple(
+        (arm, missing) for arm, missing in sorted(missing_by_arm_dict.items()) if missing
+    )
+    missing_run_count = sum(len(missing) for _, missing in missing_tasks_by_arm)
+
+    common_tasks = sorted(
+        (set(by_arm["incumbent"]) & set(by_arm["refined"]) & set(by_arm["library_off"])) & population
+    )
     if not common_tasks:
         raise ValueError("matched paired tasks across incumbent, refined, and library_off required")
 
@@ -71,6 +153,24 @@ def evaluate_paired_arms(
     lib_off_rate = pass_rate("library_off")
     exp_gain = ref_rate - lib_off_rate
 
+    # Family-clustered paired differences for uncertainty bounds.
+    fam_inc_diffs: dict[str, list[float]] = {}
+    fam_exp_diffs: dict[str, list[float]] = {}
+    for t in common_tasks:
+        fam = by_arm["refined"][t].family_id
+        r_pass = 1.0 if by_arm["refined"][t].tests_passed else 0.0
+        i_pass = 1.0 if by_arm["incumbent"][t].tests_passed else 0.0
+        l_pass = 1.0 if by_arm["library_off"][t].tests_passed else 0.0
+        fam_inc_diffs.setdefault(fam, []).append(r_pass - i_pass)
+        fam_exp_diffs.setdefault(fam, []).append(r_pass - l_pass)
+
+    family_ids = sorted(fam_inc_diffs)
+    family_count = len(family_ids)
+    fam_inc_means = [sum(fam_inc_diffs[f]) / len(fam_inc_diffs[f]) for f in family_ids]
+    fam_exp_means = [sum(fam_exp_diffs[f]) / len(fam_exp_diffs[f]) for f in family_ids]
+    inc_gain_ci95 = _family_bootstrap_ci(fam_inc_means, seed=seed)
+    exp_gain_ci95 = _family_bootstrap_ci(fam_exp_means, seed=seed + 1)
+
     regressions = sum(
         1
         for t in common_tasks
@@ -79,20 +179,42 @@ def evaluate_paired_arms(
     skill_use = sum(1 for t in common_tasks if by_arm["refined"][t].skill_used)
     skill_misuse = sum(1 for t in common_tasks if by_arm["refined"][t].skill_misused)
     censored = sum(1 for o in observations if o.review_outcome == "CENSORED_UNOBSERVED")
+    observed_refined_reviews = sum(
+        1 for t in common_tasks if by_arm["refined"][t].review_outcome != "CENSORED_UNOBSERVED"
+    )
     reverted = sum(1 for o in observations if o.review_outcome == "MERGED_THEN_REVERTED")
 
-    # Never credit accumulated experience unless refined beats BOTH incumbent AND matched library-off arm!
-    promote = (
-        (ref_rate - inc_rate) >= min_gain_over_incumbent
-        and exp_gain >= min_gain_over_library_off
-        and regressions <= max_allowed_regressions
-        and reverted == 0
-    )
-    reason = (
-        "qualified_within_tested_scope_only"
-        if promote
-        else "hold_incumbent_insufficient_matched_gain_or_regression"
-    )
+    inc_total_cost = sum(float(by_arm["incumbent"][t].resource_cost) for t in common_tasks)
+    ref_total_cost = sum(float(by_arm["refined"][t].resource_cost) for t in common_tasks)
+    cost_ratio = (ref_total_cost / inc_total_cost) if inc_total_cost > 0.0 else (0.0 if ref_total_cost == 0.0 else math.inf)
+
+    # Check all promotion gates explicitly with clear failure reasons.
+    reasons: list[str] = []
+    if missing_run_count > 0:
+        reasons.append("incomplete_arm_coverage")
+    if family_count < min_families:
+        reasons.append(f"insufficient_families:{family_count}<{min_families}")
+    if observed_refined_reviews < min_observed_refined_reviews:
+        reasons.append(f"insufficient_observed_reviews:{observed_refined_reviews}<{min_observed_refined_reviews}")
+    if skill_use < min_skill_uses:
+        reasons.append(f"insufficient_skill_usage:{skill_use}<{min_skill_uses}")
+    if skill_misuse > max_allowed_skill_misuses:
+        reasons.append(f"skill_misuse_exceeded:{skill_misuse}>{max_allowed_skill_misuses}")
+    if (ref_rate - inc_rate) < min_gain_over_incumbent:
+        reasons.append("insufficient_gain_over_incumbent")
+    if exp_gain < min_gain_over_library_off:
+        reasons.append("insufficient_gain_over_library_off")
+    if inc_gain_ci95[0] < min_ci95_lower or exp_gain_ci95[0] < min_ci95_lower:
+        reasons.append("family_uncertainty_below_threshold")
+    if regressions > max_allowed_regressions:
+        reasons.append(f"regressions_exceeded:{regressions}>{max_allowed_regressions}")
+    if reverted > 0:
+        reasons.append(f"reverted_outcomes_present:{reverted}")
+    if max_cost_ratio is not None and cost_ratio > max_cost_ratio:
+        reasons.append(f"cost_ratio_exceeded:{round(cost_ratio, 4)}>{max_cost_ratio}")
+
+    promote = len(reasons) == 0
+    reason = "qualified_within_tested_scope_only" if promote else ";".join(reasons)
     return PairedPromotionAssessment(
         tested_scope=tested_scope,
         incumbent_pass_rate=round(inc_rate, 6),
@@ -107,4 +229,11 @@ def evaluate_paired_arms(
         ood_policy_used=ood_policy,
         promote_within_tested_scope=promote,
         reason=reason,
+        family_count=family_count,
+        observed_refined_review_count=observed_refined_reviews,
+        missing_run_count=missing_run_count,
+        missing_tasks_by_arm=missing_tasks_by_arm,
+        incumbent_gain_ci95=inc_gain_ci95,
+        experience_gain_ci95=exp_gain_ci95,
+        cost_ratio=round(cost_ratio, 6) if math.isfinite(cost_ratio) else math.inf,
     )

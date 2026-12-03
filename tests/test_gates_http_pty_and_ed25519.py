@@ -519,7 +519,12 @@ class GatesHttpPtyAndEd25519Tests(unittest.TestCase):
                 self.assertEqual(res.pty_exit_code, 0)
                 self.assertTrue(res.pty_output_ok)
 
-            # Verify operator CLI scripts/forgeproof_ops.py end-to-end (keygen + signoff + verify-packaging).
+            # Verify operator CLI scripts/forgeproof_ops.py end-to-end (keygen + enroll-key + signoff + verify-packaging).
+            kg_root = subprocess.run(
+                [sys.executable, "scripts/forgeproof_ops.py", "keygen"],
+                capture_output=True, text=True, check=True,
+            )
+            root_keys = json.loads(kg_root.stdout)
             kg = subprocess.run(
                 [sys.executable, "scripts/forgeproof_ops.py", "keygen"],
                 capture_output=True, text=True, check=True,
@@ -528,10 +533,53 @@ class GatesHttpPtyAndEd25519Tests(unittest.TestCase):
             self.assertEqual(len(keys["private_key_hex"]), 64)
             self.assertEqual(len(keys["public_key_hex"]), 64)
 
+            cli_state = str(Path(tmp) / "cli-state")
+            # Unenrolled key MUST be denied by signoff (no auto-enrollment).
+            unfamiliar = subprocess.run(
+                [
+                    sys.executable, "scripts/forgeproof_ops.py", "signoff",
+                    "--state-dir", cli_state,
+                    "--gate-id", "T040_ADR_REVIEW",
+                    "--subject-id", "ADR-0014",
+                    "--signer-key-id", "rev-cli-1",
+                    "--role", "custodian",
+                    "--author-id", "arch-author",
+                    "--private-key-hex", keys["private_key_hex"],
+                    "--artifact", "docs/adr/0014-journal-witness-custody.md",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(unfamiliar.returncode, 0)
+
+            # Bootstrap root custodian, then independently enroll reviewer key.
+            subprocess.run(
+                [
+                    sys.executable, "scripts/forgeproof_ops.py", "enroll-key",
+                    "--state-dir", cli_state,
+                    "--key-id", "root-custodian",
+                    "--role", "custodian",
+                    "--public-key-hex", root_keys["public_key_hex"],
+                    "--bootstrap-custodian",
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            subprocess.run(
+                [
+                    sys.executable, "scripts/forgeproof_ops.py", "enroll-key",
+                    "--state-dir", cli_state,
+                    "--key-id", "rev-cli-1",
+                    "--role", "custodian",
+                    "--public-key-hex", keys["public_key_hex"],
+                    "--custodian-id", "root-custodian",
+                    "--custodian-private-key-hex", root_keys["private_key_hex"],
+                ],
+                capture_output=True, text=True, check=True,
+            )
+
             so = subprocess.run(
                 [
                     sys.executable, "scripts/forgeproof_ops.py", "signoff",
-                    "--state-dir", str(Path(tmp) / "cli-state"),
+                    "--state-dir", cli_state,
                     "--gate-id", "T040_ADR_REVIEW",
                     "--subject-id", "ADR-0014",
                     "--signer-key-id", "rev-cli-1",

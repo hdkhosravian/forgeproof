@@ -27,8 +27,14 @@ def main():
     replay = operations.add_parser('replay')
     replay.add_argument('--task', required=True)
     replay.add_argument('--cursor', type=int, required=True)
+    replay.add_argument('--limit', type=int)
+    replay.add_argument('--compact', action='store_true')
     action = operations.add_parser('action')
-    action.add_argument('--action', choices=('steer', 'pause', 'cancel'), required=True)
+    action.add_argument(
+        '--action',
+        choices=('steer', 'pause', 'cancel', 'amend', 'continue_epoch', 'assisted_import', 'recover'),
+        required=True,
+    )
     args = parser.parse_args()
     trusted_builders = None
     excluded_keys = None
@@ -51,6 +57,10 @@ def main():
             params = {'task': args.task}
         elif args.op == 'replay':
             params = {'task': args.task, 'cursor': args.cursor}
+            if args.limit is not None:
+                params['limit'] = args.limit
+            if args.compact:
+                params['compact'] = True
         else:
             data = sys.stdin.buffer.read(65537)
             if len(data) > 65536:
