@@ -4,8 +4,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from forgeproof.authority.crypto import ed25519_public_key_from_private, ed25519_sign
 from forgeproof.authority.policy import SignedDocument, signing_bytes
 from forgeproof.build.binding import sign_fixture_build
 from forgeproof.build.fixture import BASE, observe_fixture_environment
@@ -23,12 +22,21 @@ from test_fixture_receipts import DRIVER
 ROOT = Path(__file__).resolve().parents[1]
 
 
+class _SeedSigner:
+    def __init__(self, seed):
+        self._seed = seed
+        self._public = ed25519_public_key_from_private(seed)
+
+    def sign(self, data):
+        return ed25519_sign(self._seed, data)
+
+
 def public(key):
-    return key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    return key._public
 
 
 def keys():
-    private = {name: Ed25519PrivateKey.from_private_bytes(bytes([n]) * 32)
+    private = {name: _SeedSigner(bytes([n]) * 32)
                for n, name in enumerate(('owner', 'controller', 'verifier', 'builder'), 1)}
     return private, {name: public(key) for name, key in private.items()}
 

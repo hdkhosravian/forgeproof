@@ -36,6 +36,42 @@ class ReleaseRegistry:
         self._pointer_version: dict[str, int] = {}  # scope -> monotonic CAS version
         self._task_pins: dict[str, str] = {}  # task_id -> pinned release_id
         self._revalidation_required: set[str] = set()  # release_ids blocked until revalidated
+        self._replay_from_journal()
+
+    def _replay_from_journal(self) -> None:
+        self.journal.verify_continuity()
+        for entry in self.journal.read_entries():
+            p = entry.body
+            if entry.event_type == "DECLARATIVE_RELEASE_INSTALLED":
+                scope = entry.entity
+                rel = DeclarativeRelease(
+                    release_id=str(p["release_id"]),
+                    version=int(p["version"]),
+                    scope=scope,
+                    proposer_id=str(p["proposer_id"]),
+                    reviewer_id=str(p["reviewer_id"]),
+                    composition_digest=str(p["composition_digest"]),
+                    profile_revision=str(p.get("profile_revision", "")),
+                    contains_executable=False,
+                    canary_percentage=int(p.get("canary_percentage", 100)),
+                    referenced_interfaces=frozenset(p.get("referenced_interfaces", ())),
+                )
+                self._releases[rel.release_id] = rel
+                self._proposals[rel.release_id] = rel
+                if scope in self._active_pointer:
+                    self._previous_pointer[scope] = self._active_pointer[scope]
+                self._active_pointer[scope] = rel.release_id
+                self._pointer_version[scope] = int(p["pointer_version"])
+            elif entry.event_type == "DECLARATIVE_RELEASE_ROLLED_BACK":
+                scope = entry.entity
+                self._active_pointer[scope] = str(p["restored_release_id"])
+                self._pointer_version[scope] = int(p["pointer_version"])
+            elif entry.event_type == "RELEASE_REVALIDATION_REQUIRED":
+                for rel_id in p.get("affected_releases", ()):
+                    self._revalidation_required.add(str(rel_id))
+            elif entry.event_type == "RELEASE_REVALIDATION_COMPLETED":
+                if bool(p.get("passed")):
+                    self._revalidation_required.discard(str(p["release_id"]))
 
     def submit_proposal(self, release: DeclarativeRelease) -> None:
         """Retain concurrent proposals without lost updates."""
@@ -43,6 +79,8 @@ class ReleaseRegistry:
             raise ReleaseRegistryError("executable changes rejected from declarative skill registry")
         if release.proposer_id == release.reviewer_id or not release.reviewer_id:
             raise ReleaseRegistryError("self-approval or missing independent reviewer rejected")
+        if type(release.canary_percentage) is not int or not (1 <= release.canary_percentage <= 100):
+            raise ReleaseRegistryError("canary_percentage must be an integer between 1 and 100")
         self._proposals[release.release_id] = release
 
     def install_release(
@@ -57,6 +95,8 @@ class ReleaseRegistry:
             raise ReleaseRegistryError("executable changes rejected from declarative skill registry")
         if not release.reviewer_id or release.proposer_id == release.reviewer_id:
             raise ReleaseRegistryError("independent reviewer approval required; self-approval denied")
+        if type(release.canary_percentage) is not int or not (1 <= release.canary_percentage <= 100):
+            raise ReleaseRegistryError("canary_percentage must be an integer between 1 and 100")
 
         cur_ver = self._pointer_version.get(release.scope, 0)
         if expected_pointer_version != cur_ver:
@@ -64,14 +104,8 @@ class ReleaseRegistry:
                 f"stale promotion CAS for scope '{release.scope}': expected {expected_pointer_version} != current {cur_ver}"
             )
 
-        self._releases[release.release_id] = release
-        self._proposals[release.release_id] = release
-        if release.scope in self._active_pointer:
-            self._previous_pointer[release.scope] = self._active_pointer[release.scope]
-        self._active_pointer[release.scope] = release.release_id
         new_ver = cur_ver + 1
-        self._pointer_version[release.scope] = new_ver
-
+        # Record durable intent BEFORE mutating in-memory pointers.
         self.journal.append(
             "DECLARATIVE_RELEASE_INSTALLED",
             release.scope,
@@ -82,10 +116,18 @@ class ReleaseRegistry:
                 "proposer_id": release.proposer_id,
                 "reviewer_id": release.reviewer_id,
                 "composition_digest": release.composition_digest,
+                "profile_revision": release.profile_revision,
+                "referenced_interfaces": sorted(release.referenced_interfaces),
                 "pointer_version": new_ver,
                 "canary_percentage": release.canary_percentage,
             },
         )
+        self._releases[release.release_id] = release
+        self._proposals[release.release_id] = release
+        if release.scope in self._active_pointer:
+            self._previous_pointer[release.scope] = self._active_pointer[release.scope]
+        self._active_pointer[release.scope] = release.release_id
+        self._pointer_version[release.scope] = new_ver
         return new_ver
 
     def rollback_canary(self, scope: str, *, operation_key: str) -> str:
@@ -93,14 +135,15 @@ class ReleaseRegistry:
         prev = self._previous_pointer.get(scope)
         if prev is None:
             raise ReleaseRegistryError(f"no previous release available for rollback in scope '{scope}'")
-        self._active_pointer[scope] = prev
-        self._pointer_version[scope] = self._pointer_version.get(scope, 0) + 1
+        new_ver = self._pointer_version.get(scope, 0) + 1
         self.journal.append(
             "DECLARATIVE_RELEASE_ROLLED_BACK",
             scope,
             operation_key,
-            {"restored_release_id": prev, "pointer_version": self._pointer_version[scope]},
+            {"restored_release_id": prev, "pointer_version": new_ver},
         )
+        self._active_pointer[scope] = prev
+        self._pointer_version[scope] = new_ver
         return prev
 
     def pin_task(self, task_id: str, scope: str) -> str:
@@ -125,11 +168,11 @@ class ReleaseRegistry:
         """Mark ONLY releases referencing a breaking changed interface for revalidation (AT-L4: no mass expiry)."""
         if not breaking:
             return ()
-        affected: list[str] = []
-        for rel_id, rel in sorted(self._releases.items()):
-            if changed_interface in rel.referenced_interfaces:
-                self._revalidation_required.add(rel_id)
-                affected.append(rel_id)
+        affected = [
+            rel_id
+            for rel_id, rel in sorted(self._releases.items())
+            if changed_interface in rel.referenced_interfaces
+        ]
         if affected:
             self.journal.append(
                 "RELEASE_REVALIDATION_REQUIRED",
@@ -137,6 +180,7 @@ class ReleaseRegistry:
                 operation_key,
                 {"changed_interface": changed_interface, "affected_releases": affected},
             )
+            self._revalidation_required.update(affected)
         return tuple(affected)
 
     def complete_revalidation(

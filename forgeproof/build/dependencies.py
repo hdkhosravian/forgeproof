@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass
 
 from forgeproof.core.canonical import canonical_json
 from forgeproof.storage.blobs import BlobStore
+
+_HEX64 = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
 
 
 class DependencyResolutionError(RuntimeError):
@@ -35,8 +38,8 @@ class DependencySpec:
     def __post_init__(self) -> None:
         if not self.name or not self.version:
             raise ValueError("dependency name and version are required")
-        if len(self.sha256) != 64:
-            raise ValueError("dependency sha256 must be 64 hex chars")
+        if type(self.sha256) is not str or _HEX64.fullmatch(self.sha256) is None:
+            raise ValueError("dependency sha256 must be 64 lowercase hex chars")
         if not self.platforms:
             raise ValueError("dependency platforms must be non-empty")
         if not self.immutable_archive:

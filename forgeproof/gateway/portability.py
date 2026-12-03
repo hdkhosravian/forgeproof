@@ -85,11 +85,19 @@ class MultiRouteResolver:
         )
         adapter = self._adapters[session.adapter_name]
         result = adapter(profile, payload)
+        if "effective_model" in result:
+            observed_model = str(result["effective_model"] or "")
+            if observed_model != profile.observed_effective_model:
+                raise RouteAuthorizationError(
+                    f"runtime model drift on '{profile.profile_id}': observed '{observed_model}' != qualified '{profile.observed_effective_model}'"
+                )
+        else:
+            observed_model = profile.observed_effective_model
         self._accounting.setdefault(session.accounting_namespace, []).append(
             {
                 "profile_id": profile.profile_id,
                 "session": session.session_namespace,
-                "effective_model": result.get("effective_model", profile.observed_effective_model),
+                "effective_model": observed_model,
                 "units": result.get("units", 1),
             }
         )

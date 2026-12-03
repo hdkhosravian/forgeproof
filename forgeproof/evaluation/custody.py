@@ -24,11 +24,23 @@ class CustodySplitManifest:
     """Enforces zero leakage between sealed_final cases and optimizer-visible dev/example/index/trace views."""
 
     def __init__(self, cases: list[BenchmarkCase]):
+        self._cases: dict[str, BenchmarkCase] = {}
         for c in cases:
             if c.split not in SPLIT_NAMES:
                 raise ValueError(f"invalid split '{c.split}'")
-        self._cases = {c.case_id: c for c in cases}
+            if c.case_id in self._cases:
+                raise SplitLeakageError(f"duplicate benchmark case_id '{c.case_id}'")
+            self._cases[c.case_id] = c
         self._validate_disjointness()
+
+    def _ancestors(self, case: BenchmarkCase) -> set[str]:
+        ancestors: set[str] = set()
+        cur = case.derived_from_id
+        while cur is not None and cur not in ancestors:
+            ancestors.add(cur)
+            parent = self._cases.get(cur)
+            cur = parent.derived_from_id if parent is not None else None
+        return ancestors
 
     def _validate_disjointness(self) -> None:
         sealed = [c for c in self._cases.values() if c.split == "sealed_final"]
@@ -49,21 +61,25 @@ class CustodySplitManifest:
                 raise SplitLeakageError(
                     f"duplicate content fingerprint leaks between {c.split} ('{c.case_id}') and sealed_final"
                 )
-            if c.derived_from_id in sealed_ids:
+            anc = self._ancestors(c)
+            leaked_sealed = anc & sealed_ids
+            if leaked_sealed:
                 raise SplitLeakageError(
-                    f"derivation '{c.case_id}' descends from sealed case '{c.derived_from_id}'"
+                    f"derivation '{c.case_id}' transitively descends from sealed case(s) {sorted(leaked_sealed)}"
                 )
             if min_sealed_ts is not None and c.split == "dev" and c.timestamp_s > min_sealed_ts:
                 raise SplitLeakageError(
                     f"chronology violation: dev case '{c.case_id}' post-dates sealed_final"
                 )
 
-        # Also check sealed cases aren't derived from dev cases.
+        # Also check sealed cases aren't transitively derived from non-sealed cases.
         non_sealed_ids = {c.case_id for c in non_sealed}
         for c in sealed:
-            if c.derived_from_id in non_sealed_ids:
+            anc = self._ancestors(c)
+            leaked_non_sealed = anc & non_sealed_ids
+            if leaked_non_sealed:
                 raise SplitLeakageError(
-                    f"sealed case '{c.case_id}' derived from non-sealed '{c.derived_from_id}'"
+                    f"sealed case '{c.case_id}' transitively derived from non-sealed {sorted(leaked_non_sealed)}"
                 )
 
     def optimizer_visible_cases(self) -> tuple[BenchmarkCase, ...]:

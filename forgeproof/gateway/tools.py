@@ -80,13 +80,21 @@ class ScopedToolDispatcher:
 
         # Validate live lease & journal fence.
         try:
-            self.leases.validate_lease(grant.lease_id, incarnation=grant.incarnation, connected=True)
+            lease = self.leases.validate_lease(grant.lease_id, incarnation=grant.incarnation, connected=True)
+            if (
+                lease["task"] != grant.task
+                or lease["epoch_id"] != grant.epoch_id
+                or lease["workload"] != grant.workload
+            ):
+                raise ActionPolicyDeniedError("lease task, epoch_id, or workload mismatch")
             self.projection.validate_fence(
                 incarnation=grant.incarnation,
                 epoch_id=grant.epoch_id,
                 release=grant.release,
                 task=grant.task,
             )
+        except ActionPolicyDeniedError:
+            raise
         except Exception as exc:
             raise ActionPolicyDeniedError(f"live authority check failed: {exc}") from exc
 

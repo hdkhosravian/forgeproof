@@ -13,6 +13,11 @@ from typing import Callable
 
 VerifyFn = Callable[[bytes, bytes, bytes], None]
 
+
+class CryptoError(ValueError):
+    """Raised when Ed25519 key material or signature verification fails."""
+
+
 _EVP_PKEY_ED25519 = 1087  # OpenSSL NID_ED25519
 _LIBCRYPTO: ctypes.CDLL | None = None
 

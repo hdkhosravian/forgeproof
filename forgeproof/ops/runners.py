@@ -426,7 +426,14 @@ def generate_service_unit(
     socket_path: str,
 ) -> tuple[str, str]:
     """Generate strict least-privilege user service descriptor for Ubuntu 24.04 (systemd) or macOS (launchd)."""
+    from xml.sax.saxutils import escape as xml_escape
+
+    for label, val in (("exec_path", exec_path), ("socket_path", socket_path)):
+        if not val or any(ch in val for ch in ("\n", "\r", "\x00")) or any(ord(ch) < 32 for ch in val):
+            raise ValueError(f"invalid control character or empty value in {label}")
     if os_target == "ubuntu-24.04-amd64":
+        if any(ch in exec_path or ch in socket_path for ch in ('"', "'", ";", "`", "$", " ", "\t")):
+            raise ValueError("unsafe whitespace or quoting character in systemd service path")
         content = (
             "[Unit]\n"
             "Description=Forgeproof Local Controller\n\n"
@@ -440,13 +447,15 @@ def generate_service_unit(
         )
         return "forgeproof-controller.service", content
     if os_target == "macos-arm64":
+        safe_exec = xml_escape(exec_path)
+        safe_sock = xml_escape(socket_path)
         content = (
             '<?xml version="1.0" encoding="UTF-8"?>\n'
             '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
             '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
             '<plist version="1.0"><dict>\n'
             "  <key>Label</key><string>dev.forgeproof.controller</string>\n"
-            f"  <key>ProgramArguments</key><array><string>{exec_path}</string><string>--socket</string><string>{socket_path}</string></array>\n"
+            f"  <key>ProgramArguments</key><array><string>{safe_exec}</string><string>--socket</string><string>{safe_sock}</string></array>\n"
             "  <key>Umask</key><integer>63</integer>\n"
             "  <key>RunAtLoad</key><true/>\n"
             "</dict></plist>\n"

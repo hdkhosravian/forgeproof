@@ -111,6 +111,11 @@ class FixtureSocketServer:
                     _send(connection, {'ok': False, 'error': 'request denied'})
                 except OSError:
                     pass
+            finally:
+                try:
+                    connection.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
 
     def close(self):
         self.socket.close()
@@ -134,5 +139,8 @@ def fixture_call(path, request, *, server_uid=None):
         connection.connect(str(path))
         if _peer_uid(connection) != uid:
             raise PermissionError('untrusted fixture server')
-        _send(connection, request)
+        try:
+            _send(connection, request)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
         return _receive(connection)

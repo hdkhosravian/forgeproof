@@ -3,7 +3,7 @@ import hashlib
 import re
 from dataclasses import asdict, dataclass
 
-from forgeproof.authority.crypto import ed25519_verify
+from forgeproof.authority.crypto import CryptoError, ed25519_verify
 from forgeproof.authority.policy import SignedDocument, signing_bytes
 from forgeproof.core.canonical import canonical_json, parse_json
 from forgeproof.core.records import canonical_record
@@ -145,8 +145,8 @@ class FixtureReceiptIssuer:
         if type(signature) is not bytes or len(signature) != 64:
             raise ValueError("invalid fixture verifier signature")
         try:
-            Ed25519PublicKey.from_public_bytes(key).verify(signature, signing_bytes("check_receipt", envelope))
-        except (InvalidSignature, TypeError, ValueError) as exc:
+            ed25519_verify(key, signature, signing_bytes("check_receipt", envelope))
+        except (CryptoError, TypeError, ValueError) as exc:
             raise ValueError("invalid fixture verifier signature") from exc
         receipt = SignedFixtureReceipt(canonical, digest, self.signer, signature, observed)
         verify_fixture_receipt(receipt, obligation, trusted_verifiers=self.trusted_verifiers,

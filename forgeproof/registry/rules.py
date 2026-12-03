@@ -194,9 +194,9 @@ class RuleObligationRegistry:
         deleted_mandatory_assertion: bool = False,
         operation_key: str,
     ) -> ComplianceObservation:
-        """Record an independent compliance observation; reject candidate self-observation or deleted mandatory assertions."""
-        if observer_id == candidate_id:
-            raise RuleObligationError("candidate cannot independently certify its own rule compliance")
+        """Record an independent compliance observation; reject empty observer, candidate self-observation, or deleted mandatory assertions."""
+        if not observer_id or observer_id == candidate_id:
+            raise RuleObligationError("independent non-empty observer required to certify rule compliance")
         if deleted_mandatory_assertion:
             # AT-S4: patch deleting a failing mandatory/security assertion without approved amendment is rejected.
             satisfied = False

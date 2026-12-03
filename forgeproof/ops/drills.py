@@ -1,11 +1,10 @@
 """Operational outage, old-controller fencing, signer interval revoke, and alias-drift drills (T096: AT-C01, AT-N03)."""
 from __future__ import annotations
 
-import hashlib
-import hmac
 from dataclasses import dataclass
 from pathlib import Path
 
+from forgeproof.authority.crypto import ed25519_generate_keypair, ed25519_sign
 from forgeproof.authority.journal import AuthorityJournal
 from forgeproof.authority.projection import AuthorityProjection, FenceViolationError
 from forgeproof.authority.trust import TrustCustodian, TrustCustodyError, WitnessedReceipt
@@ -38,31 +37,27 @@ def run_operational_drills(work_dir: str | Path) -> OperationalDrillReport:
         clock=lambda: now[0],
     )
     proj = AuthorityProjection(root / "proj.sqlite", journal)
-
-    def sign_hmac(key: bytes, msg: bytes) -> bytes:
-        return hmac.new(key, b"p1:" + msg, hashlib.sha256).digest() + hmac.new(key, b"p2:" + msg, hashlib.sha256).digest()
-
-    def verify_hmac(pub: bytes, sig: bytes, msg: bytes) -> None:
-        if not hmac.compare_digest(sign_hmac(pub, msg), sig):
-            raise ValueError("bad sig")
-
-    custodian = TrustCustodian(journal, proj, verify_fn=verify_hmac)
+    custodian = TrustCustodian(journal, proj)
     journal.mint_incarnation("inc-1", reason="start")
     payload_blob = blobs.seal(blobs.stage(b'{"audit":"ok"}'))
     journal.append("AUDIT_ANCHOR", "sys", "anchor-1", {"ok": True}, payload_digests=(payload_blob,), incarnation=1)
 
-    v_key = b"\x09" * 32
-    enrolled = custodian.enroll_key(custodian_id="cust-1", key_id="ver-1", role="verifier", public_key=v_key, operation_key="en-v1")
+    v_priv, v_pub = ed25519_generate_keypair()
+    custodian.enroll_key(custodian_id="cust-1", key_id="ver-1", role="verifier", public_key=v_pub, operation_key="en-v1")
     receipt_body = {"task": "t-ops", "outcome": "PASS"}
-    receipt_sig = sign_hmac(v_key, b"forgeproof.receipt.v1\x00" + canonical_json(receipt_body))
-    witnessed_seq = enrolled.enrolled_seq + 1
+    receipt_sig = ed25519_sign(v_priv, b"forgeproof.receipt.v1\x00" + canonical_json(receipt_body))
+    witnessed_rcpt = custodian.witness_receipt(
+        WitnessedReceipt("rcpt-pre", "ver-1", receipt_body, receipt_sig),
+        operation_key="wit-rcpt-pre",
+    )
+    assert witnessed_rcpt.witnessed_seq is not None
 
-    # Outage + new controller takes over (incarnation 2) + verifier key compromised later at seq+4.
+    # Outage + new controller takes over (incarnation 2) + verifier key compromised later at witnessed_seq+4.
     journal.mint_incarnation("inc-2", reason="outage-failover")
     custodian.revoke_key(
         custodian_id="cust-1",
         key_id="ver-1",
-        compromised_at_seq=witnessed_seq + 4,
+        compromised_at_seq=witnessed_rcpt.witnessed_seq + 4,
         reason="compromised post-outage",
         operation_key="rev-v1",
     )
@@ -79,7 +74,7 @@ def run_operational_drills(work_dir: str | Path) -> OperationalDrillReport:
 
     pre_valid = False
     try:
-        custodian.verify_receipt(WitnessedReceipt("rcpt-pre", "ver-1", receipt_body, receipt_sig, witnessed_seq=witnessed_seq))
+        custodian.verify_receipt(witnessed_rcpt)
         pre_valid = True
     except TrustCustodyError:
         pre_valid = False

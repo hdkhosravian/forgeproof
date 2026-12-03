@@ -29,7 +29,11 @@ class ScopedObjectStore:
         self._principal_views: dict[str, set[str]] = {}  # principal -> current live view IDs
         self._principal_classification: dict[str, str] = {}
 
+    _CLASS_RANK = {"public": 0, "internal": 1, "confidential": 2, "restricted": 3}
+
     def set_principal_access(self, principal: str, *, classification: str, views: set[str] | frozenset[str]) -> None:
+        if classification not in self._CLASS_RANK:
+            raise ValueError(f"unknown classification '{classification}'")
         self._principal_classification[principal] = classification
         self._principal_views[principal] = set(views)
 
@@ -44,21 +48,27 @@ class ScopedObjectStore:
         required_views: set[str] | frozenset[str],
         nested_digests: tuple[str, ...] = (),
     ) -> str:
+        if classification not in self._CLASS_RANK:
+            raise ValueError(f"unknown classification '{classification}'")
         if not required_views:
             raise ValueError("object must declare non-empty required_views")
         digest = self.blob_store.seal(self.blob_store.stage(data))
         for child in nested_digests:
             if child not in self._objects:
                 raise ValueError(f"unknown nested object digest {child}")
-        self._objects[digest] = ScopedObjectMetadata(
+        new_meta = ScopedObjectMetadata(
             digest=digest,
             classification=classification,
             required_views=frozenset(required_views),
             nested_digests=tuple(nested_digests),
         )
+        existing = self._objects.get(digest)
+        if existing is not None and existing != new_meta:
+            raise ValueError(
+                f"conflicting ACL re-registration for digest '{digest}' is forbidden"
+            )
+        self._objects[digest] = new_meta
         return digest
-
-    _CLASS_RANK = {"public": 0, "internal": 1, "confidential": 2, "restricted": 3}
 
     def _transitive_views_and_rank(self, digest: str, seen: set[str] | None = None) -> tuple[frozenset[str], int]:
         seen = seen or set()

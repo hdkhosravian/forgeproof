@@ -5,6 +5,7 @@ import hashlib
 from dataclasses import dataclass
 
 from forgeproof.authority.journal import AuthorityJournal, JournalConflictError
+from forgeproof.core.canonical import canonical_json
 
 
 @dataclass(frozen=True)
@@ -60,6 +61,29 @@ class ConditionalMergeDestination:
         self.current_oid = initial_oid
         self._grants: dict[str, DestinationAuthorityGrant] = {}
         self._committed_ops: dict[str, tuple[str, ConditionalMergeResult]] = {}
+        self._replay_from_journal()
+
+    def _replay_from_journal(self) -> None:
+        self.journal.verify_continuity()
+        for entry in self.journal.read_entries():
+            if entry.event_type != "CONDITIONAL_MERGE_COMMITTED":
+                continue
+            p = entry.body
+            if p.get("repo") != self.repo or p.get("target_ref") != self.target_ref:
+                continue
+            new_oid = str(p.get("new_oid", ""))
+            intent_fp = str(p.get("intent_fp", ""))
+            if new_oid:
+                self.current_oid = new_oid
+                res = ConditionalMergeResult(
+                    status="MERGED",
+                    repo=self.repo,
+                    target_ref=self.target_ref,
+                    resulting_oid=new_oid,
+                    new_subject_requirement=None,
+                    reason="CAS succeeded for authorized verified tree",
+                )
+                self._committed_ops[entry.operation_key] = (intent_fp, res)
 
     def install_grant(self, grant: DestinationAuthorityGrant) -> None:
         self._grants[grant.grant_id] = grant
@@ -135,8 +159,18 @@ class ConditionalMergeDestination:
 
         # Idempotent lost-ACK replay for the exact same merge intent (AT-N02 + AT-N06).
         intent_fp = hashlib.sha256(
-            f"{grant.grant_id}:{principal}:{candidate.task_id}:{candidate.expected_prior_oid}:{candidate.verified_tree_digest}".encode(
-                "utf-8"
+            b"forgeproof.merge-intent.v1\x00"
+            + canonical_json(
+                {
+                    "grant_id": grant.grant_id,
+                    "principal": principal,
+                    "repo": self.repo,
+                    "target_ref": self.target_ref,
+                    "task_id": candidate.task_id,
+                    "subject_digest": candidate.subject_digest,
+                    "expected_prior_oid": candidate.expected_prior_oid,
+                    "verified_tree_digest": candidate.verified_tree_digest,
+                }
             )
         ).hexdigest()
         prior_commit = self._committed_ops.get(operation_key)
@@ -193,8 +227,10 @@ class ConditionalMergeDestination:
                 "target_ref": self.target_ref,
                 "prior_oid": self.current_oid,
                 "new_oid": new_oid,
+                "subject_digest": candidate.subject_digest,
                 "verified_tree_digest": candidate.verified_tree_digest,
                 "grant_id": grant.grant_id,
+                "intent_fp": intent_fp,
             },
         )
         self.current_oid = new_oid

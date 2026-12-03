@@ -5,6 +5,7 @@ import hashlib
 import os
 import re
 import threading
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -148,8 +149,8 @@ class HighWaterWitness:
                 "incarnation": checkpoint.incarnation,
             }
         )
-        tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         try:
             with os.fdopen(fd, "wb", closefd=False) as handle:
                 handle.write(payload)
@@ -375,8 +376,10 @@ class AuthorityJournal:
             )
             buf.extend(raw)
             buf.append(0x0A)
-        tmp = self.journal_path.with_name(f".{self.journal_path.name}.{os.getpid()}.tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        tmp = self.journal_path.with_name(
+            f".{self.journal_path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+        )
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         try:
             with os.fdopen(fd, "wb", closefd=False) as handle:
                 handle.write(bytes(buf))
@@ -483,7 +486,13 @@ class AuthorityJournal:
                 0o600,
             )
             try:
-                os.write(fd, encoded_line)
+                view = memoryview(encoded_line)
+                total = 0
+                while total < len(view):
+                    written = os.write(fd, view[total:])
+                    if written <= 0:
+                        raise OSError("short write to authority journal")
+                    total += written
                 os.fsync(fd)
             finally:
                 os.close(fd)

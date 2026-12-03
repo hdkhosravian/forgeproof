@@ -79,6 +79,51 @@ def digest_artifacts(artifacts: dict[str, bytes]) -> str:
     return hashlib.sha256(b"forgeproof.gate-artifacts.v1\x00" + canonical_json(ordered)).hexdigest()
 
 
+def compute_t106_matrix_digest(
+    matrix: ReleaseCompatibilityMatrix,
+    observed_at_results: dict[str, str],
+    observed_metrics: dict[str, float],
+) -> str:
+    """Compute canonical digest binding full release matrix combinations, alarms, excluded modes, and evidence."""
+    canonical_metrics = {k: f"{float(v):.6f}" for k, v in sorted(observed_metrics.items())}
+    combos_payload = [
+        {
+            "role": c.role,
+            "profile": c.profile,
+            "host": c.host,
+            "target": c.target,
+            "enabled_modes": sorted(c.enabled_modes),
+            "required_at_ids": list(c.required_at_ids),
+            "rollback_ref": c.rollback_ref,
+            "rollback_tested": c.rollback_tested,
+            "owner_approved": c.owner_approved,
+        }
+        for _, c in sorted(matrix._combos.items())
+    ]
+    alarms_payload = [
+        {
+            "metric": a.metric,
+            "max_threshold": f"{float(a.max_threshold):.6f}",
+            "unit": a.unit,
+            "severity": a.severity,
+        }
+        for a in matrix.alarms
+    ]
+    return hashlib.sha256(
+        b"forgeproof.t106-matrix.v1\x00"
+        + canonical_json(
+            {
+                "release_id": matrix.release_id,
+                "combinations": combos_payload,
+                "alarms": alarms_payload,
+                "excluded_modes": sorted(matrix.excluded_modes),
+                "observed_at_results": dict(sorted(observed_at_results.items())),
+                "observed_metrics": canonical_metrics,
+            }
+        )
+    ).hexdigest()
+
+
 class GateSignoffLedger:
     """Journaled Ed25519 gate approval ledger enforcing independent authority and exact artifact binding."""
 
@@ -178,18 +223,28 @@ class GateSignoffLedger:
             raise GateSignoffError(f"no sign-off recorded for {entity}")
         latest = matched[-1]
         p = latest.body
-        if p["artifact_digest"] != expected_artifact_digest:
+        signed_body = p.get("body")
+        if not isinstance(signed_body, dict):
+            raise GateSignoffError(f"malformed signed body for {entity}")
+        if (
+            signed_body.get("gate_id") != gate_id
+            or signed_body.get("subject_id") != subject_id
+            or signed_body.get("artifact_digest") != expected_artifact_digest
+            or p.get("artifact_digest") != expected_artifact_digest
+        ):
             raise GateSignoffError(
-                f"sign-off artifact digest drift for {entity}: signed={p['artifact_digest']} current={expected_artifact_digest}"
+                f"sign-off artifact digest drift for {entity}: signed={signed_body.get('artifact_digest')} current={expected_artifact_digest}"
             )
-        if p["decision"] != "APPROVED":
-            raise GateSignoffError(f"gate {entity} was not approved (decision={p['decision']})")
+        if signed_body.get("decision") != "APPROVED" or p.get("decision") != "APPROVED":
+            raise GateSignoffError(f"gate {entity} was not approved (decision={signed_body.get('decision')})")
+        if signed_body.get("author_or_challenger_id") != author_or_challenger_id:
+            raise GateSignoffError(f"sign-off author/challenger mismatch for {entity}")
 
         sig = bytes.fromhex(p["signature_hex"])
         receipt = WitnessedReceipt(
             receipt_id=f"{entity}:{p['signer_key_id']}",
             signer_key_id=p["signer_key_id"],
-            body=p["body"],
+            body=signed_body,
             signature=sig,
             witnessed_seq=latest.sequence,
         )
@@ -204,16 +259,16 @@ class GateSignoffLedger:
             raise GateSignoffError(f"sign-off re-verification failed for {entity}: {exc}") from exc
 
         return SignedGateApproval(
-            gate_id=p["gate_id"],
-            subject_id=p["subject_id"],
-            artifact_digest=p["artifact_digest"],
+            gate_id=signed_body["gate_id"],
+            subject_id=signed_body["subject_id"],
+            artifact_digest=signed_body["artifact_digest"],
             signer_key_id=key.key_id,
             signer_role=key.role,
-            author_or_challenger_id=p["author_or_challenger_id"],
-            decision=p["decision"],
+            author_or_challenger_id=signed_body["author_or_challenger_id"],
+            decision=signed_body["decision"],
             signature_hex=p["signature_hex"],
             journal_sequence=latest.sequence,
-            payload=p["body"],
+            payload=signed_body,
         )
 
     def evaluate_t060_with_cryptographic_signoff(
@@ -262,17 +317,7 @@ class GateSignoffLedger:
             observed_at_results=observed_at_results,
             observed_metrics=observed_metrics,
         )
-        canonical_metrics = {k: f"{float(v):.6f}" for k, v in sorted(observed_metrics.items())}
-        evidence_digest = hashlib.sha256(
-            b"forgeproof.t106-matrix.v1\x00"
-            + canonical_json(
-                {
-                    "release_id": matrix.release_id,
-                    "observed_at_results": observed_at_results,
-                    "observed_metrics": canonical_metrics,
-                }
-            )
-        ).hexdigest()
+        evidence_digest = compute_t106_matrix_digest(matrix, observed_at_results, observed_metrics)
         try:
             self.verify_recorded_approval(
                 gate_id="T106_RELEASE_MATRIX",

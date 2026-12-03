@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass
 
 from forgeproof.authority.assisted_gate import AssistedGateDecision
@@ -9,6 +10,8 @@ from forgeproof.authority.journal import AuthorityJournal, JournalConflictError
 from forgeproof.authority.projection import AuthorityProjection
 from forgeproof.core.canonical import canonical_json
 from forgeproof.storage.blobs import BlobStore
+
+_HEX40 = re.compile(r"[0-9a-f]{40}\Z", re.ASCII)
 
 
 class AssistedImportError(ValueError):
@@ -37,6 +40,28 @@ class AssistedImportController:
         self.blob_store = blob_store
         self.provider_dispatch_count = 0
         self._imports: dict[tuple[str, str], AssistedPatchImport] = {}  # (task, import_key) -> import
+        self._replay_from_journal()
+
+    def _replay_from_journal(self) -> None:
+        self.journal.verify_continuity()
+        for entry in self.journal.read_entries():
+            if entry.event_type != "ASSISTED_PATCH_IMPORTED":
+                continue
+            op_key = entry.operation_key
+            if op_key.startswith("assist:"):
+                op_key = op_key[len("assist:") :]
+            p = entry.body
+            self._imports[(entry.entity, op_key)] = AssistedPatchImport(
+                import_id=str(p.get("import_id", "")),
+                task=entry.entity,
+                base_oid=str(p.get("base_oid", "")),
+                patch_digest=str(p.get("patch_digest", "")),
+                execution_mode=str(p.get("execution_mode", "assisted_import")),
+                observed_model=str(p.get("observed_model", "")),
+                profile_id=str(p.get("profile_id", "")),
+                usage_disposition=str(p.get("usage_disposition", "UNKNOWN")),
+                provider_dispatches=0,
+            )
 
     def import_patch(
         self,
@@ -66,7 +91,7 @@ class AssistedImportController:
             raise AssistedImportError("assisted pilot denies search mode")
         if task != expected_task:
             raise AssistedImportError("import task mismatch")
-        if base_oid != expected_base_oid or len(base_oid) != 40:
+        if base_oid != expected_base_oid or _HEX40.fullmatch(base_oid) is None:
             raise AssistedImportError("import base OID mismatch")
         if type(patch_bytes) is not bytes or not patch_bytes:
             raise AssistedImportError("patch bytes required")

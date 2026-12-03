@@ -137,9 +137,9 @@ class IsolatedVerifier:
             driver_fn=driver_fn,
             guest_runner_fn=guest_runner_fn,
         )
-        if baseline_rcpt.observation.outcome == "PASS":
+        if baseline_rcpt.observation.outcome != "FAIL":
             raise VerificationIsolationError(
-                f"sensitivity control failed: driver '{driver_id}' passed the known-failing baseline"
+                f"sensitivity control failed: driver '{driver_id}' returned '{baseline_rcpt.observation.outcome}' instead of FAIL on known-failing baseline"
             )
         subject_rcpt = self.verify_subject(
             criterion=criterion,
@@ -151,18 +151,50 @@ class IsolatedVerifier:
         return subject_rcpt, baseline_rcpt
 
 
+def verify_isolated_receipt(
+    receipt: IsolatedVerificationReceipt,
+    *,
+    verify_fn: Callable[[bytes, bytes], None] | None = None,
+) -> None:
+    """Verify canonical receipt digest binding and optional cryptographic signature."""
+    obs = receipt.observation
+    body = {
+        "invocation_id": obs.invocation_id,
+        "challenge": obs.challenge,
+        "criterion": obs.criterion,
+        "subject_digest": obs.subject_digest,
+        "driver_digest": obs.driver_digest,
+        "outcome": obs.outcome,
+        "driver_reason": obs.driver_reason,
+        "signer_id": receipt.signer_id,
+    }
+    raw = canonical_json(body)
+    expected_digest = hashlib.sha256(b"forgeproof.iso-receipt.v1\x00" + raw).hexdigest()
+    if receipt.receipt_digest != expected_digest:
+        raise VerificationIsolationError("isolated verification receipt digest mismatch")
+    if not isinstance(receipt.signature, (bytes, bytearray)) or len(receipt.signature) == 0:
+        raise VerificationIsolationError("isolated verification receipt missing signature")
+    if verify_fn is not None:
+        verify_fn(b"forgeproof.signature.v1\x00check_receipt\x00" + raw, bytes(receipt.signature))
+
+
 class ReceiptDeduplicator:
-    """Ensures duplicate replays of the same verification receipt count strictly once (AT-F04)."""
+    """Ensures duplicate replays of the same verification receipt count strictly once and rejects mutated replays (AT-F04)."""
 
     def __init__(self) -> None:
-        self._seen: dict[tuple[str, str], IsolatedVerificationReceipt] = {}
+        self._seen: dict[str, IsolatedVerificationReceipt] = {}
 
     def record(self, receipt: IsolatedVerificationReceipt) -> bool:
-        """Return True if this invocation receipt is new, False if it is a duplicate replay."""
-        key = (receipt.observation.invocation_id, receipt.receipt_digest)
-        if key in self._seen:
+        """Return True if this invocation receipt is new, False if it is an exact duplicate replay."""
+        inv_id = receipt.observation.invocation_id
+        existing = self._seen.get(inv_id)
+        if existing is not None:
+            if existing.receipt_digest != receipt.receipt_digest:
+                raise ValueError(
+                    f"conflicting receipt digest for duplicate invocation_id '{inv_id}'"
+                )
             return False
-        self._seen[key] = receipt
+        self._seen[inv_id] = receipt
         return True
 
     def unique_count(self, *, criterion: str | None = None, outcome: str | None = None) -> int:

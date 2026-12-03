@@ -371,21 +371,20 @@ class AuthorityProjection:
                 "UPDATE auth_diagnostics SET disposition=?, reason=? WHERE task=? AND diagnostic_id=?",
                 (b["disposition"], b["reason"], entry.entity, b["diagnostic_id"]),
             )
-            row = self.conn.execute(
-                "SELECT intake_rev FROM auth_diagnostics WHERE task=? AND diagnostic_id=?",
-                (entry.entity, b["diagnostic_id"]),
+            cur = self.conn.execute(
+                "SELECT revision FROM auth_evidence_state WHERE task=?",
+                (entry.entity,),
             ).fetchone()
-            if row is not None:
-                intake_rev = row[0]
-                cur = self.conn.execute(
-                    "SELECT revision, triaged_through FROM auth_evidence_state WHERE task=?",
+            if cur is not None:
+                min_pending = self.conn.execute(
+                    "SELECT MIN(intake_rev) FROM auth_diagnostics WHERE task=? AND disposition='PENDING_TRIAGE'",
                     (entry.entity,),
-                ).fetchone()
-                if cur is not None and intake_rev > cur[1]:
-                    self.conn.execute(
-                        "UPDATE auth_evidence_state SET triaged_through=? WHERE task=?",
-                        (intake_rev, entry.entity),
-                    )
+                ).fetchone()[0]
+                contiguous = (int(min_pending) - 1) if min_pending is not None else int(cur[0])
+                self.conn.execute(
+                    "UPDATE auth_evidence_state SET triaged_through=? WHERE task=?",
+                    (contiguous, entry.entity),
+                )
         elif et == "MAILBOX_PUBLISHED":
             self.conn.execute(
                 """INSERT OR REPLACE INTO auth_mailbox_packets
@@ -554,6 +553,10 @@ class AuthorityProjection:
                 raise FenceViolationError(f"epoch '{epoch_id}' belongs to fenced incarnation")
             if generation is not None and epoch["generation"] != generation:
                 raise FenceViolationError(f"stale generation {generation} != {epoch['generation']}")
+            if task is not None and epoch["task"] != task:
+                raise FenceViolationError(
+                    f"epoch '{epoch_id}' belongs to task '{epoch['task']}', not '{task}'"
+                )
             if self.is_revoked("release", epoch["release"]):
                 raise RevokedAuthorityError(f"epoch release '{epoch['release']}' is revoked")
             if self.is_revoked("task", epoch["task"]):

@@ -4,8 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from forgeproof.authority.crypto import ed25519_public_key_from_private, ed25519_sign
 from forgeproof.authority.policy import SignedDocument, signing_bytes
 from forgeproof.controller.attempt import BASE, FakeAttempt
 from forgeproof.controller.submit import SubmitController
@@ -25,10 +24,15 @@ class FakeAttemptTest(unittest.TestCase):
         self.gateway = FakeGateway()
         self.proposal = (ROOT / "fixtures/reference/fake-proposal.patch").read_bytes()
         self.attempt = FakeAttempt(self.store, self.gateway, self.proposal)
-        self.private = {name: Ed25519PrivateKey.from_private_bytes(bytes([n]) * 32)
+        class _Signer:
+            def __init__(self, seed):
+                self._seed = seed
+            def sign(self, data):
+                return ed25519_sign(self._seed, data)
+        self.private = {name: _Signer(bytes([n]) * 32)
                         for n, name in enumerate(("owner", "controller"), 1)}
-        keys = {name: key.public_key().public_bytes(serialization.Encoding.Raw,
-                serialization.PublicFormat.Raw) for name, key in self.private.items()}
+        keys = {name: ed25519_public_key_from_private(bytes([n]) * 32)
+                for n, name in enumerate(("owner", "controller"), 1)}
         policy = {"repository": "fixture", "scope": ["next_integer.py"], "criteria": ["successor"]}
         signed = self.sign("owner", "policy", policy)
         grant = {"repository": "fixture", "base": BASE, "ref": "refs/heads/main", "target": "linux-x86_64",

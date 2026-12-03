@@ -24,6 +24,7 @@ from forgeproof.authority.signoffs import (
     GateSignoffError,
     GateSignoffLedger,
     canonical_gate_body,
+    compute_t106_matrix_digest,
     digest_artifacts,
     sign_gate_body,
 )
@@ -299,14 +300,7 @@ class GatesHttpPtyAndEd25519Tests(unittest.TestCase):
             )
             self.assertEqual(held.status, "HOLD")
 
-            t106_digest = hashlib.sha256(
-                b"forgeproof.t106-matrix.v1\x00"
-                + canonical_json({
-                    "release_id": "rel-2026.05",
-                    "observed_at_results": at_obs,
-                    "observed_metrics": {"p95_ms": "800.000000"},
-                })
-            ).hexdigest()
+            t106_digest = compute_t106_matrix_digest(matrix, at_obs, met_obs)
             t106_body = canonical_gate_body(
                 gate_id="T106_RELEASE_MATRIX",
                 subject_id="rel-2026.05",
@@ -330,6 +324,16 @@ class GatesHttpPtyAndEd25519Tests(unittest.TestCase):
                 matrix=matrix, observed_at_results=at_obs, observed_metrics=met_obs, author_id="rel-bot"
             )
             self.assertEqual(ready.status, "READY")
+            # Mutating matrix alarms or combinations after sign-off must revert to HOLD.
+            mutated_matrix = ReleaseCompatibilityMatrix(
+                release_id="rel-2026.05",
+                combinations=(combo,),
+                alarms=(OperationalAlarm("p95_ms", 5000.0, "ms", "page"),),
+            )
+            held_after_mutation = ledger.verify_t106_release_matrix_signoff(
+                matrix=mutated_matrix, observed_at_results=at_obs, observed_metrics=met_obs, author_id="rel-bot"
+            )
+            self.assertEqual(held_after_mutation.status, "HOLD")
 
             # T107 Destination grant fails closed without signed owner approval, then materializes after.
             with self.assertRaises(GateSignoffError):

@@ -1,6 +1,7 @@
 """Trust custodian key enrollment, disjoint role custody, and interval revocation (T049)."""
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 
 from forgeproof.core.canonical import canonical_json
@@ -31,7 +32,7 @@ class WitnessedReceipt:
     signer_key_id: str
     body: dict
     signature: bytes
-    witnessed_seq: int | None
+    witnessed_seq: int | None = None
     supplied_trust_root: bytes | None = None
 
 
@@ -73,11 +74,11 @@ class TrustCustodian:
         self.projection.replay()
         pub_hex = public_key.hex()
         existing = self.projection.conn.execute(
-            "SELECT key_id, role FROM auth_trust_keys WHERE public_key_hex=? OR key_id=?",
+            "SELECT key_id, role, public_key_hex FROM auth_trust_keys WHERE public_key_hex=? OR key_id=?",
             (pub_hex, key_id),
         ).fetchone()
         if existing is not None:
-            if existing[0] == key_id and existing[1] == role:
+            if existing[0] == key_id and existing[1] == role and existing[2] == pub_hex:
                 row = self.projection.conn.execute(
                     "SELECT enrolled_seq, revoked_seq, compromised_at_seq FROM auth_trust_keys WHERE key_id=?",
                     (key_id,),
@@ -164,6 +165,70 @@ class TrustCustodian:
             compromised_at_seq=int(row[5]) if row[5] is not None else None,
         )
 
+    def witness_receipt(
+        self,
+        receipt: WitnessedReceipt,
+        *,
+        operation_key: str,
+        expected_role: str = "verifier",
+    ) -> WitnessedReceipt:
+        """Verify an active receipt and durably anchor its witness sequence in the authority journal."""
+        if not operation_key or type(operation_key) is not str:
+            raise ValueError("operation_key required")
+        self.verify_receipt(
+            receipt,
+            expected_role=expected_role,
+            require_current_unrevoked=True,
+        )
+        body_digest = hashlib.sha256(canonical_json(receipt.body)).hexdigest()
+        entry = self.journal.append(
+            "RECEIPT_WITNESSED",
+            receipt.receipt_id,
+            operation_key,
+            {
+                "receipt_id": receipt.receipt_id,
+                "signer_key_id": receipt.signer_key_id,
+                "body_digest": body_digest,
+                "signature_hex": receipt.signature.hex(),
+            },
+        )
+        self.projection.replay()
+        return WitnessedReceipt(
+            receipt_id=receipt.receipt_id,
+            signer_key_id=receipt.signer_key_id,
+            body=receipt.body,
+            signature=receipt.signature,
+            witnessed_seq=entry.sequence,
+            supplied_trust_root=None,
+        )
+
+    def _has_journal_witness(self, receipt: WitnessedReceipt, expected_seq: int) -> bool:
+        body_digest = hashlib.sha256(canonical_json(receipt.body)).hexdigest()
+        sig_hex = receipt.signature.hex()
+        self.journal.verify_continuity()
+        for entry in self.journal.read_entries():
+            if entry.sequence != expected_seq:
+                continue
+            b = entry.body
+            if entry.event_type == "RECEIPT_WITNESSED":
+                return (
+                    b.get("receipt_id") == receipt.receipt_id
+                    and b.get("signer_key_id") == receipt.signer_key_id
+                    and b.get("body_digest") == body_digest
+                    and b.get("signature_hex") == sig_hex
+                )
+            if entry.event_type == "GATE_SIGNOFF_RECORDED":
+                entry_body = b.get("body")
+                if not isinstance(entry_body, dict):
+                    return False
+                return (
+                    b.get("signer_key_id") == receipt.signer_key_id
+                    and hashlib.sha256(canonical_json(entry_body)).hexdigest() == body_digest
+                    and b.get("signature_hex") == sig_hex
+                )
+            return False
+        return False
+
     def verify_receipt(
         self,
         receipt: WitnessedReceipt,
@@ -196,12 +261,16 @@ class TrustCustodian:
         if key.revoked_seq is not None:
             # Interval policy: a compromised key may only validate genuinely witnessed
             # records committed strictly BEFORE compromised_at_seq and AFTER enrollment.
-            if receipt.witnessed_seq is None:
+            if type(receipt.witnessed_seq) is not int:
                 raise TrustCustodyError("unwitnessed backdated receipt rejected under revoked key")
             if receipt.witnessed_seq < key.enrolled_seq:
                 raise TrustCustodyError("receipt witnessed before key enrollment")
             if key.compromised_at_seq is not None and receipt.witnessed_seq >= key.compromised_at_seq:
                 raise TrustCustodyError(
                     f"receipt witnessed at seq {receipt.witnessed_seq} >= compromise seq {key.compromised_at_seq}"
+                )
+            if not self._has_journal_witness(receipt, receipt.witnessed_seq):
+                raise TrustCustodyError(
+                    f"forged or unwitnessed sequence {receipt.witnessed_seq} has no matching journal witness"
                 )
         return key

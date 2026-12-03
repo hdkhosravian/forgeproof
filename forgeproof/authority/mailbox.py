@@ -66,11 +66,18 @@ class JournaledMailbox:
             self.projection.replay()
             # Idempotent check on already published packet.
             existing = self.projection.conn.execute(
-                "SELECT packet_id, published_seq, notification_key FROM auth_mailbox_packets WHERE task=?",
+                """SELECT packet_id, published_seq, notification_key, recipient, manifest_blob, subject
+                   FROM auth_mailbox_packets WHERE task=?""",
                 (task,),
             ).fetchone()
             if existing is not None:
                 if existing[0] == packet_id:
+                    if (
+                        existing[3] != recipient
+                        or existing[4] != manifest_blob
+                        or existing[5] != subject
+                    ):
+                        raise ValueError("mutated packet replay rejected")
                     return PublishOutcome(
                         "PUBLISHED",
                         packet_id=existing[0],
@@ -80,7 +87,11 @@ class JournaledMailbox:
                 return PublishOutcome("HOLD_ALREADY_PUBLISHED", reason="different packet already committed")
 
             try:
-                self.leases.validate_lease(lease_id, incarnation=incarnation, connected=True)
+                lease = self.leases.validate_lease(lease_id, incarnation=incarnation, connected=True)
+                if lease["task"] != task or lease["epoch_id"] != epoch_id:
+                    raise FenceViolationError(
+                        f"lease '{lease_id}' bound to ({lease['task']}, {lease['epoch_id']}), not ({task}, {epoch_id})"
+                    )
                 self.projection.validate_fence(
                     incarnation=incarnation,
                     epoch_id=epoch_id,
@@ -89,6 +100,19 @@ class JournaledMailbox:
                 )
             except (FenceViolationError, RevokedAuthorityError, LeaseExpiredError) as exc:
                 return PublishOutcome("HOLD_AUTHORITY", reason=str(exc))
+
+            ambiguous_dep = self.projection.conn.execute(
+                """SELECT operation_key FROM auth_reservations
+                   WHERE task=? AND epoch_id=? AND dependency_class='DEPENDENT'
+                     AND state IN ('CLAIMED', 'UNKNOWN_EFFECT')
+                   LIMIT 1""",
+                (task, epoch_id),
+            ).fetchone()
+            if ambiguous_dep is not None:
+                return PublishOutcome(
+                    "HOLD_DEPENDENT_AMBIGUITY",
+                    reason=f"unresolved dependent reservation '{ambiguous_dep[0]}' blocks publication",
+                )
 
             contract = self.projection.get_contract(task)
             if contract is None:

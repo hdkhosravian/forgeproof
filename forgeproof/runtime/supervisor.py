@@ -168,13 +168,14 @@ class JobSupervisor:
                     )
                 snapshot_digest = digest
             elif ev.kind == "parent_terminal":
-                if ev.payload.get("exit_code") != 0:
+                exit_code = ev.payload.get("exit_code")
+                if type(exit_code) is not int or exit_code != 0:
                     return JobResult(
                         job_id=job_id,
                         status="INCOMPLETE",
                         snapshot_digest=None,
                         events=tuple(events),
-                        reason=f"non-zero parent exit code {ev.payload.get('exit_code')}",
+                        reason=f"non-zero or invalid parent exit code {exit_code!r}",
                     )
                 parent_terminal = True
             else:

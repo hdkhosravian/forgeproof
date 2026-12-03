@@ -1,20 +1,18 @@
 """Offline signature and owner/delegate scope controls."""
 import unittest
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from forgeproof.authority.crypto import ed25519_public_key_from_private, ed25519_sign
 from forgeproof.authority.policy import SignedDocument, admit, signing_bytes, verify_policy
 
 
 class PolicyTest(unittest.TestCase):
     def setUp(self):
-        self.private = {name: Ed25519PrivateKey.from_private_bytes(bytes([n]) * 32)
-                        for n, name in enumerate(("owner", "delegate", "controller"), 1)}
-        self.keys = {name: key.public_key().public_bytes(serialization.Encoding.Raw,
-                     serialization.PublicFormat.Raw) for name, key in self.private.items()}
+        self.seeds = {name: bytes([n]) * 32 for n, name in enumerate(("owner", "delegate", "controller"), 1)}
+        self.private = {name: (lambda data, s=seed: ed25519_sign(s, data)) for name, seed in self.seeds.items()}
+        self.keys = {name: ed25519_public_key_from_private(seed) for name, seed in self.seeds.items()}
         self.body = {"repository": "fixture", "scope": ["next_integer.py"], "criteria": ["successor"]}
 
     def signed(self, name, purpose, body):
-        return SignedDocument(body, name, self.private[name].sign(signing_bytes(purpose, body)))
+        return SignedDocument(body, name, self.private[name](signing_bytes(purpose, body)))
 
     def test_owner_and_delegated_policy(self):
         self.assertEqual(verify_policy(self.signed("owner", "policy", self.body), None,
@@ -45,7 +43,7 @@ class PolicyTest(unittest.TestCase):
         calls = []
         def sign(data):
             calls.append(data)
-            return self.private["controller"].sign(data)
+            return self.private["controller"](data)
         admission = admit(policy, None, self.keys, {"owner"}, {"controller"},
                           self.body, "controller", sign)
         self.assertEqual(admission.body["request"], self.body)
@@ -85,11 +83,11 @@ class PolicyTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_policy(self.signed("owner", "policy", duplicated), None, self.keys, {"owner"})
         # A second controller cannot sign a delegated policy admitted by the first controller.
-        other_priv = Ed25519PrivateKey.from_private_bytes(bytes([9]) * 32)
-        other_pub = other_priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        other_seed = bytes([9]) * 32
+        other_pub = ed25519_public_key_from_private(other_seed)
         keys = {**self.keys, "controller-2": other_pub}
         grant = self.signed("owner", "delegation", {**self.body, "delegate": "controller-2"})
-        delegated = SignedDocument(self.body, "controller-2", other_priv.sign(signing_bytes("policy", self.body)))
+        delegated = SignedDocument(self.body, "controller-2", ed25519_sign(other_seed, signing_bytes("policy", self.body)))
         with self.assertRaises(ValueError):
             admit(delegated, grant, keys, {"owner"}, {"controller", "controller-2"},
-                  self.body, "controller", self.private["controller"].sign)
+                  self.body, "controller", self.private["controller"])

@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass
 
 from forgeproof.core.canonical import canonical_json
+
+_HEX64 = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
 
 SUBJECT_TYPES = frozenset(
     {
@@ -21,8 +24,8 @@ class SubjectIdentityError(ValueError):
 
 
 def _require_sha256(value: str, field: str) -> str:
-    if type(value) is not str or len(value) != 64:
-        raise SubjectIdentityError(f"{field} must be a 64-char sha256 hex digest")
+    if type(value) is not str or _HEX64.fullmatch(value) is None:
+        raise SubjectIdentityError(f"{field} must be a 64-char lowercase sha256 hex digest")
     return value
 
 

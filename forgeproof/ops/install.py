@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import stat
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -21,8 +22,38 @@ class DeploymentVerification:
     unrelated_settings_preserved: bool
 
 
+def _reject_symlink(path: Path, label: str) -> None:
+    if path.is_symlink():
+        raise DeploymentError(f"{label} must not be a symlink: '{path}'")
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    _reject_symlink(path, str(path.name))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
+    data = text.encode("utf-8")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            written += os.write(fd, view[written:])
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    os.replace(tmp, path)
+
+
 def sha256_file(path: str | Path) -> str:
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    p = Path(path)
+    _reject_symlink(p, "binary_path")
+    return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
 def install_trusted_user_deployment(
@@ -40,6 +71,11 @@ def install_trusted_user_deployment(
     bin_path = Path(binary_path)
     sock_dir = Path(socket_dir)
 
+    _reject_symlink(bin_path, "binary_path")
+    _reject_symlink(sock_dir, "socket_dir")
+    _reject_symlink(cfg, "config_path")
+    _reject_symlink(bak, "backup_path")
+
     if not bin_path.is_file():
         raise DeploymentError("pinned binary missing")
     actual_sha = sha256_file(bin_path)
@@ -49,8 +85,9 @@ def install_trusted_user_deployment(
         )
 
     sock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _reject_symlink(sock_dir, "socket_dir")
     os.chmod(sock_dir, 0o700)
-    mode = stat.S_IMODE(sock_dir.stat().st_mode)
+    mode = stat.S_IMODE(sock_dir.lstat().st_mode)
     if mode != 0o700:
         raise DeploymentError(f"socket directory must be owner-only 0700, got {oct(mode)}")
 
@@ -60,7 +97,7 @@ def install_trusted_user_deployment(
         original = json.loads(cfg.read_text(encoding="utf-8"))
         if not isinstance(original, dict):
             raise DeploymentError("user configuration must be a JSON object")
-    bak.write_text(json.dumps(original, sort_keys=True, indent=2), encoding="utf-8")
+    _atomic_write_text(bak, json.dumps(original, sort_keys=True, indent=2))
 
     plugins = list(original.get("plugins", []))
     conflicting = [p for p in plugins if "forgeproof" in str(p) and p != plugin_entrypoint]
@@ -71,7 +108,7 @@ def install_trusted_user_deployment(
 
     updated = dict(original)
     updated["plugins"] = plugins
-    cfg.write_text(json.dumps(updated, sort_keys=True, indent=2), encoding="utf-8")
+    _atomic_write_text(cfg, json.dumps(updated, sort_keys=True, indent=2))
     return DeploymentVerification(
         binary_sha256=actual_sha,
         socket_mode_octal=oct(mode),
@@ -91,10 +128,13 @@ def inspect_deployment(
     cfg = Path(config_path)
     bin_path = Path(binary_path)
     sock_dir = Path(socket_dir)
+    _reject_symlink(bin_path, "binary_path")
+    _reject_symlink(sock_dir, "socket_dir")
+    _reject_symlink(cfg, "config_path")
     actual_sha = sha256_file(bin_path)
     if actual_sha != expected_binary_sha256:
         raise DeploymentError("binary checksum mismatch")
-    mode = stat.S_IMODE(sock_dir.stat().st_mode)
+    mode = stat.S_IMODE(sock_dir.lstat().st_mode)
     if mode != 0o700:
         raise DeploymentError("socket dir permissions not owner-only")
     data = json.loads(cfg.read_text(encoding="utf-8")) if cfg.exists() else {}
@@ -118,8 +158,10 @@ def rollback_trusted_user_deployment(*, config_path: str | Path, backup_path: st
     """Restore original user settings verbatim from backup."""
     cfg = Path(config_path)
     bak = Path(backup_path)
+    _reject_symlink(cfg, "config_path")
+    _reject_symlink(bak, "backup_path")
     if not bak.exists():
         raise DeploymentError("rollback backup missing")
     restored_text = bak.read_text(encoding="utf-8")
-    cfg.write_text(restored_text, encoding="utf-8")
+    _atomic_write_text(cfg, restored_text)
     return json.loads(restored_text)

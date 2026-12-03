@@ -2,8 +2,7 @@
 import unittest
 from dataclasses import replace
 
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from forgeproof.authority.crypto import ed25519_public_key_from_private, ed25519_sign
 from forgeproof.build.binding import sign_fixture_build
 from forgeproof.build.fixture import BASE, observe_fixture_environment
 from forgeproof.build.supervised import start_fixture_build
@@ -26,8 +25,12 @@ class FixtureDeliveryTest(unittest.TestCase):
         self.fx.setUp()
         self.issued = self.fx.issue()
         self.fx.accept(self.issued.receipt, self.issued.obligation)
-        private = Ed25519PrivateKey.from_private_bytes(bytes([4]) * 32)
-        public = private.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        builder_seed = bytes([4]) * 32
+        class _Signer:
+            def sign(self, data):
+                return ed25519_sign(builder_seed, data)
+        private = _Signer()
+        public = ed25519_public_key_from_private(builder_seed)
         self.builder_trust = {'builder': public}
         environment = observe_fixture_environment()
         session = start_fixture_build(self.fx.build.repo, BASE, self.fx.task_fixture.proposal,

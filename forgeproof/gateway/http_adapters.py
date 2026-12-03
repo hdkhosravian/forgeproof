@@ -40,10 +40,30 @@ class ProviderInvocationResult:
     settlement: str  # "APPLIED" | "ABSENT" | "UNKNOWN_EFFECT"
 
 
+ALLOWED_CREDENTIAL_SOURCES = frozenset({"broker_api_key", "cloud_service_account", "offline_fake"})
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail closed on HTTP 3xx redirects to prevent SSRF and API key header leakage."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if fp is not None:
+            try:
+                fp.close()
+            except Exception:
+                pass
+        raise ProviderHttpError(
+            f"provider HTTP {code} redirect to '{newurl}' is forbidden",
+            status_code=int(code),
+            retryable=False,
+            disposition="UNKNOWN_EFFECT",
+        )
+
+
 def _resolve_broker_secret(profile: RouteProfile, broker_secrets: dict[str, str] | None) -> str:
     """Resolve API key strictly from explicit broker map or explicit env var ref; never subscription files."""
-    if profile.credential_source == "subscription_import":
-        raise RouteAuthorizationError("subscription credential import is forbidden")
+    if profile.credential_source not in ALLOWED_CREDENTIAL_SOURCES:
+        raise RouteAuthorizationError(f"forbidden credential_source '{profile.credential_source}'")
     if broker_secrets is not None and profile.auth_ref in broker_secrets:
         secret = broker_secrets[profile.auth_ref]
     elif profile.auth_ref.startswith("env:"):
@@ -68,8 +88,13 @@ def _http_post_json(
         raise RouteAuthorizationError(f"forbidden or invalid provider URL scheme: '{url}'")
     encoded = json.dumps(body, separators=(",", ":")).encode("utf-8")
     req = urllib.request.Request(url, data=encoded, headers=headers, method="POST")
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPSHandler(),
+        _NoRedirectHandler(),
+    )
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with opener.open(req, timeout=timeout_s) as resp:
             raw_bytes = resp.read(MAX_HTTP_RESPONSE_BYTES + 1)
             if len(raw_bytes) > MAX_HTTP_RESPONSE_BYTES:
                 raise ProviderHttpError(
@@ -78,8 +103,23 @@ def _http_post_json(
                     retryable=False,
                     disposition="UNKNOWN_EFFECT",
                 )
-            raw = raw_bytes.decode("utf-8")
-            parsed = json.loads(raw) if raw else {}
+            try:
+                raw = raw_bytes.decode("utf-8")
+                parsed = json.loads(raw) if raw else {}
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ProviderHttpError(
+                    f"malformed JSON response from {url}: {exc}",
+                    status_code=int(resp.status),
+                    retryable=False,
+                    disposition="UNKNOWN_EFFECT",
+                ) from exc
+            if not isinstance(parsed, dict):
+                raise ProviderHttpError(
+                    f"non-object JSON response from {url}",
+                    status_code=int(resp.status),
+                    retryable=False,
+                    disposition="UNKNOWN_EFFECT",
+                )
             return int(resp.status), parsed
     except ProviderHttpError:
         raise
@@ -246,7 +286,18 @@ class OpenAICompatibleAdapter:
             if isinstance(tc, dict):
                 fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
                 raw_args = fn.get("arguments", "{}")
-                parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                if isinstance(raw_args, str):
+                    try:
+                        parsed_args = json.loads(raw_args)
+                    except json.JSONDecodeError as exc:
+                        raise ProviderHttpError(
+                            f"malformed tool call arguments JSON: {exc}",
+                            status_code=None,
+                            retryable=False,
+                            disposition="UNKNOWN_EFFECT",
+                        ) from exc
+                else:
+                    parsed_args = raw_args
                 tools.append(
                     {
                         "id": str(tc.get("id", "")),

@@ -80,6 +80,8 @@ def run_isolated_build(
     """Execute controlled recipe in an isolated guest, seal outputs, and independently reconstruct tree before signing."""
     if not declared_outputs:
         raise IsolatedBuildError("declared_outputs required")
+    _validate_tree_paths(base_files, target_case_sensitive=target_case_sensitive)
+    _validate_tree_paths({p: b"" for p in declared_outputs}, target_case_sensitive=target_case_sensitive)
 
     # Independent clean reconstruction #1 (guest input) and #2 (verifier-side recheck).
     reconstructed_a = apply_patch_fn(dict(base_files), patch_bytes)
@@ -89,10 +91,10 @@ def run_isolated_build(
     patch_digest = hashlib.sha256(patch_bytes).hexdigest()
 
     captured_outputs: dict[str, bytes] = {}
-    guest_attempted_signer_read = False
+    guest_had_signer_access = False
 
     def worker(guest_id: str, heartbeat: Callable[[], bool]) -> list[JobEvent]:
-        nonlocal guest_attempted_signer_read
+        nonlocal guest_had_signer_access
         guest_scratch = supervisor.host._guests[guest_id].scratch_root
         out_root = guest_scratch / "out"
         out_root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -100,25 +102,27 @@ def run_isolated_build(
         if any(out_root.iterdir()):
             raise IsolatedBuildError("output root was not empty")
         sandbox = GuestSandbox(
-            immutable_inputs=reconstructed_a,
+            immutable_inputs=dict(reconstructed_a),
             scratch_root=out_root,
             allowed_tools=frozenset({"build.recipe"}),
             quotas=quotas or ResourceQuotas(60, 512, 16, 10_000_000, 120),
             forbidden_paths=frozenset({"/etc/forgeproof/builder.key", "builder.key"}),
             forbidden_env_keys=frozenset({"FORGEPROOF_BUILDER_KEY"}),
         )
-        # Execute controlled recipe without passing sign_fn or signer key to guest!
-        outputs = recipe_fn(sandbox, reconstructed_a)
+        # Execute controlled recipe without passing sign_fn or signer key to guest; pass a defensive copy.
+        outputs = recipe_fn(sandbox, dict(reconstructed_a))
         if not heartbeat():
             return []
         for rel, content in outputs.items():
             sandbox.write_scratch(rel, content)
             captured_outputs[rel] = content
-        # Record whether guest tried to touch signer key (should always be blocked by sandbox).
-        guest_attempted_signer_read = any(
-            ev.category in ("credential", "mount_read") and "key" in ev.target and not ev.allowed
+        # Fail closed if guest was EVER allowed to read a signer key/credential.
+        guest_had_signer_access = any(
+            ev.category in ("credential", "mount_read") and "key" in ev.target and ev.allowed
             for ev in sandbox.audit_log
         )
+        if guest_had_signer_access:
+            raise IsolatedBuildError("guest unexpectedly obtained signer key access")
         snap = supervisor.snapshot_digest(captured_outputs)
         return [
             JobEvent(1, "snapshot_committed", guest_id, {"snapshot_digest": snap}),
@@ -134,6 +138,8 @@ def run_isolated_build(
     )
     if job.status != "COMPLETED":
         raise IsolatedBuildError(f"supervised build incomplete: {job.status} ({job.reason})")
+    if guest_had_signer_access:
+        raise IsolatedBuildError("guest unexpectedly obtained signer key access")
 
     # Verify exact declared outputs (no missing, no extra unexpected executables/files).
     if set(captured_outputs.keys()) != set(declared_outputs):
@@ -178,5 +184,5 @@ def run_isolated_build(
         manifest_digest=manifest_digest,
         signer_id=signer_id,
         signature=signature,
-        guest_had_signer_access=False,
+        guest_had_signer_access=guest_had_signer_access,
     )

@@ -29,36 +29,41 @@ class CapacityController:
         self.caps = dict(caps)
         self.verifier_reserve = verifier_reserve
         self._active: dict[str, set[str]] = {p: set() for p in RESOURCE_POOLS}
-        self._queues: dict[str, deque[str]] = {p: deque() for p in RESOURCE_POOLS}
+        self._queues: dict[str, deque[tuple[str, bool]]] = {p: deque() for p in RESOURCE_POOLS}
         self._latencies: dict[str, list[float]] = {p: [] for p in RESOURCE_POOLS}
         self._stalls: dict[str, int] = {p: 0 for p in RESOURCE_POOLS}
+
+    def _effective_cap(self, pool: str, *, is_verifier_critical: bool) -> int:
+        if pool == "host" and not is_verifier_critical:
+            return max(1, self.caps["host"] - self.verifier_reserve)
+        return self.caps[pool]
 
     def acquire(self, pool: str, work_id: str, *, is_verifier_critical: bool = False) -> str:
         """Return 'ADMITTED' if within pool cap (respecting verifier reserve), else 'QUEUED'."""
         if pool not in self._active or not work_id:
             raise ValueError("invalid pool or work_id")
-        effective_cap = self.caps[pool]
-        # Non-verifier work cannot consume reserved host capacity needed to keep verifier operational.
-        if pool == "host" and not is_verifier_critical:
-            effective_cap = max(1, self.caps["host"] - self.verifier_reserve)
+        if work_id in self._active[pool] or any(w == work_id for w, _ in self._queues[pool]):
+            raise ValueError(f"duplicate work_id '{work_id}' already active or queued in pool '{pool}'")
+        effective_cap = self._effective_cap(pool, is_verifier_critical=is_verifier_critical)
         if len(self._active[pool]) < effective_cap:
             self._active[pool].add(work_id)
             return "ADMITTED"
-        self._queues[pool].append(work_id)
+        self._queues[pool].append((work_id, is_verifier_critical))
         return "QUEUED"
 
     def release(self, pool: str, work_id: str, *, latency_ms: float = 0.0, stalled: bool = False) -> str | None:
-        """Free quota on teardown and promote next queued work item if available."""
+        """Free quota on teardown and promote next eligible queued work item without violating verifier reserve."""
         if pool not in self._active:
             raise ValueError("invalid pool")
         self._active[pool].discard(work_id)
         self._latencies[pool].append(float(latency_ms))
         if stalled:
             self._stalls[pool] += 1
-        if self._queues[pool] and len(self._active[pool]) < self.caps[pool]:
-            nxt = self._queues[pool].popleft()
-            self._active[pool].add(nxt)
-            return nxt
+        for idx, (queued_id, is_vc) in enumerate(self._queues[pool]):
+            if len(self._active[pool]) < self._effective_cap(pool, is_verifier_critical=is_vc):
+                del self._queues[pool][idx]
+                self._active[pool].add(queued_id)
+                return queued_id
         return None
 
     def snapshot(self, pool: str) -> PoolSnapshot:

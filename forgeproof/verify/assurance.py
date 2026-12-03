@@ -4,8 +4,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable
 
+from forgeproof.authority.crypto import CryptoError, ed25519_verify
 from forgeproof.authority.trust import TrustCustodian, TrustCustodyError, WitnessedReceipt
-from forgeproof.verify.isolated import IsolatedVerificationReceipt, IsolatedVerifier
+from forgeproof.verify.isolated import (
+    IsolatedVerificationReceipt,
+    IsolatedVerifier,
+    VerificationIsolationError,
+    verify_isolated_receipt,
+)
 
 
 @dataclass(frozen=True)
@@ -53,6 +59,7 @@ def evaluate_a3_gate(
     external_receipts: tuple[IsolatedVerificationReceipt, ...],
     authorized_verifier_ids: frozenset[str],
     candidate_floor_lower_request: str | None = None,
+    verifier_keys: dict[str, bytes] | None = None,
 ) -> A3GateDecision:
     """Enforce A3 durable-effect external verification; ordinary unit tests and candidate floor drops are insufficient (AT-R03)."""
     reasons: list[str] = []
@@ -65,13 +72,29 @@ def evaluate_a3_gate(
     if not unit_tests_passed:
         reasons.append("baseline unit checks not passed")
 
-    matching_receipts = [
+    candidate_receipts = [
         r
         for r in external_receipts
         if r.observation.subject_digest == subject_digest
         and r.observation.criterion == required_durable_criterion
         and r.signer_id in authorized_verifier_ids
     ]
+    matching_receipts: list[IsolatedVerificationReceipt] = []
+    for r in candidate_receipts:
+        verify_fn = None
+        if verifier_keys is not None:
+            pub = verifier_keys.get(r.signer_id)
+            if pub is None:
+                reasons.append(f"no public key configured for verifier '{r.signer_id}'")
+                continue
+            verify_fn = lambda msg, sig, _p=pub: ed25519_verify(_p, sig, msg)
+        try:
+            verify_isolated_receipt(r, verify_fn=verify_fn)
+        except (VerificationIsolationError, CryptoError, ValueError) as exc:
+            reasons.append(f"invalid A3 receipt from '{r.signer_id}': {exc}")
+            continue
+        matching_receipts.append(r)
+
     if not matching_receipts:
         reasons.append(
             f"missing independent external A3 receipt for required durable-effect criterion '{required_durable_criterion}'"

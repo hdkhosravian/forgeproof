@@ -5,8 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from forgeproof.authority.crypto import ed25519_public_key_from_private, ed25519_sign
 from forgeproof.verify.invoke import FixtureVerifier
 from forgeproof.verify.receipts import FixtureReceiptIssuer, verify_fixture_receipt
 import test_obligations as obligation_fixtures
@@ -40,8 +39,13 @@ class FixtureReceiptTest(unittest.TestCase):
                          {"id": "positive", "description": "public positive case", "driver": "positive-driver",
                           "driver_sha256": hashlib.sha256(DRIVER).hexdigest(), "assurance": "A2",
                           "repetitions": 1, "freshness": "fresh-invocation"}]}
-        self.private = Ed25519PrivateKey.from_private_bytes(bytes([3]) * 32)
-        public = self.private.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        class _Signer:
+            def __init__(self, seed):
+                self._seed = seed
+            def sign(self, data):
+                return ed25519_sign(self._seed, data)
+        self.private = _Signer(bytes([3]) * 32)
+        public = ed25519_public_key_from_private(bytes([3]) * 32)
         self.trust = {"verifier": public}
         self.revoked = set()
         self.excluded = tuple(self.fixture.keys.values())
@@ -169,8 +173,13 @@ class FixtureReceiptLedgerTest(unittest.TestCase):
                          {"id": "positive", "description": "public positive case", "driver": "positive-driver",
                           "driver_sha256": hashlib.sha256(DRIVER).hexdigest(), "assurance": "A2",
                           "repetitions": 1, "freshness": "fresh-invocation"}]}
-        self.private = Ed25519PrivateKey.from_private_bytes(bytes([3]) * 32)
-        public = self.private.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        class _Signer:
+            def __init__(self, seed):
+                self._seed = seed
+            def sign(self, data):
+                return ed25519_sign(self._seed, data)
+        self.private = _Signer(bytes([3]) * 32)
+        public = ed25519_public_key_from_private(bytes([3]) * 32)
         self.trust, self.revoked = {"verifier": public}, set()
         self.excluded = tuple(self.service.keys.values())
         self.verifier = FixtureVerifier(self.build.store)

@@ -78,13 +78,32 @@ class GuestSandbox:
     def write_scratch(self, rel_path: str, data: bytes) -> Path:
         if type(data) is not bytes:
             raise ValueError("scratch data must be bytes")
-        if rel_path.startswith("/") or ".." in Path(rel_path).parts:
-            self._deny("scratch_write", rel_path, "path escapes scratch root")
+        if (
+            type(rel_path) is not str
+            or not rel_path
+            or "\x00" in rel_path
+            or "\\" in rel_path
+            or rel_path.startswith("/")
+            or any(part in ("", ".", "..") for part in rel_path.split("/"))
+        ):
+            self._deny("scratch_write", str(rel_path), "path escapes scratch root")
         if self._disk_used + len(data) > self.quotas.max_disk_bytes:
             self._deny("quota_disk", rel_path, "disk quota exceeded")
-        dest = (self.scratch_root / rel_path).resolve()
-        if not str(dest).startswith(str(self.scratch_root.resolve())):
+        scratch_resolved = self.scratch_root.resolve()
+        candidate = self.scratch_root / rel_path
+        # Reject any existing symlink along the path or at the target.
+        cur = self.scratch_root
+        for part in rel_path.split("/"):
+            cur = cur / part
+            if cur.is_symlink():
+                self._deny("scratch_write", rel_path, "symlink traversal denied")
+        dest = candidate.resolve()
+        try:
+            dest.relative_to(scratch_resolved)
+        except ValueError:
             self._deny("scratch_write", rel_path, "resolved path escapes scratch root")
+        if dest == scratch_resolved:
+            self._deny("scratch_write", rel_path, "cannot overwrite scratch root directory")
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)
         self._disk_used += len(data)

@@ -58,12 +58,8 @@ class RetentionPolicyController:
     ) -> RetentionRecord:
         if retention_class not in RETENTION_CLASSES:
             raise ValueError(f"unknown retention class: {retention_class}")
-        if retention_class == "audit_hold":
-            if not hold_id:
-                raise ValueError("audit_hold requires explicit hold_id")
-            self.gc_manager.pin(digest, f"audit-hold:{hold_id}")
-        rec = RetentionRecord(object_id, retention_class, digest, expires_at_s, hold_id)
-        self._records[object_id] = rec
+        if retention_class == "audit_hold" and not hold_id:
+            raise ValueError("audit_hold requires explicit hold_id")
         self.journal.append(
             "RETENTION_CLASS_RECORDED",
             object_id,
@@ -76,6 +72,11 @@ class RetentionPolicyController:
                 "hold_id": hold_id,
             },
         )
+        if retention_class == "audit_hold":
+            assert hold_id is not None
+            self.gc_manager.pin(digest, f"audit-hold:{hold_id}")
+        rec = RetentionRecord(object_id, retention_class, digest, expires_at_s, hold_id)
+        self._records[object_id] = rec
         return rec
 
     def validate_deployment_controls(

@@ -6,8 +6,7 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from forgeproof.authority.crypto import ed25519_public_key_from_private, ed25519_sign
 from forgeproof.authority.policy import SignedDocument, signing_bytes
 from forgeproof.build.fixture import BASE, observe_fixture_environment
 from forgeproof.build.supervised import capture_fixture_build, start_fixture_build
@@ -42,10 +41,15 @@ class ObligationTest(unittest.TestCase):
         cls.temp.cleanup()
 
     def setUp(self):
-        self.private = {name: Ed25519PrivateKey.from_private_bytes(bytes([n]) * 32)
+        class _Signer:
+            def __init__(self, seed):
+                self._seed = seed
+            def sign(self, data):
+                return ed25519_sign(self._seed, data)
+        self.private = {name: _Signer(bytes([n]) * 32)
                         for n, name in enumerate(("owner", "controller"), 1)}
-        self.keys = {name: key.public_key().public_bytes(serialization.Encoding.Raw,
-                     serialization.PublicFormat.Raw) for name, key in self.private.items()}
+        self.keys = {name: ed25519_public_key_from_private(bytes([n]) * 32)
+                     for n, name in enumerate(("owner", "controller"), 1)}
         self.drivers = {"driver-one": b"verifier-held definition one", "driver-two": b"verifier-held definition two"}
         policy = {"repository": "fixture", "scope": ["next_integer.py"], "criteria": ["successor", "zero"]}
         self.policy = self.signed("owner", "policy", policy)

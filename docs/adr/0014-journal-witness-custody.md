@@ -43,5 +43,5 @@ Restoring an operational SQLite projection or losing the tail of an authority lo
 
 ## Validation
 
-- Two-store deterministic fault fixtures in `tests/test_authority_journal.py`, `tests/test_authority_projection.py`, and `tests/test_recovery_drills.py` covering DB rollback, journal tail truncation, witness ahead/behind, torn append, missing payload blob, and stale incarnation fencing (`AT-N03`, `AT-F02`, `AT-F05`, `AT-F14`).
+- Two-store deterministic fault fixtures in `tests/test_authority_s2.py`, `tests/test_deep_audit_regressions.py`, `tests/test_gates_http_pty_and_ed25519.py`, and `tests/test_adversarial_audit_fixes.py` covering DB rollback, journal tail truncation, witness ahead/behind, torn append, missing payload blob, forged witness sequence rejection, and stale incarnation fencing (`AT-N03`, `AT-F02`, `AT-F05`, `AT-F14`).
 - Independent human architectural review and sign-off remain pending before live deployment qualification.

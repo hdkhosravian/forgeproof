@@ -309,7 +309,10 @@ class S6LearningRegistryOpsTests(unittest.TestCase):
         self.assertEqual(cap.acquire("host", "w-build-2", is_verifier_critical=False), "QUEUED")
         # Verifier-critical work gets the reserved slot immediately!
         self.assertEqual(cap.acquire("host", "w-ver-1", is_verifier_critical=True), "ADMITTED")
-        promoted = cap.release("host", "w-ver-1", latency_ms=42.5)
+        # Releasing verifier work MUST NOT allow queued non-verifier work to steal the reserved verifier slot!
+        self.assertIsNone(cap.release("host", "w-ver-1", latency_ms=42.5))
+        # Releasing non-verifier work promotes the queued non-verifier work into the non-verifier slot.
+        promoted = cap.release("host", "w-build-1", latency_ms=20.0)
         self.assertEqual(promoted, "w-build-2")
         self.assertEqual(cap.snapshot("host").p95_latency_ms, 42.5)
 

@@ -43,6 +43,17 @@ class SettlementManager:
             raise ValueError("APPLIED settlement requires observed provider_id")
 
         self.projection.replay()
+        row = self.projection.conn.execute(
+            "SELECT state FROM auth_reservations WHERE operation_key=?", (effect_key,)
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"cannot settle unknown effect_key '{effect_key}'")
+        current_state = row[0]
+        if current_state in ("APPLIED", "ABSENT") and settlement != current_state:
+            raise ValueError(
+                f"cannot reverse terminal settlement '{current_state}' to '{settlement}' for '{effect_key}'"
+            )
+
         op_key = operation_key or f"settle:{effect_key}:{settlement}"
         self.journal.append(
             "EFFECT_SETTLED",

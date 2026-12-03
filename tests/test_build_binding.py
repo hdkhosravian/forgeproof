@@ -76,14 +76,15 @@ class BuildBindingTest(unittest.TestCase):
             session.close()
 
     def builder(self):
-        from cryptography.hazmat.primitives import serialization
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from forgeproof.authority.crypto import ed25519_public_key_from_private, ed25519_sign
 
-        private = Ed25519PrivateKey.from_private_bytes(bytes([3]) * 32)
-        public = private.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-        owner = Ed25519PrivateKey.from_private_bytes(bytes([1]) * 32).public_key().public_bytes(
-            serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-        return private, {"builder": public}, (owner,)
+        seed = bytes([3]) * 32
+        public = ed25519_public_key_from_private(seed)
+        owner = ed25519_public_key_from_private(bytes([1]) * 32)
+        class _Key:
+            def sign(self, data):
+                return ed25519_sign(seed, data)
+        return _Key(), {"builder": public}, (owner,)
 
     def sign_build(self, session, patch, private, trust, excluded, sign=None):
         from forgeproof.build.binding import sign_fixture_build

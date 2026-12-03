@@ -421,8 +421,13 @@ class AuthorityS2Tests(unittest.TestCase):
                 reject_self_approval_of="verifier-1",
             )
 
-        # Anchor a witness point, then compromise/revoke verifier-1 at seq 10.
-        witnessed_before = v_key.enrolled_seq + 1
+        # Anchor a genuine journal witness point before compromise/revocation.
+        witnessed_rcpt = custodian.witness_receipt(
+            WitnessedReceipt("r-pre", "verifier-1", body, sig),
+            operation_key="wit-r-pre",
+        )
+        assert witnessed_rcpt.witnessed_seq is not None
+        witnessed_before = witnessed_rcpt.witnessed_seq
         custodian.revoke_key(
             custodian_id="cust-1",
             key_id="verifier-1",
@@ -432,10 +437,14 @@ class AuthorityS2Tests(unittest.TestCase):
         )
 
         # Genuinely witnessed pre-compromise receipt passes under interval policy.
-        ok = custodian.verify_receipt(
-            WitnessedReceipt("r-pre", "verifier-1", body, sig, witnessed_seq=witnessed_before)
-        )
+        ok = custodian.verify_receipt(witnessed_rcpt)
         self.assertEqual(ok.key_id, "verifier-1")
+
+        # Forged backdated witnessed_seq lacking a matching journal witness fails.
+        with self.assertRaises(TrustCustodyError):
+            custodian.verify_receipt(
+                WitnessedReceipt("r-forged", "verifier-1", body, sig, witnessed_seq=v_key.enrolled_seq)
+            )
 
         # Backdated unwitnessed receipt fails.
         with self.assertRaises(TrustCustodyError):

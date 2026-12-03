@@ -113,20 +113,40 @@ class ConfirmationLedger:
     ) -> LookOutcome:
         """Charge the look in the authority journal BEFORE computing or exposing results."""
         design = self._load_design(design_id)
-        prior = self.consumed_looks(design_id)
-        if prior >= design.max_looks:
-            raise LookBudgetExhaustedError(
-                f"design '{design_id}' exhausted all {design.max_looks} looks"
-            )
-        look_idx = prior + 1
+        existing_look_idx: int | None = None
+        for entry in self.journal.read_entries():
+            if (
+                entry.event_type == "CONFIRMATION_LOOK_CONSUMED"
+                and entry.entity == design_id
+                and entry.operation_key == operation_key
+            ):
+                existing_look_idx = int(entry.body["look_index"])
+                break
 
-        # Charge look durably FIRST so spent/aborted looks survive restart & continuation.
-        self.journal.append(
-            "CONFIRMATION_LOOK_CONSUMED",
-            design_id,
-            operation_key,
-            {"look_index": look_idx, "aborted": aborted},
-        )
+        if existing_look_idx is not None:
+            look_idx = existing_look_idx
+            # Re-verify idempotency/conflict via journal.append (identical body succeeds, mutated raises JournalConflictError).
+            self.journal.append(
+                "CONFIRMATION_LOOK_CONSUMED",
+                design_id,
+                operation_key,
+                {"look_index": look_idx, "aborted": aborted},
+            )
+        else:
+            prior = self.consumed_looks(design_id)
+            if prior >= design.max_looks:
+                raise LookBudgetExhaustedError(
+                    f"design '{design_id}' exhausted all {design.max_looks} looks"
+                )
+            look_idx = prior + 1
+
+            # Charge look durably FIRST so spent/aborted looks survive restart & continuation.
+            self.journal.append(
+                "CONFIRMATION_LOOK_CONSUMED",
+                design_id,
+                operation_key,
+                {"look_index": look_idx, "aborted": aborted},
+            )
         crit_z = obrien_fleming_critical_z(design.alpha, look_idx, design.max_looks)
         if aborted or not paired_differences or len(paired_differences) < 2:
             return LookOutcome(design_id, look_idx, design.max_looks, 0.0, crit_z, "ABORTED", look_idx)
