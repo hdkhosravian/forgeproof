@@ -120,10 +120,10 @@ Still open after the second pass:
 
 ## Latest full-suite result
 
-`python -m unittest discover -s tests` in a linux/amd64 container (Python 3.12, node 20, `cryptography==50.0.0`, run through emulation on an arm64 macOS host): 502 tests, OK, 4 skipped (the live OpenCode PTY tests and kernel fork-refusal/upstream-archive checks that need external inputs). `python3 scripts/check_docs.py` passes. The suite does not pass on a bare macOS host, because the fixtures are Linux x86_64 only.
+`scripts/run_linux_tests.sh` (linux/amd64 container, Python 3.12, node 20, `cryptography==50.0.0`, run under emulation on an arm64 macOS host, with the pinned OpenCode v1.19.6 Linux x64 binary supplied through `FORGEPROOF_OPENCODE_BINARY`): 509 tests, OK, 2 skipped (the pinned Harness² source check, which needs that archive on `PYTHONPATH`, and the kernel fork-refusal check, which needs a non-root uid). The binary was downloaded from the upstream release and both its archive and executable hashes matched `plugin/forgeproof/opencode-pin.json` (`scripts/dev_setup.sh`). With it, `test_opencode_pty.py` and `test_home_composer_pty.py` ran and passed: a fresh PTY loads the plugin with no credentials and shows disconnection, and a dropped acknowledgement recovers one task with zero native messages. `python3 scripts/check_docs.py` passes. Without the binary, those two tests skip. The suite does not pass on a bare macOS host, because the fixtures are Linux x86_64 only. See [the local setup guide](local-setup.md).
 
 ## External prerequisites not satisfied
 
 1. Human Ed25519 sign-offs for `T040_ADR_REVIEW`, `T060_ASSISTED_PILOT`, `T102_A4_EXPERT`, `T106_RELEASE_MATRIX` and, if merge is enabled, `T107_DESTINATION_MERGE_GRANT`. `scripts/forgeproof_ops.py signoff` exists, and no real sign-off has been recorded.
-2. Live provider credentials for `qualify-http`, a pinned OpenCode binary for the PTY tests, and macOS hardware for `verify-packaging --os-target macos-arm64`.
+2. Live provider credentials for `qualify-http`, a reviewed macOS OpenCode checksum in the pin file, and macOS hardware for `verify-packaging --os-target macos-arm64`.
 3. A CI run on pinned Python 3.12 with `cryptography==50.0.0`.

@@ -193,7 +193,8 @@ class TrustCustodian:
 
         The manifest is JSON ``{"schema": "forgeproof.trust-manifest.v1", "keys": [{"key_id", "role",
         "public_key_hex"}, ...]}`` with at least one ``custodian`` key. It may only be installed on an empty trust
-        table or replayed identically; any other enrolled key rejects it. Later changes need signed custodian requests.
+        table or as a replay of the same manifest (identified by the digest journaled with its first key); any other
+        manifest, including a superset, is rejected. Later changes need signed custodian requests.
         """
         if type(manifest_bytes) is not bytes or not 0 < len(manifest_bytes) <= 1024 * 1024:
             raise ValueError("invalid trust manifest")
@@ -228,9 +229,13 @@ class TrustCustodian:
             self.projection.replay()
             installed = {row[0]: (row[1], row[2]) for row in self.projection.conn.execute(
                 "SELECT key_id, role, public_key_hex FROM auth_trust_keys")}
-            # Only keys that exactly match manifest entries may pre-exist (resumes an interrupted install).
-            if any(wanted.get(key_id) != value for key_id, value in installed.items()):
-                raise TrustCustodyError("trust manifest conflicts with already enrolled keys")
+            if installed:
+                # A non-empty table accepts only a replay of this exact manifest (same digest recorded by its first
+                # key's enrollment); a different or larger manifest must go through signed custodian enrollment.
+                first_key = entries[0][0]
+                if (any(wanted.get(key_id) != value for key_id, value in installed.items())
+                        or self.journal.find_by_operation_key(f"manifest:{digest}:{first_key}") is None):
+                    raise TrustCustodyError("trust manifest conflicts with already enrolled keys")
             return [
                 self.enroll_key(custodian_id=f"manifest:{digest[:16]}", key_id=key_id, role=role,
                                 public_key=public_key, operation_key=f"manifest:{digest}:{key_id}",

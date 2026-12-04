@@ -78,18 +78,23 @@ class TrustManifestTest(unittest.TestCase):
         with self.assertRaisesRegex(TrustCustodyError, "conflicts"):
             self.trust.install_manifest(manifest(("c9", "custodian", self.v_pub)))
 
-    def test_interrupted_install_resumes_but_foreign_key_blocks_it(self):
+    def test_manifest_cannot_be_installed_over_keys_that_did_not_come_from_it(self):
         data = manifest(("c1", "custodian", self.c_pub), ("v1", "verifier", self.v_pub))
         self.trust.enroll_key(custodian_id="c1", key_id="c1", role="custodian", public_key=self.c_pub,
                               operation_key="boot", bootstrap_root_custodian=True)
-        self.assertEqual([k.key_id for k in self.trust.install_manifest(data)], ["c1", "v1"])
-        other = TrustCustodian(self.journal, self.proj)
-        _, extra_pub = ed25519_generate_keypair()
-        sig = sign_enrollment_request(self.c_priv, custodian_id="c1", key_id="x1", role="builder", public_key=extra_pub)
-        other.enroll_key(custodian_id="c1", key_id="x1", role="builder", public_key=extra_pub, operation_key="x",
-                         custodian_signature=sig)
         with self.assertRaisesRegex(TrustCustodyError, "conflicts"):
-            other.install_manifest(data)
+            self.trust.install_manifest(data)
+        self.assertIsNone(self.trust.get_key("v1"))
+
+    def test_superset_manifest_cannot_add_keys_without_custodian_signature(self):
+        base = manifest(("c1", "custodian", self.c_pub), ("v1", "verifier", self.v_pub))
+        self.trust.install_manifest(base)
+        _, extra = ed25519_generate_keypair()
+        bigger = manifest(("c1", "custodian", self.c_pub), ("v1", "verifier", self.v_pub), ("b9", "builder", extra))
+        with self.assertRaisesRegex(TrustCustodyError, "conflicts"):
+            self.trust.install_manifest(bigger)
+        self.assertIsNone(self.trust.get_key("b9"))
+        self.trust.install_manifest(base)  # byte-identical replay stays idempotent
 
     def test_cli_installs_manifest_and_signed_revoke_requires_custodian_key(self):
         state = self.root / "state"

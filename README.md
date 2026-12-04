@@ -70,7 +70,7 @@ python -m unittest discover -s tests
 python3 scripts/check_docs.py
 ```
 
-Application tests and quality checks will grow with the implementation.
+The [local setup guide](docs/local-setup.md) covers the Linux test container, the pinned OpenCode binary and the fixture controller. Application tests and quality checks will grow with the implementation.
 
 ## Research roots
 
