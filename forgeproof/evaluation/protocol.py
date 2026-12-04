@@ -1,8 +1,10 @@
 """Frozen promotion/final protocol, journaled confirmation-set retirement, and small-sample claim guard (T090: AT-L3, AT-H4)."""
 from __future__ import annotations
 
+import contextlib
 import math
-from dataclasses import dataclass
+import threading
+from dataclasses import asdict, dataclass
 
 from forgeproof.authority.journal import AuthorityJournal
 
@@ -45,6 +47,8 @@ class PromotionProtocolManager:
     def __init__(self, journal: AuthorityJournal | None = None) -> None:
         self.journal = journal
         self._retired_sets: set[str] = set()
+        self._finals: dict[str, dict] = {}  # confirmation_set_id -> recorded single confirmation
+        self._lock = threading.RLock()
         self._sync_from_journal()
 
     def _sync_from_journal(self) -> None:
@@ -54,6 +58,8 @@ class PromotionProtocolManager:
         for entry in self.journal.read_entries():
             if entry.event_type == "CONFIRMATION_SET_RETIRED":
                 self._retired_sets.add(entry.entity)
+            elif entry.event_type == "CONFIRMATION_FINAL_RECORDED":
+                self._finals.setdefault(entry.entity, entry.body)
 
     def _retire_set(self, confirmation_set_id: str, *, reason: str, protocol_id: str) -> None:
         self._retired_sets.add(confirmation_set_id)
@@ -110,10 +116,49 @@ class PromotionProtocolManager:
         if type(informs_redesign_on_failure) is not bool or type(leakage_detected) is not bool:
             raise ValueError("boolean flags required")
 
+        seq = self.journal.sequenced() if self.journal is not None else contextlib.nullcontext()
+        with self._lock, seq:
+            return self._evaluate_locked(
+                protocol,
+                observed_family_count=observed_family_count,
+                obs_imp=obs_imp,
+                ci_low=ci_low,
+                informs_redesign_on_failure=informs_redesign_on_failure,
+                leakage_detected=leakage_detected,
+            )
+
+    def _evaluate_locked(
+        self,
+        protocol: FrozenPromotionProtocol,
+        *,
+        observed_family_count: int,
+        obs_imp: float,
+        ci_low: float,
+        informs_redesign_on_failure: bool,
+        leakage_detected: bool,
+    ) -> PromotionOutcome:
+        min_useful = float(protocol.min_useful_improvement)
         self._sync_from_journal()
-        if protocol.confirmation_set_id in self._retired_sets:
+        set_id = protocol.confirmation_set_id
+        inputs = {
+            "protocol_id": protocol.protocol_id,
+            "frozen_finalist_id": protocol.frozen_finalist_id,
+            "observed_family_count": observed_family_count,
+            "observed_improvement": repr(obs_imp),  # journal bodies cannot hold floats
+            "ci95_lower": repr(ci_low),
+            "informs_redesign_on_failure": informs_redesign_on_failure,
+        }
+        recorded = self._finals.get(set_id)
+        if recorded is not None:
+            # A held-out confirmation is single-use: only an exact replay of the recorded look returns its outcome.
+            if {k: recorded.get(k) for k in inputs} == inputs:
+                return PromotionOutcome(**recorded["outcome"])
             raise ProtocolViolationError(
-                f"confirmation set '{protocol.confirmation_set_id}' is retired; fresh confirmation data required"
+                f"confirmation set '{set_id}' already consumed by a different final; fresh confirmation data required"
+            )
+        if set_id in self._retired_sets:
+            raise ProtocolViolationError(
+                f"confirmation set '{set_id}' is retired; fresh confirmation data required"
             )
         if leakage_detected:
             self._retire_set(
@@ -125,6 +170,11 @@ class PromotionProtocolManager:
                 f"holdout leakage contaminated '{protocol.confirmation_set_id}'; blocked and retired"
             )
 
+        outcome = self._decide(protocol, observed_family_count, obs_imp, ci_low, min_useful, informs_redesign_on_failure)
+        self._record_final(set_id, inputs, outcome)
+        return outcome
+
+    def _decide(self, protocol, observed_family_count, obs_imp, ci_low, min_useful, informs_redesign_on_failure) -> PromotionOutcome:
         # Failed final: if it informs redesign, retire the confirmation set durably!
         if obs_imp < min_useful or ci_low <= 0.0:
             if informs_redesign_on_failure:
@@ -164,3 +214,9 @@ class PromotionProtocolManager:
             global_claim_allowed=True,
             reason="passed_frozen_confirmation_within_scope",
         )
+
+    def _record_final(self, set_id: str, inputs: dict, outcome: PromotionOutcome) -> None:
+        body = {**inputs, "outcome": asdict(outcome)}
+        self._finals[set_id] = body
+        if self.journal is not None:
+            self.journal.append("CONFIRMATION_FINAL_RECORDED", set_id, f"final:{set_id}", body)

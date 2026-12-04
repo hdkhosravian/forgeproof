@@ -28,6 +28,12 @@ def _require_nonempty_str(value: str, field: str) -> str:
     return value
 
 
+def _verify_bytes(declared: str, data: bytes | None, field: str) -> None:
+    """Optional check that supplied bytes really hash to the declared digest (T100); None skips it."""
+    if data is not None and (type(data) is not bytes or hashlib.sha256(data).hexdigest() != declared):
+        raise SubjectIdentityError(f"{field} bytes do not hash to the declared digest")
+
+
 @dataclass(frozen=True)
 class SubjectIdentity:
     kind: str
@@ -74,7 +80,9 @@ def build_native_executable_subject(
     platform: str,
     binary_digest: str,
     toolchain_digest: str,
+    binary_bytes: bytes | None = None,
 ) -> SubjectIdentity:
+    _verify_bytes(_require_sha256(binary_digest, "binary_digest"), binary_bytes, "binary")
     return _make_subject(
         "native_executable",
         name,
@@ -94,12 +102,20 @@ def build_oci_platform_image_subject(
     layer_digests: tuple[str, ...] | list[str],
     runtime_closure_digest: str,
     is_unresolved_index: bool = False,
+    manifest_bytes: bytes | None = None,
+    layer_blobs: tuple[bytes, ...] | list[bytes] | None = None,
 ) -> SubjectIdentity:
     if is_unresolved_index:
         raise SubjectIdentityError("unresolved multi-arch OCI index cannot be a verification subject")
     if not isinstance(layer_digests, (tuple, list)) or not layer_digests:
         raise SubjectIdentityError("layer_digests must be a non-empty ordered sequence")
     checked_layers = [_require_sha256(d, "layer_digest") for d in layer_digests]
+    _verify_bytes(_require_sha256(platform_manifest_digest, "platform_manifest_digest"), manifest_bytes, "OCI manifest")
+    if layer_blobs is not None:
+        if len(layer_blobs) != len(checked_layers):
+            raise SubjectIdentityError("layer_blobs must match layer_digests one-to-one")
+        for digest, blob in zip(checked_layers, layer_blobs):
+            _verify_bytes(digest, blob, "OCI layer")
     return _make_subject(
         "oci_platform_image",
         name,
@@ -139,10 +155,18 @@ def build_service_bundle_subject(
     service_artifact_digest: str,
     migration_digests: tuple[str, ...] | list[str],
     config_schema_digest: str,
+    service_artifact_bytes: bytes | None = None,
+    migration_blobs: tuple[bytes, ...] | list[bytes] | None = None,
 ) -> SubjectIdentity:
     if not isinstance(migration_digests, (tuple, list)):
         raise SubjectIdentityError("migration_digests must be an ordered sequence")
     checked_migrations = [_require_sha256(d, "migration_digest") for d in migration_digests]
+    _verify_bytes(_require_sha256(service_artifact_digest, "service_artifact_digest"), service_artifact_bytes, "service artifact")
+    if migration_blobs is not None:
+        if len(migration_blobs) != len(checked_migrations):
+            raise SubjectIdentityError("migration_blobs must match migration_digests one-to-one")
+        for digest, blob in zip(checked_migrations, migration_blobs):
+            _verify_bytes(digest, blob, "migration")
     return _make_subject(
         "service_bundle",
         name,

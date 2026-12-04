@@ -1,6 +1,7 @@
 """Allowlisted structured trajectory export and per-run/domain library isolation for offline lab (T085: AT-H6)."""
 from __future__ import annotations
 
+import copy
 import hashlib
 import re
 from dataclasses import dataclass, field
@@ -86,8 +87,17 @@ def export_allowlisted_traces(
         if tr.revoked or tr.source_id in revoked_sources:
             excluded.append((tr.trace_id, "revoked_source"))
             continue
-        if not tr.required_views.issubset(allowed_views):
+        # Allowlist semantics: a trace that declares no required view has an unknown ACL and fails closed.
+        if not tr.required_views or not tr.required_views.issubset(allowed_views):
             excluded.append((tr.trace_id, "acl_mismatch"))
+            continue
+        # Metadata is an exfiltration channel too: scan identifiers that are copied into the proposer view.
+        meta = (tr.trace_id, tr.source_id, tr.domain, tr.provenance_view_id or "")
+        if any(_SECRET_PATTERN.search(m) for m in meta):
+            excluded.append((tr.trace_id, "credential_material_excluded"))
+            continue
+        if tr.hidden_label and any(tr.hidden_label in m for m in meta):
+            excluded.append((tr.trace_id, "hidden_label_leakage"))
             continue
         if _SECRET_PATTERN.search(tr.content):
             excluded.append((tr.trace_id, "credential_material_excluded"))
@@ -156,15 +166,15 @@ class IsolatedSkillLibrary:
     def put(self, *, run_id: str, domain: str, skill_name: str, payload: dict) -> None:
         if any(type(v) is not str or not v for v in (run_id, domain, skill_name)):
             raise ValueError("invalid skill library key")
-        self._entries[(run_id, domain, skill_name)] = dict(payload)
+        self._entries[(run_id, domain, skill_name)] = copy.deepcopy(dict(payload))
 
     def get(self, *, run_id: str, domain: str, skill_name: str) -> dict | None:
         val = self._entries.get((run_id, domain, skill_name))
-        return dict(val) if val is not None else None
+        return copy.deepcopy(val) if val is not None else None
 
     def list_domain(self, *, run_id: str, domain: str) -> dict[str, dict]:
         return {
-            name: dict(payload)
+            name: copy.deepcopy(payload)
             for (r, d, name), payload in sorted(self._entries.items())
             if r == run_id and d == domain
         }

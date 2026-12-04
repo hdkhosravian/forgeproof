@@ -8,7 +8,8 @@ from typing import Any
 
 from forgeproof.core.canonical import canonical_json
 from .journal import AuthorityJournal, JournalConflictError
-from .projection import AuthorityProjection
+from .leases import LeaseExpiredError, LeaseManager
+from .projection import AuthorityProjection, FenceViolationError
 
 
 class CapacityExceededError(RuntimeError):
@@ -46,8 +47,17 @@ class ReservationLedger:
         journal: AuthorityJournal,
         projection: AuthorityProjection,
         *,
-        pool_limits: dict[str, int],
+        pool_limits: dict[str, int] | None = None,
+        inventory=None,
+        leases: LeaseManager | None = None,
     ):
+        """``pool_limits`` is journaled on first use and may never be loosened or changed afterwards.
+
+        With ``leases`` every PREPARE must present a live lease and respects its suspend-aware clock.
+        """
+        self.inventory = inventory  # optional StorageInventory: no new exposure for a frozen dependent graph
+        self.leases = leases
+        pool_limits = {} if pool_limits is None else pool_limits
         if type(pool_limits) is not dict or any(
             type(k) is not str or not k or type(v) is not int or v < 0
             for k, v in pool_limits.items()
@@ -57,6 +67,27 @@ class ReservationLedger:
         self.projection = projection
         self.pool_limits = dict(pool_limits)
         self._lock = threading.Lock()
+
+    def _limit(self, budget_pool: str, *, journal_it: bool) -> int:
+        """Journaled limit for a pool; the configured one is journaled (under the sequencer) when first seen."""
+        self.projection.replay()
+        journaled = self.projection.pool_limit(budget_pool)
+        configured = self.pool_limits.get(budget_pool)
+        if journaled is not None:
+            if configured is not None and configured != journaled:
+                raise ValueError(
+                    f"pool '{budget_pool}' limit {configured} conflicts with journaled limit {journaled}"
+                )
+            return journaled
+        if configured is None:
+            raise ValueError(f"unknown budget pool '{budget_pool}'")
+        if journal_it:
+            self.journal.append(
+                "RESERVATION_POOL_CONFIGURED", f"pool:{budget_pool}", f"pool-config:{budget_pool}",
+                {"budget_pool": budget_pool, "limit": configured},
+            )
+            self.projection.replay()
+        return configured
 
     def reserved_amount(self, budget_pool: str) -> int:
         """Total reserved + applied + unknown exposure; only proven ABSENT releases capacity."""
@@ -69,9 +100,7 @@ class ReservationLedger:
         return int(row[0]) if row else 0
 
     def remaining_capacity(self, budget_pool: str) -> int:
-        if budget_pool not in self.pool_limits:
-            raise ValueError(f"unknown budget pool '{budget_pool}'")
-        return max(0, self.pool_limits[budget_pool] - self.reserved_amount(budget_pool))
+        return max(0, self._limit(budget_pool, journal_it=False) - self.reserved_amount(budget_pool))
 
     def prepare(
         self,
@@ -85,6 +114,8 @@ class ReservationLedger:
         destination: str,
         payload: dict[str, Any],
         dependency_class: str = "DEPENDENT",
+        lease_id: str | None = None,
+        request_deadline_s: int | None = None,
     ) -> PreparedReservation:
         """Atomically verify fence and finite capacity, then journal EFFECT_PREPARED."""
         if (
@@ -94,16 +125,22 @@ class ReservationLedger:
             or not task
             or type(epoch_id) is not str
             or not epoch_id
-            or budget_pool not in self.pool_limits
+            or type(budget_pool) is not str
+            or not budget_pool
             or type(amount) is not int
             or amount <= 0
             or dependency_class not in ("DEPENDENT", "INDEPENDENT")
+            or (lease_id is not None and (type(lease_id) is not str or not lease_id))
+            or (request_deadline_s is not None and (type(request_deadline_s) is not int or request_deadline_s <= 0))
+            or (self.leases is not None and lease_id is None)
         ):
             raise ValueError("invalid PREPARE reservation arguments")
 
         fp = effect_fingerprint(destination, payload)
         with self._lock, self.journal.sequenced():
             self.projection.validate_fence(incarnation=incarnation, epoch_id=epoch_id, task=task)
+            if self.inventory is not None:
+                self.inventory.require_unfrozen(task)
             existing = self.projection.conn.execute(
                 """SELECT task, epoch_id, incarnation, budget_pool, amount, fingerprint,
                           dependency_class, prepared_seq, state
@@ -132,10 +169,12 @@ class ReservationLedger:
                     state=existing[8],
                 )
 
+            self._enforce_earliest_deadline(task, epoch_id, incarnation, lease_id, request_deadline_s)
+            limit = self._limit(budget_pool, journal_it=True)
             used = self.reserved_amount(budget_pool)
-            if used + amount > self.pool_limits[budget_pool]:
+            if used + amount > limit:
                 raise CapacityExceededError(
-                    f"budget pool '{budget_pool}' exhausted ({used}+{amount} > {self.pool_limits[budget_pool]})"
+                    f"budget pool '{budget_pool}' exhausted ({used}+{amount} > {limit})"
                 )
 
             entry = self.journal.append(
@@ -166,6 +205,23 @@ class ReservationLedger:
                 prepared_seq=entry.sequence,
                 state="PREPARED",
             )
+
+    def _enforce_earliest_deadline(self, task, epoch_id, incarnation, lease_id, request_deadline_s) -> None:
+        """PREPARE is a boundary: the earliest of request, lease and epoch expiry applies (conservatively)."""
+        if self.leases is not None:
+            lease = self.leases.validate_lease(lease_id, incarnation=incarnation, connected=True)
+            if lease["task"] != task or lease["epoch_id"] != epoch_id:
+                raise FenceViolationError(f"lease '{lease_id}' is not bound to ({task}, {epoch_id})")
+            reading = self.leases.clock.read()
+            wall = max(reading.wall_s, self.leases.clock.max_wall_seen())
+            uncertainty = self.leases.clock.clock_uncertainty_s
+        else:
+            wall, uncertainty = float(self.journal.clock()), 0.0
+        deadlines = [int(self.projection.get_epoch(epoch_id)["deadline"])]
+        if request_deadline_s is not None:
+            deadlines.append(request_deadline_s)
+        if wall >= min(deadlines) - uncertainty:
+            raise LeaseExpiredError("request or epoch deadline reached; PREPARE refused")
 
     def has_blocking_ambiguity(self, task: str) -> bool:
         """True if any DEPENDENT effect for task is unresolved (CLAIMED or UNKNOWN_EFFECT)."""

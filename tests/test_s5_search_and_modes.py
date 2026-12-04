@@ -119,8 +119,8 @@ class S5SearchAndModesTests(unittest.TestCase):
 
         # Selector MUST choose only an offered candidate.
         with self.assertRaises(RoleBoundaryError):
-            gw.invoke_selector(profile_id="p-roles", compartments=frozenset({"A"}), offered_candidate_ids=("c1", "c2"), handler=lambda _: "invented-c9")
-        sel = gw.invoke_selector(profile_id="p-roles", compartments=frozenset({"A"}), offered_candidate_ids=("c1", "c2"), handler=lambda offered: offered[1])
+            gw.invoke_selector(profile_id="p-roles", compartments=frozenset({"A"}), offered_candidate_ids=("c1", "c2"), eligible_candidate_ids=frozenset({"c1", "c2"}), handler=lambda _: "invented-c9")
+        sel = gw.invoke_selector(profile_id="p-roles", compartments=frozenset({"A"}), offered_candidate_ids=("c1", "c2"), eligible_candidate_ids=frozenset({"c1", "c2"}), handler=lambda offered: offered[1])
         self.assertEqual(sel.output["selected"], "c2")
 
         # T077: Patch-by-test matrix keeps missing cells UNKNOWN and malformed tests non-blocking.
@@ -131,7 +131,7 @@ class S5SearchAndModesTests(unittest.TestCase):
                 return ("FAIL", "baseline red")
             return ("PASS" if subj == "c1" else "FAIL", "checked")
 
-        mat = run_diagnostic_matrix(candidates=("c1", "c2"), test_ids=("t1", "t_bad", "t_overflow"), budget_cap=6, run_cell_fn=run_cell)
+        mat = run_diagnostic_matrix(candidates=("c1", "c2"), test_ids=("t1", "t_bad", "t_overflow"), approved_test_ids=frozenset({"t1", "t_bad", "t_overflow"}), budget_cap=6, run_cell_fn=run_cell)
         self.assertEqual(mat.cell("c1", "t1").status, "PASS")
         self.assertEqual(mat.cell("c2", "t1").status, "FAIL")
         self.assertEqual(mat.discriminating_tests("c1", "c2"), ("t1",))
@@ -150,6 +150,7 @@ class S5SearchAndModesTests(unittest.TestCase):
             reproduce_fn=lambda _s, _cx: True,
             repair_fn=lambda _orig, _cx: (b"patch-v2", b"subj-v2-fixed"),
             verify_full_final_plan_fn=lambda s_dig: s_dig != orig_subj,
+            candidate_author_ids=frozenset({"solver-1"}),
         )
         self.assertTrue(rep.original_held)
         self.assertTrue(rep.reproduced_contradiction)
@@ -250,9 +251,10 @@ class S5SearchAndModesTests(unittest.TestCase):
 
         # Sufficient budget reopens archive and verifies compatible pair!
         res_ok = arch.resolve_and_verify_bundle(merge_base_oid="0" * 40, glue_bytes=b"glue", budget=6, verify_joint_fn=joint_check)
-        self.assertEqual(res_ok.status, "VERIFIED_BUNDLE")
+        # T083: a bare author-side joint check (no trust custodian) is compatibility evidence, never independent verification.
+        self.assertEqual(res_ok.status, "NOT_INDEPENDENTLY_VERIFIED")
         self.assertIn("a2", res_ok.reopened_candidates)
-        self.assertTrue(res_ok.bundle.verified)
+        self.assertFalse(res_ok.bundle.verified)
 
         # T084: Family-clustered matched comparison.
         obs = [

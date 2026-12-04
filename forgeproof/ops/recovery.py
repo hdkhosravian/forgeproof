@@ -5,7 +5,8 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
-from forgeproof.authority.evidence import EvidenceLedger
+from forgeproof.authority.crypto import ed25519_public_key_from_private, ed25519_sign
+from forgeproof.authority.evidence import EvidenceLedger, intake_signing_bytes
 from forgeproof.authority.journal import AuthorityFrozenError, AuthorityJournal
 from forgeproof.authority.leases import LeaseManager, SuspendAwareClock
 from forgeproof.authority.mailbox import JournaledMailbox
@@ -15,6 +16,9 @@ from forgeproof.authority.projection import (
     RevokedAuthorityError,
 )
 from forgeproof.authority.reservations import CapacityExceededError, ReservationLedger
+from forgeproof.authority.trust import TrustCustodian, WitnessedReceipt, sign_enrollment_request
+from forgeproof.core.canonical import canonical_json
+from forgeproof.delivery.acl import ScopedObjectStore
 from forgeproof.delivery.mailbox_reads import FencedMailboxReader, PacketReadDeniedError
 from forgeproof.storage.blobs import BlobStore
 from forgeproof.storage.inventory import StorageInventory
@@ -30,6 +34,21 @@ class RecoveryDrillResult:
     at_f14_contradiction_hold_survived: bool
     at_f14_witness_ahead_froze_domain: bool
     restored_incarnation: int
+    at_f05_single_withdrawal: bool = False
+    at_f14_frozen_domain_blocks_protected_ops: bool = False
+    store_positions: tuple[tuple[str, int], ...] = ()  # (name, value) pairs so the drill is repeatable
+
+
+_CUSTODIAN_SEED = bytes([11]) * 32  # drill-only fixed seeds keep the run repeatable; never real keys
+_VERIFIER_SEED = bytes([12]) * 32
+
+
+def _live_acl(blob_store, projection, manifest_bytes, recipient):
+    """A real scoped ACL (not allow-all): the recipient holds the manifest's view only while it is granted."""
+    acl = ScopedObjectStore(blob_store, projection)
+    digest = acl.register_object(manifest_bytes, classification="internal", required_views={"packet:view"})
+    acl.set_principal_access(recipient, classification="internal", views={"packet:view"})
+    return acl.acl_check_for([digest])
 
 
 def run_recovery_drill(work_dir: str | Path) -> RecoveryDrillResult:
@@ -50,12 +69,28 @@ def run_recovery_drill(work_dir: str | Path) -> RecoveryDrillResult:
     stale_backup = root / "projection.stale.sqlite"
     projection = AuthorityProjection(db_path, journal)
     leases = LeaseManager(journal, projection, clock)
-    evidence = EvidenceLedger(journal, projection)
-    mailbox = JournaledMailbox(journal, projection, leases, evidence)
+    trust = TrustCustodian(journal, projection, require_authenticated_custodian=True)
+    evidence = EvidenceLedger(journal, projection, trust=trust)
+    mailbox = JournaledMailbox(journal, projection, leases, evidence, trust=trust)
     reservations = ReservationLedger(journal, projection, pool_limits={"provider_slots": 1})
 
-    # Step 1: Mint incarnation 1, admit two tasks (task-pub and task-contra), issue leases.
+    # Step 1: Mint incarnation 1, enroll custody, admit two tasks (task-pub and task-contra), issue leases.
     journal.mint_incarnation("inc-1", reason="initial")
+    custodian_pub = ed25519_public_key_from_private(_CUSTODIAN_SEED)
+    verifier_pub = ed25519_public_key_from_private(_VERIFIER_SEED)
+    trust.enroll_key(custodian_id="drill-custodian", key_id="drill-custodian", role="custodian",
+                     public_key=custodian_pub, operation_key="enroll:custodian", bootstrap_root_custodian=True)
+    trust.enroll_key(custodian_id="drill-custodian", key_id="verifier-1", role="verifier", public_key=verifier_pub,
+                     operation_key="enroll:verifier-1",
+                     custodian_signature=sign_enrollment_request(
+                         _CUSTODIAN_SEED, custodian_id="drill-custodian", key_id="verifier-1", role="verifier",
+                         public_key=verifier_pub))
+    receipt_body = {"task": "task-pub", "subject": "subj-green", "criterion": "c1", "outcome": "PASS"}
+    green_receipt = trust.witness_receipt(
+        WitnessedReceipt("rcpt-green", "verifier-1", receipt_body,
+                         ed25519_sign(_VERIFIER_SEED, b"forgeproof.receipt.v1\x00" + canonical_json(receipt_body))),
+        operation_key="witness:rcpt-green",
+    )
     journal.append(
         "CONTRACT_ADMITTED",
         "task-pub",
@@ -127,16 +162,18 @@ def run_recovery_drill(work_dir: str | Path) -> RecoveryDrillResult:
         target_status="MATCHED_AT_OBSERVATION",
         access_until_s=3000,
         operation_key="pub:pkt-1",
+        receipts=(green_receipt,),
     )
-    assert pub.status == "PUBLISHED"
+    assert pub.status == "PUBLISHED", pub
 
     # Snapshot stale SQLite BEFORE revocation, spent reservation, and contradiction.
     projection.close()
     shutil.copy2(db_path, stale_backup)
     projection = AuthorityProjection(db_path, journal)
     leases = LeaseManager(journal, projection, clock)
-    evidence = EvidenceLedger(journal, projection)
-    mailbox = JournaledMailbox(journal, projection, leases, evidence)
+    trust = TrustCustodian(journal, projection, require_authenticated_custodian=True)
+    evidence = EvidenceLedger(journal, projection, trust=trust)
+    mailbox = JournaledMailbox(journal, projection, leases, evidence, trust=trust)
     reservations = ReservationLedger(journal, projection, pool_limits={"provider_slots": 1})
 
     # Step 2: Spend final reservation slot (AT-F02), withdraw & revoke (AT-F05/AT-N03), record contradiction (AT-F14).
@@ -160,6 +197,9 @@ def run_recovery_drill(work_dir: str | Path) -> RecoveryDrillResult:
         payload_digest=contra_blob,
         signer="verifier-1",
         operation_key="ev:diag-1",
+        signature=ed25519_sign(_VERIFIER_SEED, intake_signing_bytes(
+            task="task-contra", diagnostic_id="diag-1", subject="subj-contra", criterion="c1",
+            kind="contradiction", payload_digest=contra_blob, signer="verifier-1")),
     )
     evidence.triage(
         task="task-contra",
@@ -168,13 +208,9 @@ def run_recovery_drill(work_dir: str | Path) -> RecoveryDrillResult:
         reason="credible counterexample",
         operation_key="triage:diag-1",
     )
-    mailbox.withdraw(task="task-pub", packet_id="pkt-1", reason="post-publish revoke", operation_key="withdraw:pkt-1")
-    journal.append(
-        "AUTHORITY_REVOKED",
-        "rel-1",
-        "revoke:rel-1",
-        {"scope_type": "release", "target_id": "rel-1", "reason": "revoked release"},
-        incarnation=1,
+    # Post-publish revocation journals one withdrawal for the published packet.
+    mailbox.revoke_authority(
+        scope_type="release", target_id="rel-1", reason="revoked release", operation_key="revoke:rel-1"
     )
     projection.close()
 
@@ -188,11 +224,13 @@ def run_recovery_drill(work_dir: str | Path) -> RecoveryDrillResult:
     restored_proj.replay(verify_payloads=True)
 
     restored_leases = LeaseManager(journal, restored_proj, clock)
-    restored_evidence = EvidenceLedger(journal, restored_proj)
-    restored_mailbox = JournaledMailbox(journal, restored_proj, restored_leases, restored_evidence)
+    restored_trust = TrustCustodian(journal, restored_proj, require_authenticated_custodian=True)
+    restored_evidence = EvidenceLedger(journal, restored_proj, trust=restored_trust)
+    restored_mailbox = JournaledMailbox(journal, restored_proj, restored_leases, restored_evidence, trust=restored_trust)
     restored_res = ReservationLedger(journal, restored_proj, pool_limits={"provider_slots": 1})
     reader = FencedMailboxReader(
-        journal, restored_proj, blob_store, clock=lambda: now[0], acl_check=lambda r, t: True
+        journal, restored_proj, blob_store, clock=lambda: now[0],
+        acl_check=_live_acl(blob_store, restored_proj, b'{"packet":"pkt-1"}', "reviewer-1"),
     )
 
     # AT-N03: Stale incarnation 1 rejected at boundary.
@@ -267,11 +305,15 @@ def run_recovery_drill(work_dir: str | Path) -> RecoveryDrillResult:
         operation_key="pub:pkt-1",
     )
     single_notice = pub_replay.notification_key == pub.notification_key
+    withdrawals = [e for e in journal.read_entries() if e.event_type == "MAILBOX_WITHDRAWN"]
+    single_withdrawal = len(withdrawals) == 1 and restored_mailbox.reconcile_withdrawals() == ()
 
     # AT-F14: Contradiction survived stale projection restore & blocks subject!
     frontier = restored_evidence.frontier("task-contra", "subj-contra")
     contra_survived = frontier.blocks_subject and "diag-1" in frontier.open_contradictions
     restored_proj.close()
+    head_before_loss = len(journal.read_entries())
+    witness_before_loss = journal.witness.read().sequence
 
     # AT-F14 (tail loss): Truncate journal while witness stays ahead -> domain freezes!
     journal_lines = (root / "journal" / "authority.log").read_bytes().splitlines(keepends=True)
@@ -289,6 +331,25 @@ def run_recovery_drill(work_dir: str | Path) -> RecoveryDrillResult:
     except AuthorityFrozenError:
         witness_ahead_froze = True
 
+    # Every protected entry point must stay closed while the acknowledged tail is missing.
+    frozen_proj = AuthorityProjection(db_path, truncated_journal)
+    frozen_reader = FencedMailboxReader(
+        truncated_journal, frozen_proj, blob_store, clock=lambda: now[0],
+        acl_check=_live_acl(blob_store, frozen_proj, b'{"packet":"pkt-1"}', "reviewer-1"),
+    )
+    blocked = 0
+    for protected_call in (
+        lambda: frozen_proj.validate_fence(incarnation=2, epoch_id="epoch-new", task="task-new"),
+        lambda: frozen_reader.read_packet(task="task-pub", recipient="reviewer-1"),
+        lambda: truncated_journal.append("PROBE", "task-new", "probe-after-loss", {}),
+    ):
+        try:
+            protected_call()
+        except AuthorityFrozenError:
+            blocked += 1
+    frozen_proj_applied = frozen_proj.applied_sequence()
+    frozen_proj.close()
+
     return RecoveryDrillResult(
         at_n03_stale_incarnation_blocked=stale_inc_blocked,
         at_n03_revoked_release_blocked=revoked_rel_blocked,
@@ -298,4 +359,13 @@ def run_recovery_drill(work_dir: str | Path) -> RecoveryDrillResult:
         at_f14_contradiction_hold_survived=contra_survived,
         at_f14_witness_ahead_froze_domain=witness_ahead_froze,
         restored_incarnation=2,
+        at_f05_single_withdrawal=single_withdrawal,
+        at_f14_frozen_domain_blocks_protected_ops=blocked == 3,
+        store_positions=(
+            ("clock_s", int(now[0])),
+            ("journal_head_before_loss", head_before_loss),
+            ("witness_sequence", witness_before_loss),
+            ("journal_head_after_loss", head_before_loss - 1),
+            ("projection_applied_seq", frozen_proj_applied),
+        ),
     )

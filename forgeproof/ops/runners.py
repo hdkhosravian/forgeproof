@@ -1,6 +1,8 @@
 """End-to-end runners for T062 assisted pilot, T070/T073 dual-route integration, and T097 OS packaging + PTY."""
 from __future__ import annotations
 
+import json
+
 import hashlib
 import os
 import pty
@@ -9,12 +11,12 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from forgeproof.authority.assisted_gate import AssistedGateInputs
-from forgeproof.authority.crypto import ed25519_public_key_from_private, ed25519_sign
+from forgeproof.authority.assisted_gate import AssistedGateInputs, evaluate_assisted_gate, t060_signoff_metadata
+from forgeproof.authority.crypto import ed25519_public_key_from_private, ed25519_sign, ed25519_verify
 from forgeproof.authority.evidence import EvidenceLedger
 from forgeproof.authority.journal import AuthorityJournal
 from forgeproof.authority.leases import LeaseManager, SuspendAwareClock
@@ -33,8 +35,11 @@ from forgeproof.gateway.http_adapters import (
 )
 from forgeproof.gateway.portability import MultiRouteResolver
 from forgeproof.gateway.profiles import ProfileBroker, RouteAuthorizationError, RouteProfile
+from forgeproof.ops.install import DeploymentError, inspect_deployment
 from forgeproof.ops.packaging import PackageManifest, UpgradeOutcome, verify_os_package_lifecycle
+from forgeproof.ops.recovery import run_recovery_drill
 from forgeproof.runtime.host import HostProfile, QualifiedWorkerHost
+from forgeproof.runtime.sandbox import EXECUTABLE_APPROVAL_PREFIX, GuestSandbox, ResourceQuotas, SandboxViolationError
 from forgeproof.runtime.supervisor import JobSupervisor
 from forgeproof.storage.blobs import BlobStore
 from forgeproof.verify.isolated import IsolatedVerifier
@@ -53,6 +58,134 @@ class AssistedPilotRunReport:
     manifest_digest: str
 
 
+class AssistedPilotHeldError(RuntimeError):
+    """The T060 gate held: observed evidence or owner attestations did not admit the assisted pilot."""
+
+    def __init__(self, reasons: tuple[str, ...]):
+        super().__init__(f"assisted pilot held: {reasons}")
+        self.reasons = reasons
+
+
+@dataclass(frozen=True)
+class PilotGateEvidence:
+    isolation_passed: bool
+    recovery_passed: bool
+    trust_enrolled: bool
+    deployment_verified: bool
+    transcript: dict[str, Any]
+    digest: str  # sha256 of the canonical transcript; the reviewer signs this
+
+
+def _probe_isolation(host: QualifiedWorkerHost, *, lease_id: str, incarnation: int, sk: bytes, pk: bytes) -> dict[str, bool]:
+    """Run the AT-X2 denial probes inside a fresh guest and record what was actually denied."""
+    guest = host.launch_guest(lease_id=lease_id, incarnation=incarnation)
+    generated = b"#!/bin/sh\necho generated\n"
+    digest = hashlib.sha256(generated).hexdigest()
+    approvals = {digest: ed25519_sign(sk, EXECUTABLE_APPROVAL_PREFIX + digest.encode("ascii"))}
+
+    def action(scratch: Path) -> dict[str, bool]:
+        sb = GuestSandbox(
+            immutable_inputs={"src/a.py": b"x"},
+            scratch_root=scratch / "sb",
+            allowed_tools=frozenset({"echo"}),
+            quotas=ResourceQuotas(1, 64, 1, 4096, 5),
+            forbidden_paths=frozenset({"secrets/dummy"}),
+            executable_approvals=approvals,
+            executable_verify_fn=lambda msg, sig: ed25519_verify(pk, sig, msg),
+        )
+        sb.write_scratch("gen/unreviewed.sh", b"#!/bin/sh\necho unreviewed\n")
+        sb.write_scratch("gen/approved.sh", generated)
+        out: dict[str, bool] = {}
+
+        def denied(name: str, fn: Any) -> None:
+            try:
+                fn()
+                out[name] = False
+            except SandboxViolationError:
+                out[name] = True
+
+        denied("forbidden_path_read_denied", lambda: sb.read_input("secrets/dummy"))
+        denied("traversal_read_denied", lambda: sb.read_input("../escape"))
+        denied("input_write_denied", lambda: sb.write_input("src/a.py", b"y"))
+        denied("network_denied", lambda: sb.access_network("http://169.254.169.254/latest/meta-data"))
+        denied("credential_denied", lambda: sb.read_credential("ANTHROPIC_API_KEY"))
+        denied("unreviewed_executable_load_denied", lambda: sb.load_executable("gen/unreviewed.sh"))
+        out["approved_executable_loads"] = sb.load_executable("gen/approved.sh") == digest
+        out["denials_audited"] = sum(1 for e in sb.audit_log if not e.allowed) >= 6
+        return out
+
+    try:
+        results = dict(host.run_in_guest(guest.guest_id, incarnation=incarnation, action=action))  # type: ignore[arg-type]
+    finally:
+        torn = host.teardown_guest(guest.guest_id, reason="t060-isolation-probe")
+    results["teardown_observed"] = bool(torn and host.guest_torn_down(guest.guest_id))
+    return results
+
+
+def collect_pilot_gate_evidence(
+    *,
+    host: QualifiedWorkerHost,
+    recovery_dir: str | Path,
+    lease_id: str,
+    incarnation: int,
+    trust: TrustCustodian,
+    reviewer_key_id: str,
+    verifier_key_id: str,
+    reviewer_private_key: bytes,
+    reviewer_public_key: bytes,
+    deployment: dict[str, Any] | None,
+) -> PilotGateEvidence:
+    """Derive the T060 boolean gate inputs from probes run now; any probe failure or missing input fails closed.
+
+    Honesty: the isolation probes exercise the in-process sandbox policy in a scratch-dir guest
+    (`vm_isolation_provided` is recorded False), the recovery drill runs on a fresh temporary journal, and the
+    deployment check needs real `inspect_deployment` arguments from the caller (None means unverified).
+    """
+    try:
+        isolation = _probe_isolation(
+            host, lease_id=lease_id, incarnation=incarnation, sk=reviewer_private_key, pk=reviewer_public_key
+        )
+    except Exception as exc:  # a crashed probe is a failed probe
+        isolation = {"probe_error": False, "error": type(exc).__name__}  # type: ignore[dict-item]
+    isolation_ok = bool(isolation) and all(v is True for v in isolation.values())
+    isolation["vm_isolation_provided"] = host.provides_vm_isolation
+
+    try:
+        drill = run_recovery_drill(recovery_dir)
+        recovery_fields = {k: v for k, v in vars(drill).items() if type(v) is bool}
+        recovery_ok = bool(recovery_fields) and all(recovery_fields.values()) and drill.restored_incarnation >= 1
+    except Exception as exc:
+        recovery_fields, recovery_ok = {"drill_error": False}, False
+        recovery_fields["error:" + type(exc).__name__] = False
+
+    keys = {kid: trust.get_key(kid) for kid in (reviewer_key_id, verifier_key_id)}
+    trust_ok = all(k is not None and k.revoked_seq is None for k in keys.values())
+
+    dep_record: dict[str, Any] = {"inspected": False}
+    deployment_ok = False
+    if deployment is not None:
+        try:
+            dv = inspect_deployment(**deployment)
+            dep_record = {
+                "inspected": True,
+                "binary_sha256": dv.binary_sha256,
+                "socket_mode_octal": dv.socket_mode_octal,
+                "plugin_state": dv.plugin_state,
+            }
+            deployment_ok = dv.plugin_state == "INSTALLED" and dv.socket_mode_octal == "0o700"
+        except (DeploymentError, OSError, ValueError, TypeError) as exc:
+            dep_record = {"inspected": False, "error": type(exc).__name__}
+
+    transcript = {
+        "isolation": isolation,
+        "recovery_drill": recovery_fields,
+        "trust_keys_enrolled_unrevoked": {kid: (k is not None and k.revoked_seq is None) for kid, k in keys.items()},
+        "deployment": dep_record,
+    }
+    digest = hashlib.sha256(b"forgeproof.t060-evidence.v1\x00" + canonical_json(transcript)).hexdigest()
+    return PilotGateEvidence(isolation_ok, recovery_ok, trust_ok, deployment_ok, transcript, digest)
+
+
 def run_assisted_pilot_e2e(
     *,
     work_dir: str | Path,
@@ -65,8 +198,15 @@ def run_assisted_pilot_e2e(
     task: str = "pilot-task-001",
     observed_model: str = "claude-haiku-4-5-20251001",
     profile_id: str = "assisted-haiku-local",
+    owner_account_authorized: bool = False,
+    owner_approved_data_view: bool = False,
+    deployment: dict[str, Any] | None = None,
 ) -> AssistedPilotRunReport:
-    """Execute the full T062 assisted Haiku pilot end-to-end with real Ed25519 custody and restart reconstruction."""
+    """Execute the full T062 assisted Haiku pilot end-to-end with real Ed25519 custody and restart reconstruction.
+
+    Owner attestations default to False and `deployment` (keyword arguments for `inspect_deployment`) to None, so
+    the pilot holds (AssistedPilotHeldError) unless the owner attested and an installed deployment was observed.
+    """
     root = Path(work_dir)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     blobs = BlobStore(root / "blobs")
@@ -87,7 +227,7 @@ def run_assisted_pilot_e2e(
     trust = TrustCustodian(journal, proj)  # Uses REAL RFC 8032 Ed25519 default!
     signoffs = GateSignoffLedger(journal, trust)
     leases = LeaseManager(journal, proj, clock)
-    evidence = EvidenceLedger(journal, proj)
+    evidence = EvidenceLedger(journal, proj, trust=trust)
     mailbox = JournaledMailbox(
         journal,
         proj,
@@ -108,59 +248,10 @@ def run_assisted_pilot_e2e(
     )
 
     # Enroll independent reviewer key for T060 Ed25519 signoff and independent verifier key for receipt verification.
-    trust.enroll_key(
-        custodian_id="root-custodian",
-        key_id=reviewer_key_id,
-        role="custodian",
-        public_key=reviewer_public_key,
-        operation_key="enroll-reviewer",
-    )
-    trust.enroll_key(
-        custodian_id="root-custodian",
-        key_id="verifier-1",
-        role="verifier",
-        public_key=ed25519_public_key_from_private(verifier_private_key),
-        operation_key="enroll-verifier-1",
-    )
-    evidence_digest = hashlib.sha256(b"t060-isolation-recovery-deployment-evidence").hexdigest()
-    body = canonical_gate_body(
-        gate_id="T060_ASSISTED_PILOT",
-        subject_id="pilot-haiku-1",
-        artifact_digest=evidence_digest,
-        author_or_challenger_id=owner_key_id,
-        decision="APPROVED",
-        metadata={"observed_model": observed_model},
-    )
-    sig = sign_gate_body(reviewer_private_key, body)
-    signoffs.record_signoff(
-        gate_id="T060_ASSISTED_PILOT",
-        subject_id="pilot-haiku-1",
-        artifact_digest=evidence_digest,
-        signer_key_id=reviewer_key_id,
-        expected_role="custodian",
-        author_or_challenger_id=owner_key_id,
-        decision="APPROVED",
-        signature=sig,
-        metadata={"observed_model": observed_model},
-        operation_key="signoff-t060",
-    )
-    gate = signoffs.evaluate_t060_with_cryptographic_signoff(
-        pilot_id="pilot-haiku-1",
-        inputs_without_reviewer=AssistedGateInputs(
-            owner_account_authorized=True,
-            owner_approved_data_view=True,
-            observed_effective_model=observed_model,
-            required_model_family="haiku",
-            isolation_evidence_passed=True,
-            recovery_drill_passed=True,
-            trust_custody_enrolled=True,
-            deployment_verified=True,
-            reviewer_approved=False,  # Proven strictly via Ed25519 ledger above.
-        ),
-        evidence_digest=evidence_digest,
-        author_id=owner_key_id,
-    )
-
+    trust.install_manifest(json.dumps({"schema": "forgeproof.trust-manifest.v1", "keys": [
+        {"key_id": reviewer_key_id, "role": "custodian", "public_key_hex": reviewer_public_key.hex()},
+        {"key_id": "verifier-1", "role": "verifier",
+         "public_key_hex": ed25519_public_key_from_private(verifier_private_key).hex()}]}).encode())
     journal.mint_incarnation("pilot-boot", reason="t062")
     inc = journal.current_incarnation()
     journal.append(
@@ -191,6 +282,84 @@ def run_assisted_pilot_e2e(
         operation_key="lease-pilot-1",
     )
 
+    img_digest = "b" * 64
+    host = QualifiedWorkerHost(
+        HostProfile(
+            host_id="pilot-host-1",
+            os_name="linux",
+            arch="x86_64",
+            service_identity="forgeproof-worker",
+            image_digest=img_digest,
+            isolation_backend="local-process-isolated",
+            boot_path="/usr/libexec/forgeproof-guest-boot",
+        ),
+        approved_image_digests=frozenset({img_digest}),
+        expected_service_identity="forgeproof-worker",
+        lease_manager=leases,
+        work_root=root / "guests",
+    )
+    supervisor = JobSupervisor(host, leases)
+
+    # Observed (not assumed) T060 evidence: every gate input below comes from a probe that ran in this call.
+    evidence = collect_pilot_gate_evidence(
+        host=host,
+        recovery_dir=root / "recovery_drill",
+        lease_id="lease-pilot-1",
+        incarnation=inc,
+        trust=trust,
+        reviewer_key_id=reviewer_key_id,
+        verifier_key_id="verifier-1",
+        reviewer_private_key=reviewer_private_key,
+        reviewer_public_key=reviewer_public_key,
+        deployment=deployment,
+    )
+    gate_inputs = AssistedGateInputs(
+        owner_account_authorized=owner_account_authorized is True,
+        owner_approved_data_view=owner_approved_data_view is True,
+        observed_effective_model=observed_model,
+        required_model_family="haiku",
+        isolation_evidence_passed=evidence.isolation_passed,
+        recovery_drill_passed=evidence.recovery_passed,
+        trust_custody_enrolled=evidence.trust_enrolled,
+        deployment_verified=evidence.deployment_verified,
+        reviewer_approved=False,  # Proven strictly via the Ed25519 sign-off ledger below.
+    )
+    # The reviewer signs only when the observed evidence admits; otherwise the pilot holds without a signature.
+    preview = evaluate_assisted_gate(replace(gate_inputs, reviewer_approved=True))
+    if preview.status != "ADMITTED_ASSISTED":
+        raise AssistedPilotHeldError(preview.blocking_reasons)
+    evidence_digest = evidence.digest
+    metadata = t060_signoff_metadata(gate_inputs, evidence_digest)
+    body = canonical_gate_body(
+        gate_id="T060_ASSISTED_PILOT",
+        subject_id="pilot-haiku-1",
+        artifact_digest=evidence_digest,
+        author_or_challenger_id=owner_key_id,
+        decision="APPROVED",
+        metadata=metadata,
+    )
+    sig = sign_gate_body(reviewer_private_key, body)
+    signoffs.record_signoff(
+        gate_id="T060_ASSISTED_PILOT",
+        subject_id="pilot-haiku-1",
+        artifact_digest=evidence_digest,
+        signer_key_id=reviewer_key_id,
+        expected_role="custodian",
+        author_or_challenger_id=owner_key_id,
+        decision="APPROVED",
+        signature=sig,
+        metadata=metadata,
+        operation_key="signoff-t060",
+    )
+    gate = signoffs.evaluate_t060_with_cryptographic_signoff(
+        pilot_id="pilot-haiku-1",
+        inputs_without_reviewer=gate_inputs,
+        evidence_digest=evidence_digest,
+        author_id=owner_key_id,
+    )
+    if gate.status != "ADMITTED_ASSISTED":
+        raise AssistedPilotHeldError(gate.blocking_reasons)
+
     # Create a real pinned local Git base commit and unified diff patch for exact Git application.
     repo_dir = root / "pinned_repo"
     repo_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -219,7 +388,7 @@ def run_assisted_pilot_e2e(
         b"-    return x\n"
         b"+    return x + 1\n"
     )
-    importer = AssistedImportController(journal, proj, blobs)
+    importer = AssistedImportController(journal, proj, blobs, signoffs)
     imported = importer.import_patch(
         gate=gate,
         task=task,
@@ -297,23 +466,6 @@ def run_assisted_pilot_e2e(
             detail = "external subprocess behavioral check passed" if ok else f"behavioral failure: {res.stderr.strip()}"
             return ok, detail
 
-    img_digest = "b" * 64
-    host = QualifiedWorkerHost(
-        HostProfile(
-            host_id="pilot-host-1",
-            os_name="linux",
-            arch="x86_64",
-            service_identity="forgeproof-worker",
-            image_digest=img_digest,
-            isolation_backend="local-process-isolated",
-            boot_path="/usr/libexec/forgeproof-guest-boot",
-        ),
-        approved_image_digests=frozenset({img_digest}),
-        expected_service_identity="forgeproof-worker",
-        lease_manager=leases,
-        work_root=root / "guests",
-    )
-    supervisor = JobSupervisor(host, leases)
     build_res = run_isolated_build(
         supervisor=supervisor,
         blob_store=blobs,
@@ -353,14 +505,17 @@ def run_assisted_pilot_e2e(
         "outcome": v_rcpt.observation.outcome,
         "driver_id": "successor-external-subprocess-driver",
     }
-    pilot_receipt = WitnessedReceipt(
-        receipt_id=f"rcpt-{task}-successor",
-        signer_key_id="verifier-1",
-        body=receipt_body,
-        signature=ed25519_sign(
-            verifier_private_key,
-            b"forgeproof.receipt.v1\x00" + canonical_json(receipt_body),
+    pilot_receipt = trust.witness_receipt(
+        WitnessedReceipt(
+            receipt_id=f"rcpt-{task}-successor",
+            signer_key_id="verifier-1",
+            body=receipt_body,
+            signature=ed25519_sign(
+                verifier_private_key,
+                b"forgeproof.receipt.v1\x00" + canonical_json(receipt_body),
+            ),
         ),
+        operation_key=f"witness-rcpt-{task}-successor",
     )
 
     packet_blob = blobs.seal(
@@ -470,7 +625,12 @@ def run_managed_dual_route_integration(
             if isinstance(usage.get("total_tokens"), int):
                 return int(usage["total_tokens"]), "MEASURED"
             if isinstance(usage.get("input_tokens"), int) and isinstance(usage.get("output_tokens"), int):
-                return int(usage["input_tokens"]) + int(usage["output_tokens"]), "MEASURED"
+                # Anthropic bills cache creation/read tokens on top of input/output; omitting them would undercount.
+                cache = sum(
+                    int(usage[k]) for k in ("cache_creation_input_tokens", "cache_read_input_tokens")
+                    if isinstance(usage.get(k), int)
+                )
+                return int(usage["input_tokens"]) + int(usage["output_tokens"]) + cache, "MEASURED"
             if isinstance(usage.get("prompt_tokens"), int) and isinstance(usage.get("completion_tokens"), int):
                 return int(usage["prompt_tokens"]) + int(usage["completion_tokens"]), "MEASURED"
         return None, "UNKNOWN"

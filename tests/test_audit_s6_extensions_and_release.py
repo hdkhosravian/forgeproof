@@ -9,6 +9,7 @@ import time
 import unittest
 from pathlib import Path
 
+from authority_support import publish_covered
 from forgeproof.authority.crypto import ed25519_generate_keypair, ed25519_sign, ed25519_verify
 from forgeproof.authority.evidence import EvidenceLedger
 from forgeproof.authority.journal import AuthorityJournal
@@ -44,6 +45,7 @@ from forgeproof.ops.release_matrix import (
     combination_at_key,
 )
 from forgeproof.ops.retention import RetentionPolicyController
+from prereq_evidence import prereqs
 from forgeproof.registry.rules import MandatoryRule, RuleObligationError, RuleObligationRegistry
 from forgeproof.storage.blobs import BlobStore
 from forgeproof.storage.gc import PinAndErasureManager
@@ -114,6 +116,7 @@ class AuditSection6ExtensionsAndReleaseTests(unittest.TestCase):
             release_id="rel-dual-os",
             combinations=(c_linux, c_macos),
             alarms=(OperationalAlarm("stall_p95_ms", 5000.0, "ms", "page"),),
+            prerequisite_evidence=prereqs("rel-dual-os"),
         )
 
         # Flat unscoped AT results are ambiguous across multiple combinations -> HOLD!
@@ -172,7 +175,7 @@ class AuditSection6ExtensionsAndReleaseTests(unittest.TestCase):
         self.assertEqual(len(compute_t106_matrix_digest(matrix, scoped_pass, {"stall_p95_ms": 100.0})), 64)
 
     def test_6_2_a4_formal_proof_blob_checker_receipt_subject_binding_and_hook_timeout(self) -> None:
-        trust = TrustCustodian(self.journal, self.proj, verify_fn=ed25519_verify)
+        trust = TrustCustodian(self.journal, self.proj, verify_fn=ed25519_verify, require_authenticated_custodian=False)
         v_priv, v_pub = ed25519_generate_keypair()
         o_priv, o_pub = ed25519_generate_keypair()
         trust.enroll_key(custodian_id="cust-1", key_id="inc-v1", role="verifier", public_key=v_pub, operation_key="en-v")
@@ -447,7 +450,7 @@ class AuditSection6ExtensionsAndReleaseTests(unittest.TestCase):
         audit_blob = self.blobs.seal(self.blobs.stage(b"audit-bytes"))
         erased_bytes = b"erased-bytes"
         erased_blob = self.blobs.seal(self.blobs.stage(erased_bytes))
-        mailbox.publish(
+        publish_covered(mailbox, 
             task="t-exp-64", packet_id="pkt-64", recipient="alice", manifest_blob=pkt_blob, subject=_sha("s64"),
             expected_trust_revision=self.proj.trust_revision(), expected_contract_version=1, expected_plan_version=1,
             expected_evidence_revision=0, epoch_id="ep-64", incarnation=inc, lease_id="l-64",
@@ -483,7 +486,7 @@ class AuditSection6ExtensionsAndReleaseTests(unittest.TestCase):
             lease_id="l-t", task="t-exp-trans", epoch_id="ep-t", workload="w", incarnation=inc, generation=1,
             request_deadline_s=400, lease_deadline_s=400, operation_key="lease-t",
         )
-        mailbox.publish(
+        publish_covered(mailbox, 
             task="t-exp-trans", packet_id="pkt-t", recipient="alice", manifest_blob=pkt_blob, subject=_sha("st"),
             expected_trust_revision=self.proj.trust_revision(), expected_contract_version=1, expected_plan_version=1,
             expected_evidence_revision=0, epoch_id="ep-t", incarnation=inc, lease_id="l-t",

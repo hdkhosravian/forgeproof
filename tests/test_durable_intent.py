@@ -7,12 +7,21 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class RealTemp(tempfile.TemporaryDirectory):
+    """Temporary directory returned by realpath: the plugin rejects symlinked state paths (macOS /var)."""
+
+    def __enter__(self):
+        return os.path.realpath(super().__enter__())
+
+
 MODULE = (ROOT / 'plugin/forgeproof/intent.mjs').as_uri()
 
 
 class DurableIntentTest(unittest.TestCase):
     def test_persist_recover_finish_and_reject_replacement(self):
-        with tempfile.TemporaryDirectory() as root:
+        with RealTemp() as root:
             script = '''
 const { persistPending, readPending, finishPending } = await import(process.argv[1]);
 const dir = process.argv[2];
@@ -37,7 +46,7 @@ process.stdout.write(JSON.stringify(first));
             self.assertEqual(completed[0].stat().st_mode & 0o777, 0o600)
 
     def test_oversized_request_is_denied_without_pending_record(self):
-        with tempfile.TemporaryDirectory() as root:
+        with RealTemp() as root:
             script = """
 const { persistPending } = await import(process.argv[1]);
 try { await persistPending(process.argv[2], 's', 'x'.repeat(70000)); process.exit(2); } catch { process.exit(0); }
@@ -46,7 +55,7 @@ try { await persistPending(process.argv[2], 's', 'x'.repeat(70000)); process.exi
             self.assertEqual(list(Path(root).iterdir()), [])
 
     def test_insecure_directory_is_denied_without_a_record(self):
-        with tempfile.TemporaryDirectory() as root:
+        with RealTemp() as root:
             os.chmod(root, 0o755)
             script = '''
 const { persistPending } = await import(process.argv[1]);
@@ -59,7 +68,7 @@ try { await persistPending(process.argv[2], "s", "x"); process.exit(2); } catch 
                 os.chmod(root, 0o700)
 
     def test_session_mapping_and_action_replay_are_separate(self):
-        with tempfile.TemporaryDirectory() as root:
+        with RealTemp() as root:
             script = '''
 const m = await import(process.argv[1]);
 const root = process.argv[2];
@@ -81,7 +90,7 @@ try { await m.lookupSession(root, "foreign"); process.exit(6); } catch { }
             self.assertEqual(len(list(Path(root).glob('action-done-*.json'))), 1)
 
     def test_rejects_malformed_uuid_and_oversized_session(self):
-        with tempfile.TemporaryDirectory() as root:
+        with RealTemp() as root:
             bad_pending = Path(root) / 'pending.json'
             bad_pending.write_text(json.dumps({
                 'intent': '-' * 36, 'session': 's',

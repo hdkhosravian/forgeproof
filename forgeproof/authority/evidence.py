@@ -2,10 +2,23 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from forgeproof.core.canonical import canonical_json
 from .journal import AuthorityJournal
-from .projection import AuthorityProjection
+from .projection import TERMINAL_DISPOSITIONS, AuthorityProjection
+
+if TYPE_CHECKING:
+    from .trust import TrustCustodian
+
+
+def intake_signing_bytes(*, task: str, diagnostic_id: str, subject: str, criterion: str, kind: str,
+                         payload_digest: str, signer: str) -> bytes:
+    """Domain-separated bytes an authorized verifier signs to ingest one observation."""
+    return b"forgeproof.intake.v1\x00" + canonical_json({
+        "task": task, "diagnostic_id": diagnostic_id, "subject": subject, "criterion": criterion,
+        "kind": kind, "payload_digest": payload_digest, "signer": signer,
+    })
 
 VALID_KINDS = frozenset({"contradiction", "irrelevant", "new_requirement"})
 VALID_DISPOSITIONS = frozenset(
@@ -29,6 +42,7 @@ class EvidenceFrontier:
     open_contradictions: tuple[str, ...]
     confirmed_contradictions: tuple[str, ...]
     plan_version: int
+    pending_requirements: tuple[str, ...] = ()  # task-wide: an unapproved new requirement may change the plan
 
     @property
     def has_untriaged(self) -> bool:
@@ -36,15 +50,28 @@ class EvidenceFrontier:
 
     @property
     def blocks_subject(self) -> bool:
-        return self.has_untriaged or bool(self.open_contradictions) or bool(self.confirmed_contradictions)
+        return (
+            self.has_untriaged
+            or bool(self.open_contradictions)
+            or bool(self.confirmed_contradictions)
+            or bool(self.pending_requirements)
+        )
 
 
 class EvidenceLedger:
     """Commits durable evidence intake and triage dispositions to the authority journal."""
 
-    def __init__(self, journal: AuthorityJournal, projection: AuthorityProjection):
+    def __init__(
+        self,
+        journal: AuthorityJournal,
+        projection: AuthorityProjection,
+        *,
+        trust: "TrustCustodian | None" = None,
+    ):
+        """With ``trust``, intake requires a signature from a currently valid enrolled verifier key."""
         self.journal = journal
         self.projection = projection
+        self.trust = trust
 
     def intake(
         self,
@@ -57,6 +84,7 @@ class EvidenceLedger:
         payload_digest: str,
         signer: str,
         operation_key: str,
+        signature: bytes | None = None,
     ) -> int:
         """Persist evidence intake to the authority journal BEFORE acknowledgement."""
         if kind not in VALID_KINDS:
@@ -64,6 +92,21 @@ class EvidenceLedger:
         if any(type(v) is not str or not v for v in (task, diagnostic_id, subject, criterion, payload_digest, signer, operation_key)):
             raise ValueError("invalid evidence intake arguments")
         with self.journal.sequenced():
+            self.projection.replay()
+            prior = self.projection.conn.execute(
+                """SELECT subject, criterion, kind, payload_digest, signer, intake_rev
+                   FROM auth_diagnostics WHERE task=? AND diagnostic_id=?""",
+                (task, diagnostic_id),
+            ).fetchone()
+            if prior is not None:
+                if tuple(prior[:5]) != (subject, criterion, kind, payload_digest, signer):
+                    raise ValueError(f"diagnostic_id '{diagnostic_id}' reused with different content")
+                return int(prior[5])
+            if self.trust is not None:
+                self._require_authorized_signer(
+                    signer, signature, intake_signing_bytes(
+                        task=task, diagnostic_id=diagnostic_id, subject=subject, criterion=criterion,
+                        kind=kind, payload_digest=payload_digest, signer=signer))
             entry = self.journal.append(
                 "EVIDENCE_INTAKE",
                 task,
@@ -75,6 +118,7 @@ class EvidenceLedger:
                     "kind": kind,
                     "payload_digest": payload_digest,
                     "signer": signer,
+                    **({"signature_hex": signature.hex()} if signature else {}),
                 },
                 payload_digests=(payload_digest,),
             )
@@ -83,6 +127,19 @@ class EvidenceLedger:
                 "SELECT revision FROM auth_evidence_state WHERE task=?", (task,)
             ).fetchone()
             return int(row[0]) if row else entry.sequence
+
+    def _require_authorized_signer(self, signer: str, signature: bytes | None, message: bytes) -> None:
+        from .trust import TrustCustodyError
+
+        key = self.trust.get_key(signer)
+        if key is None or key.role != "verifier" or key.revoked_seq is not None:
+            raise TrustCustodyError(f"signer '{signer}' is not a currently valid enrolled verifier")
+        if type(signature) is not bytes or not signature:
+            raise TrustCustodyError("signed evidence intake required")
+        try:
+            self.trust.verify_fn(key.public_key, signature, message)
+        except Exception as exc:
+            raise TrustCustodyError(f"evidence intake signature invalid: {exc}") from exc
 
     def triage(
         self,
@@ -109,6 +166,14 @@ class EvidenceLedger:
             if row is None:
                 raise LookupError(f"unknown diagnostic '{diagnostic_id}'")
             subject = row[0]
+            current = self.projection.conn.execute(
+                "SELECT disposition FROM auth_diagnostics WHERE task=? AND diagnostic_id=?",
+                (task, diagnostic_id),
+            ).fetchone()[0]
+            if current in TERMINAL_DISPOSITIONS:
+                if current != disposition:
+                    raise ValueError(f"diagnostic '{diagnostic_id}' is already {current}; it cannot be re-dispositioned")
+                return self.frontier(task, subject)
 
             body: dict[str, Any] = {
                 "diagnostic_id": diagnostic_id,
@@ -163,6 +228,12 @@ class EvidenceLedger:
             did for did, disp in rows if disp in ("PENDING_TRIAGE", "CONTRADICTION_PENDING")
         )
         conf_c = tuple(did for did, disp in rows if disp == "CONTRADICTION_CONFIRMED")
+        pending_req = tuple(
+            r[0] for r in self.projection.conn.execute(
+                "SELECT diagnostic_id FROM auth_diagnostics WHERE task=? AND disposition='NEW_REQUIREMENT_PENDING' ORDER BY intake_rev",
+                (task,),
+            )
+        )
         contract = self.projection.get_contract(task)
         plan_ver = int(contract["plan_version"]) if contract else 1
         return EvidenceFrontier(
@@ -172,4 +243,5 @@ class EvidenceLedger:
             open_contradictions=open_c,
             confirmed_contradictions=conf_c,
             plan_version=plan_ver,
+            pending_requirements=pending_req,
         )

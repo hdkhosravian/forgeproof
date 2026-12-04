@@ -46,18 +46,21 @@ class SettlementManager:
             raise ValueError("APPLIED settlement requires observed provider_id")
         if type(effect_key) is not str or not effect_key or type(task) is not str or not task:
             raise ValueError("effect_key and task are required")
+        # Proven ABSENT releases reserved capacity, so only a caller that names the live fence may do it.
+        if settlement == "ABSENT" and (type(live_incarnation) is not int or isinstance(live_incarnation, bool)):
+            raise FenceViolationError("ABSENT settlement releases capacity and requires the live incarnation fence")
 
         with self.journal.sequenced():
             self.projection.replay()
             if live_incarnation is not None:
                 self.projection.validate_fence(incarnation=live_incarnation, task=task)
             row = self.projection.conn.execute(
-                "SELECT task, epoch_id, incarnation, state FROM auth_reservations WHERE operation_key=?",
+                "SELECT task, epoch_id, incarnation, state, provider_id FROM auth_reservations WHERE operation_key=?",
                 (effect_key,),
             ).fetchone()
             if row is None:
                 raise ValueError(f"cannot settle unknown effect_key '{effect_key}'")
-            bound_task, bound_epoch_id, bound_incarnation, current_state = row
+            bound_task, bound_epoch_id, bound_incarnation, current_state, current_provider_id = row
             if bound_task != task:
                 raise FenceViolationError(
                     f"effect_key '{effect_key}' belongs to task '{bound_task}', not '{task}'"
@@ -73,6 +76,11 @@ class SettlementManager:
             if current_state in ("APPLIED", "ABSENT") and settlement != current_state:
                 raise ValueError(
                     f"cannot reverse terminal settlement '{current_state}' to '{settlement}' for '{effect_key}'"
+                )
+
+            if current_state == "APPLIED" and current_provider_id and provider_id != current_provider_id:
+                raise ValueError(
+                    f"effect '{effect_key}' is already APPLIED under a different provider id"
                 )
 
             op_key = operation_key or f"settle:{effect_key}:{settlement}"
@@ -107,8 +115,27 @@ class SettlementManager:
         supports_lookup: bool,
         lookup_fn: Callable[[str], tuple[str, str]] | None = None,
         provider_idempotency_active: bool = False,
+        live_incarnation: int | None = None,
     ) -> SettlementRecord:
-        """Query provider for a lost ACK when supported; hold UNKNOWN_EFFECT when inconclusive."""
+        """Query provider for a lost ACK when supported; hold UNKNOWN_EFFECT when inconclusive.
+
+        A proven-absent answer only releases capacity when the caller names the live fence; without it the effect stays held.
+        """
+        self.projection.replay()
+        prior = self.projection.conn.execute(
+            "SELECT state, provider_id FROM auth_reservations WHERE operation_key=? AND task=?",
+            (effect_key, task),
+        ).fetchone()
+        if prior is not None and prior[0] in ("APPLIED", "ABSENT"):
+            # Terminal proof already journaled: a repeated reconcile must not query the provider or downgrade it.
+            return SettlementRecord(
+                effect_key=effect_key,
+                settlement=prior[0],
+                provider_id=prior[1],
+                capacity_released=(prior[0] == "ABSENT"),
+                retry_permitted=(prior[0] == "ABSENT"),
+                reason="already_settled",
+            )
         if supports_lookup and lookup_fn is not None:
             try:
                 status, provider_id = lookup_fn(effect_key)
@@ -119,6 +146,14 @@ class SettlementManager:
                     settlement="UNKNOWN_EFFECT",
                     reason=f"lookup failed: {exc}",
                 )
+            if status == "APPLIED" and not provider_id:
+                # An APPLIED answer without an observed provider id is not proof; hold instead of failing mid-reconcile.
+                return self.settle(
+                    effect_key=effect_key,
+                    task=task,
+                    settlement="UNKNOWN_EFFECT",
+                    reason="lookup reported APPLIED without provider_id",
+                )
             if status == "APPLIED":
                 return self.settle(
                     effect_key=effect_key,
@@ -127,6 +162,13 @@ class SettlementManager:
                     provider_id=provider_id,
                     reason="reconciled_applied",
                 )
+            if status == "ABSENT" and live_incarnation is None:
+                return self.settle(
+                    effect_key=effect_key,
+                    task=task,
+                    settlement="UNKNOWN_EFFECT",
+                    reason="lookup reported ABSENT but no live fence was supplied",
+                )
             if status == "ABSENT":
                 return self.settle(
                     effect_key=effect_key,
@@ -134,6 +176,7 @@ class SettlementManager:
                     settlement="ABSENT",
                     provider_id="",
                     reason="reconciled_absent",
+                    live_incarnation=live_incarnation,
                 )
         rec = self.settle(
             effect_key=effect_key,

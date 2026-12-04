@@ -2,10 +2,16 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
-from forgeproof.authority.assisted_gate import AssistedGateDecision, AssistedGateInputs, evaluate_assisted_gate
+from forgeproof.authority.assisted_gate import (
+    AssistedGateDecision,
+    AssistedGateInputs,
+    evaluate_assisted_gate,
+    gate_inputs_dict,
+    gate_inputs_digest,
+)
 from forgeproof.authority.crypto import ed25519_sign
 from forgeproof.authority.journal import AuthorityJournal
 from forgeproof.authority.trust import TrustCustodian, TrustCustodyError, WitnessedReceipt
@@ -140,6 +146,13 @@ def compute_t106_matrix_digest(
                 "combinations": combos_payload,
                 "alarms": alarms_payload,
                 "excluded_modes": sorted(matrix.excluded_modes),
+                "prerequisite_evidence": sorted(
+                    [
+                        {"task_id": e.task_id, "kind": e.kind, "release_id": e.release_id, "digest": e.digest, "outcome": e.outcome}
+                        for e in matrix.prerequisite_evidence
+                    ],
+                    key=lambda d: (d["task_id"], d["digest"]),
+                ),
                 "observed_at_results": dict(sorted(canonical_at.items())),
                 "observed_metrics": canonical_metrics,
             }
@@ -314,14 +327,22 @@ class GateSignoffLedger:
     ) -> AssistedGateDecision:
         """Bind T060 assisted gate directly to an independently verified Ed25519 reviewer sign-off."""
         try:
-            self.verify_recorded_approval(
+            approval = self.verify_recorded_approval(
                 gate_id="T060_ASSISTED_PILOT",
                 subject_id=pilot_id,
                 expected_artifact_digest=evidence_digest,
                 expected_role="custodian",
                 author_or_challenger_id=author_id,
             )
-            reviewer_ok = True
+            # The reviewer must have signed these exact inputs and this evidence digest; a sign-off without the
+            # binding metadata (or over different inputs/model) never admits.
+            meta = approval.payload.get("metadata") or {}
+            current = gate_inputs_dict(inputs_without_reviewer)
+            reviewer_ok = (
+                meta.get("observed_model") == inputs_without_reviewer.observed_effective_model
+                and meta.get("gate_inputs") == current
+                and meta.get("gate_inputs_digest") == gate_inputs_digest(current, evidence_digest)
+            )
         except GateSignoffError:
             reviewer_ok = False
         effective = AssistedGateInputs(
@@ -335,7 +356,46 @@ class GateSignoffLedger:
             deployment_verified=inputs_without_reviewer.deployment_verified,
             reviewer_approved=reviewer_ok,
         )
-        return evaluate_assisted_gate(effective)
+        decision = evaluate_assisted_gate(effective)
+        return replace(
+            decision,
+            pilot_id=pilot_id,
+            evidence_digest=evidence_digest,
+            author_id=author_id,
+            inputs_digest=gate_inputs_digest(gate_inputs_dict(inputs_without_reviewer), evidence_digest),
+        )
+
+    def verify_t060_decision(self, decision: AssistedGateDecision) -> None:
+        """Re-derive an admitted decision from the journaled Ed25519 sign-off; raise GateSignoffError otherwise.
+
+        The decision object is unsigned and forgeable, so nothing in it is trusted except the handles used to find
+        the sign-off. Admission is recomputed from the signed inputs and must match the decision's model and digest.
+        """
+        if decision.status != "ADMITTED_ASSISTED" or decision.blocking_reasons:
+            raise GateSignoffError("assisted gate decision is not an admission")
+        if not (decision.pilot_id and decision.evidence_digest and decision.author_id and decision.inputs_digest):
+            raise GateSignoffError("assisted gate decision carries no sign-off binding (unsigned or forged)")
+        approval = self.verify_recorded_approval(
+            gate_id="T060_ASSISTED_PILOT",
+            subject_id=decision.pilot_id,
+            expected_artifact_digest=decision.evidence_digest,
+            expected_role="custodian",
+            author_or_challenger_id=decision.author_id,
+        )
+        meta = approval.payload.get("metadata") or {}
+        signed = meta.get("gate_inputs")
+        if (
+            not isinstance(signed, dict)
+            or meta.get("gate_inputs_digest") != decision.inputs_digest
+            or gate_inputs_digest(signed, decision.evidence_digest) != decision.inputs_digest
+        ):
+            raise GateSignoffError("sign-off is not bound to the decision's gate inputs")
+        try:
+            rederived = evaluate_assisted_gate(AssistedGateInputs(**signed, reviewer_approved=True))
+        except TypeError as exc:
+            raise GateSignoffError("signed gate inputs are malformed") from exc
+        if rederived.status != "ADMITTED_ASSISTED" or rederived.observed_model != decision.observed_model:
+            raise GateSignoffError("signed gate inputs do not admit the claimed decision")
 
     def verify_t106_release_matrix_signoff(
         self,

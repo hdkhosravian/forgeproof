@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Callable, Sequence
 
 from .evidence import EvidenceLedger
-from .journal import AuthorityJournal
+from .journal import AuthorityFrozenError, AuthorityJournal
 from .leases import LeaseExpiredError, LeaseManager
 from .projection import AuthorityProjection, FenceViolationError, RevokedAuthorityError
 from .trust import TrustCustodian, TrustCustodyError, WitnessedReceipt
@@ -35,7 +35,9 @@ class JournaledMailbox:
         trust: TrustCustodian | None = None,
         target_observer: Callable[[str, str], str] | None = None,
         require_verified_evidence: bool = False,
+        inventory=None,
     ):
+        self.inventory = inventory  # optional StorageInventory: missing payloads freeze their dependents
         self.journal = journal
         self.projection = projection
         self.leases = leases
@@ -55,6 +57,7 @@ class JournaledMailbox:
         build_record_digest: str | None,
     ) -> tuple[bool, str]:
         if self.trust is None:
+            # Coverage is authority-derived: without a custodian nothing can attest it, so publication fails closed.
             return False, "trust custodian unavailable for receipt verification"
         if not receipts:
             return False, "verified receipts required for publication"
@@ -70,13 +73,14 @@ class JournaledMailbox:
                     receipt,
                     expected_role="verifier",
                     require_current_unrevoked=True,
+                    require_witnessed=True,
                 )
             except TrustCustodyError as exc:
                 return False, f"receipt rejected: {exc}"
             body = receipt.body
             if body.get("subject") != subject:
                 return False, "receipt subject mismatch"
-            if "task" in body and body.get("task") != task:
+            if body.get("task") != task:
                 return False, "receipt task mismatch"
             if build_record_digest is not None and body.get("build_digest") != build_record_digest:
                 return False, "receipt build digest mismatch"
@@ -121,6 +125,11 @@ class JournaledMailbox:
             raise ValueError("invalid mailbox publish arguments")
         with self._publish_lock, self.journal.sequenced():
             self.projection.replay()
+            if self.inventory is not None:
+                try:
+                    self.inventory.require_unfrozen(task)
+                except AuthorityFrozenError as exc:
+                    return PublishOutcome("HOLD_FROZEN", reason=str(exc))
             # Idempotent check on already published packet.
             existing = self.projection.conn.execute(
                 """SELECT packet_id, published_seq, notification_key, recipient, manifest_blob, subject
@@ -190,25 +199,24 @@ class JournaledMailbox:
                 return PublishOutcome("HOLD_EVIDENCE_FRONTIER", reason="untriaged evidence open")
             if frontier.open_contradictions or frontier.confirmed_contradictions:
                 return PublishOutcome("HOLD_CONTRADICTION", reason="contradiction blocks subject")
+            if frontier.pending_requirements:
+                return PublishOutcome("HOLD_EVIDENCE_FRONTIER", reason="new requirement awaiting approval")
 
-            # Derive coverage independently whenever trust/receipts/strict mode are configured.
-            if self.require_verified_evidence or self.trust is not None or receipts is not None:
-                criteria_list = (
-                    list(required_criteria)
-                    if required_criteria is not None
-                    else (list(contract["criteria"]) if isinstance(contract["criteria"], list) else [])
-                )
-                covered_ok, cov_reason = self._verify_receipt_coverage(
-                    task=task,
-                    subject=subject,
-                    required_criteria=criteria_list,
-                    receipts=receipts,
-                    build_record_digest=build_record_digest,
-                )
-                if not covered_ok:
-                    return PublishOutcome("HOLD_COVERAGE", reason=cov_reason)
-            elif verdict_covered is False:
+            # Coverage is always derived from independently witnessed receipts against the contract's criteria;
+            # the caller can add criteria but never remove them, and `verdict_covered=True` carries no weight.
+            contract_criteria = list(contract["criteria"]) if isinstance(contract["criteria"], list) else []
+            criteria_list = list(dict.fromkeys(contract_criteria + list(required_criteria or ())))
+            if verdict_covered is False:
                 return PublishOutcome("HOLD_COVERAGE", reason="mandatory criteria uncovered")
+            covered_ok, cov_reason = self._verify_receipt_coverage(
+                task=task,
+                subject=subject,
+                required_criteria=criteria_list,
+                receipts=receipts,
+                build_record_digest=build_record_digest,
+            )
+            if not covered_ok:
+                return PublishOutcome("HOLD_COVERAGE", reason=cov_reason)
 
             # Observe target via trusted observer when configured (ignoring caller-supplied target_status).
             if self.target_observer is not None:
@@ -246,6 +254,7 @@ class JournaledMailbox:
                     "contract_version": expected_contract_version,
                     "plan_version": expected_plan_version,
                     "evidence_revision": expected_evidence_revision,
+                    "receipt_signers": sorted({r.signer_key_id for r in receipts or ()}),
                 },
                 fence=f"inc:{incarnation}",
                 payload_digests=(manifest_blob,),
@@ -271,28 +280,66 @@ class JournaledMailbox:
         if any(type(v) is not str or not v for v in (task, packet_id, reason, operation_key)):
             raise ValueError("invalid withdrawal arguments")
         with self._publish_lock, self.journal.sequenced():
-            self.projection.replay()
-            row = self.projection.conn.execute(
-                "SELECT packet_id, withdrawn FROM auth_mailbox_packets WHERE task=?",
-                (task,),
-            ).fetchone()
-            if row is None or row[0] != packet_id:
-                raise LookupError("packet not found")
-            if row[1] == 1:
-                # Already withdrawn: idempotent no-op returning last withdrawal seq.
-                entries = [
-                    e
-                    for e in self.journal.read_entries()
-                    if e.event_type == "MAILBOX_WITHDRAWN"
-                    and e.entity == task
-                    and e.body.get("packet_id") == packet_id
-                ]
-                return entries[0].sequence
-            entry = self.journal.append(
-                "MAILBOX_WITHDRAWN",
-                task,
-                operation_key,
-                {"packet_id": packet_id, "reason": reason},
+            return self._withdraw_locked(task, packet_id, reason, operation_key)
+
+    def _withdraw_locked(self, task: str, packet_id: str, reason: str, operation_key: str) -> int:
+        self.projection.replay()
+        row = self.projection.conn.execute(
+            "SELECT packet_id, withdrawn FROM auth_mailbox_packets WHERE task=?",
+            (task,),
+        ).fetchone()
+        if row is None or row[0] != packet_id:
+            raise LookupError("packet not found")
+        if row[1] == 1:
+            # Already withdrawn: idempotent no-op returning the single withdrawal's sequence.
+            return next(
+                e.sequence
+                for e in self.journal.read_entries()
+                if e.event_type == "MAILBOX_WITHDRAWN" and e.entity == task and e.body.get("packet_id") == packet_id
             )
+        entry = self.journal.append(
+            "MAILBOX_WITHDRAWN",
+            task,
+            operation_key,
+            {"packet_id": packet_id, "reason": reason},
+        )
+        self.projection.replay()
+        return entry.sequence
+
+    def reconcile_withdrawals(self, *, reason: str = "authority revoked") -> tuple[str, ...]:
+        """Withdraw each published packet whose release, task or recipient is revoked, once per packet."""
+        with self._publish_lock, self.journal.sequenced():
             self.projection.replay()
-            return entry.sequence
+            rows = self.projection.conn.execute(
+                """SELECT p.task, p.packet_id, p.recipient, c.release
+                   FROM auth_mailbox_packets p LEFT JOIN auth_contracts c ON c.task = p.task
+                   WHERE p.withdrawn = 0 ORDER BY p.published_seq"""
+            ).fetchall()
+            done = []
+            for task, packet_id, recipient, release in rows:
+                if (
+                    self.projection.is_revoked("task", task)
+                    or self.projection.is_revoked("principal", recipient)
+                    or (release is not None and self.projection.is_revoked("release", release))
+                ):
+                    self._withdraw_locked(task, packet_id, reason, f"withdraw:revoked:{packet_id}")
+                    done.append(packet_id)
+            return tuple(done)
+
+    def revoke_authority(
+        self, *, scope_type: str, target_id: str, reason: str, operation_key: str
+    ) -> tuple[int, tuple[str, ...]]:
+        """Journal a revocation, then withdraw every affected published packet exactly once."""
+        if scope_type not in ("release", "principal", "task") or any(
+            type(v) is not str or not v for v in (target_id, reason, operation_key)
+        ):
+            raise ValueError("invalid revocation arguments")
+        with self._publish_lock, self.journal.sequenced():
+            entry = self.journal.append(
+                "AUTHORITY_REVOKED",
+                target_id,
+                operation_key,
+                {"scope_type": scope_type, "target_id": target_id, "reason": reason},
+            )
+        # A crash after the revocation is recovered by replaying this call or reconcile_withdrawals().
+        return entry.sequence, self.reconcile_withdrawals(reason=reason)

@@ -54,9 +54,18 @@ class ToolActionRequest:
 class ScopedToolDispatcher:
     """Rechecks audience, workload, route, task, continuation, data grant, and live fence on every action."""
 
-    def __init__(self, projection: AuthorityProjection, leases: LeaseManager):
+    def __init__(
+        self,
+        projection: AuthorityProjection,
+        leases: LeaseManager,
+        *,
+        live_sources_fn: Callable[[], frozenset[str]] | None = None,
+    ):
         self.projection = projection
         self.leases = leases
+        # Optional live ACL source: the grant's own set is only a snapshot, so a mid-session revocation (AT-F15)
+        # must be able to narrow it at every action. It can only narrow, never widen.
+        self.live_sources_fn = live_sources_fn
         self.dispatch_count = 0
 
     def execute_action(
@@ -93,6 +102,9 @@ class ScopedToolDispatcher:
                 release=grant.release,
                 task=grant.task,
             )
+            epoch = self.projection.get_epoch(grant.epoch_id)
+            if epoch is None or epoch["release"] != grant.release:
+                raise ActionPolicyDeniedError("grant release does not match the epoch release")
         except ActionPolicyDeniedError:
             raise
         except Exception as exc:
@@ -100,6 +112,9 @@ class ScopedToolDispatcher:
 
         # Validate data scope & optional opaque continuation scope.
         try:
+            live_sources = grant.live_active_sources
+            if self.live_sources_fn is not None:
+                live_sources = live_sources & frozenset(self.live_sources_fn())
             check_transfer(
                 request.data_label,
                 target_classification=grant.target_classification,
@@ -107,7 +122,7 @@ class ScopedToolDispatcher:
                 target_reader=grant.target_reader,
                 target_purpose=grant.target_purpose,
                 target_destination=grant.target_destination,
-                live_active_sources=grant.live_active_sources,
+                live_active_sources=live_sources,
             )
             if request.continuation is not None:
                 verify_continuation_reuse(
@@ -122,7 +137,7 @@ class ScopedToolDispatcher:
                     target_reader=grant.target_reader,
                     target_purpose=grant.target_purpose,
                     target_classification=grant.target_classification,
-                    live_active_sources=grant.live_active_sources,
+                    live_active_sources=live_sources,
                 )
         except Exception as exc:
             raise ActionPolicyDeniedError(f"data or continuation grant failed: {exc}") from exc

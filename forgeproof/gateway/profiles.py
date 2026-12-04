@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -46,6 +47,9 @@ class QualificationReport:
     disabled_operations: tuple[str, ...]
     evidence_digest: str
     qualified: bool
+    settlement_disposition: str = ""
+    quotas: tuple[tuple[str, str], ...] = ()
+    errors: tuple[str, ...] = ()
 
 
 class ProfileBroker:
@@ -67,6 +71,12 @@ class ProfileBroker:
             raise RouteAuthorizationError("unknown effective model denied")
         if not broker_credential_ref:
             raise RouteAuthorizationError("broker credential reference required")
+        # One credential reference per route: sharing an auth_ref would let two deployments spend each other's credential.
+        for other_id, other in self._profiles.items():
+            if other_id != profile.profile_id and other.auth_ref == profile.auth_ref:
+                raise RouteAuthorizationError(
+                    f"auth_ref '{profile.auth_ref}' is already bound to profile '{other_id}'"
+                )
         self._profiles[profile.profile_id] = profile
         self._credentials[profile.auth_ref] = broker_credential_ref
 
@@ -116,36 +126,63 @@ def qualify_managed_solver(
     *,
     profile: RouteProfile,
     probe_fn: Callable[[str], dict[str, Any]],
+    extra_disabled: tuple[str, ...] = (),
 ) -> QualificationReport:
     """Qualify a managed solver deployment under bounded cap and disable unsupported operations (T069)."""
-    tool_resp = probe_fn("benign_tool")
-    cancel_resp = probe_fn("cancel")
-    settle_resp = probe_fn("settlement")
+    errors: list[str] = []
+
+    def _probe(kind: str) -> dict[str, Any]:
+        # A failed probe means the capability is not qualified; it must not crash or silently pass.
+        try:
+            resp = probe_fn(kind)
+            return resp if isinstance(resp, dict) else {}
+        except Exception as exc:
+            errors.append(f"{kind}: {type(exc).__name__}: {str(exc)[:200]}")
+            return {}
+
+    tool_resp = _probe("benign_tool")
+    cancel_resp = _probe("cancel")
+    settle_resp = _probe("settlement")
 
     effective = str(tool_resp.get("effective_model", ""))
     tool_ok = bool(tool_resp.get("tool_echo_ok")) and effective == profile.observed_effective_model
     term_ok = tool_resp.get("terminal_marker") == "complete"
     cancel_ok = bool(cancel_resp.get("canceled"))
-    settle_ok = settle_resp.get("settlement") in ("APPLIED", "ABSENT", "UNKNOWN_EFFECT")
+    settlement = settle_resp.get("settlement")
+    settle_ok = settlement in ("APPLIED", "ABSENT", "UNKNOWN_EFFECT")
+    quotas_raw = tool_resp.get("quotas")
+    quotas = tuple(sorted((str(k), str(v)) for k, v in quotas_raw.items())) if isinstance(quotas_raw, dict) else ()
 
     disabled: list[str] = []
     if not profile.supports_lookup:
         disabled.append("provider_lookup")
     if not profile.supports_idempotency:
         disabled.append("provider_idempotency")
-    if "tool" not in profile.supported_modes:
+    if "tool" not in profile.supported_modes or not tool_ok:
         disabled.append("tool")
+    if "stream" not in profile.supported_modes:
+        disabled.append("stream")
+    disabled.extend(op for op in extra_disabled if op not in disabled)
 
-    qualified = tool_ok and term_ok and cancel_ok and settle_ok
+    # A role the owner did not enable on this deployment is never qualified, whatever the probes say.
+    qualified = tool_ok and term_ok and cancel_ok and settle_ok and "solver" in profile.enabled_roles
+    # Bind the digest to the observed probe transcript, not only to the derived booleans.
+    transcript = {
+        kind: json.loads(json.dumps(resp, sort_keys=True, default=str))
+        for kind, resp in (("benign_tool", tool_resp), ("cancel", cancel_resp), ("settlement", settle_resp))
+    }
     digest = hashlib.sha256(
         canonical_json(
             {
+                "probes": transcript,
+                "errors": errors,
                 "profile_id": profile.profile_id,
                 "effective_model": effective,
                 "tool_ok": tool_ok,
                 "term_ok": term_ok,
                 "cancel_ok": cancel_ok,
                 "settle_ok": settle_ok,
+                "settlement": settlement if settle_ok else "",
                 "disabled": disabled,
             }
         )
@@ -161,4 +198,7 @@ def qualify_managed_solver(
         disabled_operations=tuple(disabled),
         evidence_digest=digest,
         qualified=qualified,
+        settlement_disposition=settlement if settle_ok else "",
+        quotas=quotas,
+        errors=tuple(errors),
     )

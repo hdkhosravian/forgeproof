@@ -93,7 +93,12 @@ def run_isolated_build(
     allowed_tools: frozenset[str] = frozenset(),
     forbidden_paths: frozenset[str] = frozenset(),
 ) -> IsolatedBuildRecord:
-    """Execute a build recipe inside a credential-free guest sandbox and sign outputs outside."""
+    """Execute a build recipe inside a credential-free guest sandbox and sign outputs outside.
+
+    Honesty: `sign_fn` is never handed to `recipe_fn` or the sandbox, so `guest_had_signer_access` is False by
+    construction of this call graph. The recipe still runs in this Python process (no VM/OS boundary), so that
+    flag is a structural statement, not evidence of kernel-level key isolation.
+    """
     if not isinstance(base_files, dict) or any(
         type(k) is not str or type(v) is not bytes for k, v in base_files.items()
     ):

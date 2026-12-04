@@ -1,9 +1,19 @@
-"""Sandbox policy: immutable inputs, quota-bound scratch, scoped tools, denied ambient network (T052)."""
+"""Sandbox policy: immutable inputs, quota-bound scratch, scoped tools, denied ambient network (T052).
+
+This is an in-process policy/accounting layer for synthetic guests: `invoke_tool` quotas are checked against
+caller-declared usage and are not kernel-enforced. Kernel rlimits (CPU, address space, file size and, per real uid,
+process count) apply only on the OS-subprocess path of `JobSupervisor.run_subprocess_job`.
+`load_executable` is a policy gate, not a noexec mount: code that bypasses the sandbox API is not stopped by it.
+"""
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+
+
+EXECUTABLE_APPROVAL_PREFIX = b"forgeproof.executable-approval.v1\x00"
 
 
 class SandboxViolationError(PermissionError):
@@ -17,6 +27,12 @@ class ResourceQuotas:
     max_processes: int
     max_disk_bytes: int
     max_elapsed_seconds: int
+
+    def __post_init__(self) -> None:
+        for name in ("max_cpu_seconds", "max_memory_mb", "max_processes", "max_disk_bytes", "max_elapsed_seconds"):
+            value = getattr(self, name)
+            if type(value) is not int or value < 0:
+                raise ValueError(f"{name} must be a non-negative int")
 
 
 @dataclass(frozen=True)
@@ -41,6 +57,8 @@ class GuestSandbox:
         forbidden_env_keys: frozenset[str] = frozenset(),
         allow_ambient_network: bool = False,
         allow_remote_mcp_oauth: bool = False,
+        executable_approvals: dict[str, bytes] | None = None,
+        executable_verify_fn: Callable[[bytes, bytes], None] | None = None,
     ):
         if allow_ambient_network:
             raise SandboxViolationError("ambient network must remain denied in guest sandbox")
@@ -56,6 +74,9 @@ class GuestSandbox:
         self.allow_ambient_network = False
         self.allow_remote_mcp_oauth = False
         self.audit_log: list[AuditEvent] = []
+        # sha256 hex of an approved executable -> reviewer signature over EXECUTABLE_APPROVAL_PREFIX + digest.
+        self._executable_approvals = dict(executable_approvals or {})
+        self._executable_verify_fn = executable_verify_fn
         self._disk_used = 0
         self._cpu_used = 0
         self._proc_count = 0
@@ -65,6 +86,8 @@ class GuestSandbox:
         raise SandboxViolationError(f"{category} denied for '{target}': {reason}")
 
     def read_input(self, rel_path: str) -> bytes:
+        if type(rel_path) is not str or "\x00" in rel_path:
+            self._deny("mount_read", repr(rel_path), "invalid input path")
         if rel_path in self.forbidden_paths or ".." in Path(rel_path).parts or rel_path.startswith("/"):
             self._deny("mount_read", rel_path, "forbidden or outside immutable input mount")
         if rel_path not in self._immutable_inputs:
@@ -110,6 +133,29 @@ class GuestSandbox:
         self.audit_log.append(AuditEvent("scratch_write", rel_path, True, "within_quota"))
         return dest
 
+    def load_executable(self, rel_path: str) -> str:
+        """Admit a guest-written executable for loading only if its digest has a verified reviewer signature (AT-X2).
+
+        Returns the approved sha256. Generated but unreviewed, tampered, or unsigned executables are denied and audited.
+        """
+        if type(rel_path) is not str or not rel_path or "\x00" in rel_path or rel_path.startswith("/") or ".." in Path(rel_path).parts:
+            self._deny("exec_load", repr(rel_path), "invalid executable path")
+        target = self.scratch_root / rel_path
+        if any((self.scratch_root / Path(*Path(rel_path).parts[: i + 1])).is_symlink() for i in range(len(Path(rel_path).parts))):
+            self._deny("exec_load", rel_path, "symlink traversal denied")
+        if not target.is_file():
+            self._deny("exec_load", rel_path, "no such guest-written executable")
+        digest = hashlib.sha256(target.read_bytes()).hexdigest()
+        signature = self._executable_approvals.get(digest)
+        if signature is None or self._executable_verify_fn is None:
+            self._deny("exec_load", rel_path, "executable has no reviewed approval for this digest")
+        try:
+            self._executable_verify_fn(EXECUTABLE_APPROVAL_PREFIX + digest.encode("ascii"), signature)
+        except Exception:
+            self._deny("exec_load", rel_path, "executable approval signature invalid")
+        self.audit_log.append(AuditEvent("exec_load", rel_path, True, "approved_signed_digest"))
+        return digest
+
     def access_network(self, endpoint: str) -> None:
         self._deny("network", endpoint, "ambient network denied")
 
@@ -119,6 +165,9 @@ class GuestSandbox:
     def invoke_tool(self, tool_name: str, *, cpu_seconds: int = 1, memory_mb: int = 64, processes: int = 1) -> dict[str, Any]:
         if tool_name not in self.allowed_tools:
             self._deny("tool", tool_name, "tool outside scoped allowlist")
+        if any(type(v) is not int or v < 0 for v in (cpu_seconds, memory_mb, processes)):
+            # Negative or non-int usage would otherwise credit the quota counters.
+            self._deny("quota_invalid", tool_name, "resource request must be non-negative ints")
         if self._cpu_used + cpu_seconds > self.quotas.max_cpu_seconds:
             self._deny("quota_cpu", tool_name, "CPU quota exceeded")
         if memory_mb > self.quotas.max_memory_mb:

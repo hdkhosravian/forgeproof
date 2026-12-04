@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass
+
+_HEX64 = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
 
 _CLASSIFICATION_RANK = {
     "public": 0,
@@ -38,6 +41,15 @@ class DeclassificationDecision:
     destination: str
     reviewer_id: str
     approved_label: DataLabel
+
+    def __post_init__(self) -> None:
+        # A reviewed decision names a reviewer, an exact output digest and one destination.
+        if (
+            any(type(v) is not str or not v for v in (self.decision_id, self.destination, self.reviewer_id))
+            or type(self.exact_output_digest) is not str
+            or not _HEX64.fullmatch(self.exact_output_digest)
+        ):
+            raise ValueError("declassification requires decision, reviewer, destination and a sha256 output digest")
 
 
 def derive_label(inputs: list[DataLabel] | tuple[DataLabel, ...]) -> DataLabel:
@@ -162,4 +174,32 @@ def verify_continuation_reuse(
         target_purpose=target_purpose,
         target_destination=target_destination,
         live_active_sources=live_active_sources,
+    )
+
+
+@dataclass(frozen=True)
+class ImportScope:
+    """Owner-side scope an owner-imported patch must satisfy (T057: binds source view to owner import)."""
+
+    label: DataLabel
+    owner_id: str
+    classification: str
+    compartments: frozenset[str]
+    live_active_sources: frozenset[str]
+
+
+IMPORT_PURPOSE = "assisted_import"
+IMPORT_DESTINATION = "owner_import"
+
+
+def check_owner_import(scope: ImportScope) -> None:
+    """Deny import when the patch's derived label forbids the owner, the import purpose or its destination."""
+    check_transfer(
+        scope.label,
+        target_classification=scope.classification,
+        target_compartments=scope.compartments,
+        target_reader=scope.owner_id,
+        target_purpose=IMPORT_PURPOSE,
+        target_destination=IMPORT_DESTINATION,
+        live_active_sources=scope.live_active_sources,
     )

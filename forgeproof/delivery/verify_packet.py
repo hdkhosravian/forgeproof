@@ -8,8 +8,13 @@ from forgeproof.core.canonical import parse_json
 from forgeproof.core.records import canonical_record
 
 
-def verify_fixture_bundle(encoded, *, expected_task, expected_recipient, trusted_builders, excluded_keys):
-    """Verify the packet against independently configured fixture builder trust."""
+def verify_fixture_bundle(encoded, *, expected_task, expected_recipient, trusted_builders, excluded_keys,
+                          revoked=(), current_frontier=None):
+    """Verify the packet against independently configured fixture builder trust.
+
+    ``revoked`` names signers revoked after publication; ``current_frontier`` is the live
+    ``(evidence_revision, triaged_through)``. Either one invalidates a packet that was valid at publication.
+    """
     names = {'manifest', 'base_bundle', 'patch', 'build_record', 'subject'}
     if (type(encoded) is not dict or set(encoded) != names or
             type(expected_task) is not str or not expected_task or
@@ -27,6 +32,11 @@ def verify_fixture_bundle(encoded, *, expected_task, expected_recipient, trusted
         manifest = parse_json(manifest_bytes)
         body = manifest['body']
         validity = body['validity']
+        if validity['build_signer'] in revoked:
+            raise ValueError('fixture build signer revoked since publication')
+        if current_frontier is not None and tuple(current_frontier) != (
+                validity.get('evidence_revision'), validity.get('triaged_through')):
+            raise ValueError('evidence frontier advanced since publication')
         build_canonical, build_digest = canonical_record(raw['build_record'])
         if (manifest['type'] != 'DeliveryManifest' or body['task'] != expected_task or
                 body['recipient'] != expected_recipient or validity['target_status'] != 'MATCHED_AT_OBSERVATION' or

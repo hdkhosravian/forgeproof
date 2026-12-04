@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
 from forgeproof.authority.journal import AuthorityJournal, JournalConflictError
 from forgeproof.core.canonical import canonical_json
+
+_GIT_OID_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", re.ASCII)
 
 # Per ADR 0001 and T107, hosted repository conditional merge remains explicitly gated off by default.
 HOSTED_CONDITIONAL_MERGE_QUALIFICATION = "OPEN_GATED_OFF_BY_DEFAULT"
@@ -47,7 +50,7 @@ class NewVerificationSubjectRequirement:
 
 @dataclass(frozen=True)
 class ConditionalMergeResult:
-    status: str  # "MERGED" | "REJECTED_DISABLED" | "REJECTED_UNAUTHORIZED" | "REJECTED_PREDECESSOR_ADVANCED" | "REJECTED_TREE_MISMATCH"
+    status: str  # "MERGED" | "REJECTED_DISABLED" | "REJECTED_UNAUTHORIZED" | "REJECTED_PREDECESSOR_ADVANCED" | "REJECTED_TREE_MISMATCH" | "REJECTED_NOT_FAST_FORWARD"
     repo: str
     target_ref: str
     resulting_oid: str
@@ -332,6 +335,13 @@ class LocalBareGitConditionalMergeDestination(ConditionalMergeDestination):
 
             if not candidate.candidate_commit_oid:
                 raise ValueError("candidate_commit_oid required for LocalBareGitConditionalMergeDestination")
+            # Strict OID shape keeps caller text out of git argv (no option or revision-expression injection).
+            for label, oid in (
+                ("candidate_commit_oid", candidate.candidate_commit_oid),
+                ("expected_prior_oid", candidate.expected_prior_oid),
+            ):
+                if type(oid) is not str or not _GIT_OID_RE.fullmatch(oid):
+                    raise ValueError(f"{label} must be a full lowercase hex Git object id")
 
             # Verify the actual Git commit object's tree OID matches the verified_tree_digest!
             actual_tree_oid = self._git_rev_parse(f"{candidate.candidate_commit_oid}^{{tree}}")
@@ -357,6 +367,21 @@ class LocalBareGitConditionalMergeDestination(ConditionalMergeDestination):
                         f"conditional merge operation_key '{operation_key}' reused with mutated payload"
                     )
                 return prior_result
+
+            # Only a fast-forward of the verified predecessor may move the ref: a commit with the right tree but
+            # unrelated history would otherwise drop the destination's existing commits.
+            ancestry = self._run_git(
+                "merge-base", "--is-ancestor", candidate.expected_prior_oid, candidate.candidate_commit_oid, check=False
+            )
+            if ancestry.returncode != 0:
+                return ConditionalMergeResult(
+                    status="REJECTED_NOT_FAST_FORWARD",
+                    repo=self.repo,
+                    target_ref=self.target_ref,
+                    resulting_oid=observed_oid,
+                    new_subject_requirement=None,
+                    reason="candidate commit does not descend from the verified predecessor",
+                )
 
             # Reconcile lost-ACK where git update-ref ALREADY succeeded on disk before journaling completed:
             if observed_oid == candidate.candidate_commit_oid:

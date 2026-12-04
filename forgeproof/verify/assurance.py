@@ -85,13 +85,12 @@ def evaluate_a3_gate(
     ]
     matching_receipts: list[IsolatedVerificationReceipt] = []
     for r in candidate_receipts:
-        verify_fn = None
-        if verifier_keys is not None:
-            pub = verifier_keys.get(r.signer_id)
-            if pub is None:
-                reasons.append(f"no public key configured for verifier '{r.signer_id}'")
-                continue
-            verify_fn = lambda msg, sig, _p=pub: ed25519_verify(_p, sig, msg)
+        # Fail closed: a receipt whose signature cannot be checked against a configured key is a forgeable claim.
+        pub = (verifier_keys or {}).get(r.signer_id)
+        if pub is None:
+            reasons.append(f"no public key configured for verifier '{r.signer_id}'")
+            continue
+        verify_fn = lambda msg, sig, _p=pub: ed25519_verify(_p, sig, msg)
         try:
             verify_isolated_receipt(r, verify_fn=verify_fn)
         except (VerificationIsolationError, CryptoError, ValueError) as exc:
@@ -238,7 +237,9 @@ def evaluate_a4_gate(
         if not _HEX64.fullmatch(a.artifact_digest) or not _HEX64.fullmatch(a.verifier_tool_digest):
             reasons.append(f"formal artifact '{a.artifact_id}' has invalid digest format")
             continue
-        if require_verified_formal_artifacts or blob_store is not None:
+        # Challenger-supplied artifact claims never satisfy a required formal kind unverified.
+        must_verify = require_verified_formal_artifacts or bool(required_formal_kinds)
+        if must_verify or blob_store is not None:
             if blob_store is None:
                 reasons.append(f"blob_store required to verify formal artifact '{a.artifact_id}'")
                 continue
@@ -247,7 +248,7 @@ def evaluate_a4_gate(
             except (FileNotFoundError, BlobIntegrityError, ValueError) as exc:
                 reasons.append(f"formal artifact '{a.artifact_id}' blob missing or corrupt: {exc}")
                 continue
-        if require_verified_formal_artifacts or formal_checker_receipts is not None:
+        if must_verify or formal_checker_receipts is not None:
             matched_checker = any(
                 body.get("subject_digest") == subject_digest
                 and body.get("artifact_digest") == a.artifact_digest

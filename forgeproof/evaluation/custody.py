@@ -94,6 +94,16 @@ class CustodySplitManifest:
                             f"derivation '{c.case_id}' in {later_split} transitively descends from "
                             f"{earlier_split} case(s) {sorted(leaked)}"
                         )
+                # Siblings: cases in different splits that share any ancestor (even one outside the manifest) are relatives.
+                shared_ancestors = (
+                    set().union(*(self._ancestors(c) for c in earlier_cases))
+                    & set().union(*(self._ancestors(c) for c in later_cases))
+                )
+                if shared_ancestors:
+                    raise SplitLeakageError(
+                        f"derivation siblings share ancestor(s) {sorted(shared_ancestors)} across "
+                        f"{earlier_split} and {later_split}"
+                    )
                 if max_earlier_ts > min_later_ts:
                     raise SplitLeakageError(
                         f"chronology violation: {earlier_split} case post-dates {later_split} "
@@ -115,3 +125,15 @@ class CustodySplitManifest:
                 key=lambda c: c.case_id,
             )
         )
+
+    def filter_optimizer_artifacts(self, artifact_sources: dict[str, str]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Split example/index/trace artifacts (artifact_id -> source case_id) into (accessible, denied) for the optimizer.
+
+        Only artifacts sourced from dev cases are accessible; sealed, restricted and unknown sources fail closed.
+        """
+        allowed: list[str] = []
+        denied: list[str] = []
+        for artifact_id, case_id in sorted(artifact_sources.items()):
+            case = self._cases.get(case_id)
+            (allowed if case is not None and case.split == "dev" else denied).append(artifact_id)
+        return tuple(allowed), tuple(denied)

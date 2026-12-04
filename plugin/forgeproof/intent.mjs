@@ -181,3 +181,43 @@ export async function finishAction(path, action) {
   const dir = await open(root, constants.O_RDONLY | constants.O_DIRECTORY)
   try { await dir.sync(); await unlink(source); await dir.sync() } finally { await dir.close() }
 }
+
+// Terminal controller answers (STALE_VERSION, CONFLICT, DENIED, INVALID): keep the full request in a durable
+// rejection record, then clear the pending file so it is neither retried forever nor silently lost.
+async function writeOutcome(root, name, document) {
+  const data = JSON.stringify(document)
+  const temp = join(root, `.outcome-${randomUUID()}`)
+  const handle = await open(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600)
+  try { await handle.writeFile(data); await handle.sync() } finally { await handle.close() }
+  try {
+    try { await link(temp, join(root, name)) }
+    catch (error) { // A crash after this point replays the same terminal answer: keep the first record.
+      if (error.code !== "EEXIST" || (await readPrivate(join(root, name))).intent !== document.intent) throw error
+    }
+  } finally { await unlink(temp) }
+}
+
+async function clear(root, source) {
+  const dir = await open(root, constants.O_RDONLY | constants.O_DIRECTORY)
+  try { await dir.sync(); await unlink(source); await dir.sync() } finally { await dir.close() }
+}
+
+const TERMINAL = ["STALE_VERSION", "CONFLICT", "DENIED", "INVALID"]
+
+export async function rejectPending(path, intent, code) {
+  if (!TERMINAL.includes(code)) throw Error("not a terminal outcome")
+  const root = await directory(path)
+  const current = await readPending(root)
+  if (!current || current.intent !== intent) throw Error("pending intent changed")
+  await writeOutcome(root, `rejected-${intent}.json`, { intent, outcome: "rejected", code, record: current })
+  await clear(root, join(root, "pending.json"))
+}
+
+export async function rejectAction(path, action, code) {
+  if (!TERMINAL.includes(code)) throw Error("not a terminal outcome")
+  const root = await directory(path)
+  const current = await readAction(root, action.session)
+  if (!current || JSON.stringify(current) !== JSON.stringify(action)) throw Error("fixture action changed")
+  await writeOutcome(root, `action-rejected-${action.intent}.json`, { intent: action.intent, outcome: "rejected", code, record: current })
+  await clear(root, join(root, await actionName(action.session)))
+}

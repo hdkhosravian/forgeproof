@@ -34,7 +34,8 @@ class HomeComposerPtyTest(unittest.TestCase):
             for directory in (config, project, state, sockets):
                 directory.mkdir(mode=0o700)
             shutil.copy(ROOT / 'plugin/forgeproof/tui.tsx', config / 'forgeproof.tsx')
-            shutil.copy(ROOT / 'plugin/forgeproof/intent.mjs', config / 'intent.mjs')
+            for module in ('intent', 'controller', 'flows'):
+                shutil.copy(ROOT / f'plugin/forgeproof/{module}.mjs', config / f'{module}.mjs')
             real_socket, proxy_socket = sockets / 'controller.sock', sockets / 'proxy.sock'
             env = {'PATH': os.environ['PATH'], 'HOME': str(root), 'XDG_CONFIG_HOME': str(root / 'xdg-config'),
                    'XDG_DATA_HOME': str(root / 'xdg-data'), 'XDG_STATE_HOME': str(root / 'xdg-state'),

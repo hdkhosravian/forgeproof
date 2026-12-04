@@ -35,7 +35,11 @@ class IsolatedVerificationReceipt:
 
 
 class IsolatedVerifier:
-    """Runs sealed artifact inside an untrusted guest while external driver observes behavior outside guest control."""
+    """Separates an untrusted guest callback, an external driver callback and the verifier signer.
+
+    Honesty: `guest_runner_fn` is an in-process callback, not a VM; separation is structural (the guest result
+    never reaches the verdict or the signed body). `driver_digest` identifies `driver_id`, not driver bytes.
+    """
 
     def __init__(
         self,
@@ -74,17 +78,19 @@ class IsolatedVerifier:
         ).hexdigest()
         driver_digest = hashlib.sha256(f"driver:{driver_id}".encode("utf-8")).hexdigest()
 
-        # Run untrusted guest (which may emit fake green stdout or try to forge a receipt).
-        guest_output = guest_runner_fn(subject_bytes)
-        guest_self_report = str(guest_output.get("self_report", ""))
-        if guest_output.get("forged_receipt") is not None:
-            # Ignored completely as untrusted guest data; external driver is authoritative.
-            pass
+        # Run untrusted guest (which may emit fake green stdout or try to forge a receipt). Guest crashes and
+        # malformed output are untrusted data, never a verdict; the external driver alone decides.
+        try:
+            guest_output = guest_runner_fn(subject_bytes)
+            guest_self_report = str(guest_output.get("self_report", "")) if isinstance(guest_output, dict) else ""
+        except Exception as exc:
+            guest_self_report = f"guest runner error: {type(exc).__name__}"
 
         # Independent external driver runs OUTSIDE guest control against the exact sealed bytes + challenge.
         try:
             passed, driver_reason = driver_fn(subject_bytes, challenge)
             outcome = "PASS" if passed is True else "FAIL"
+            driver_reason = str(driver_reason)
         except Exception as exc:
             outcome = "INFRASTRUCTURE_FAILURE"
             driver_reason = f"driver error: {exc}"

@@ -9,6 +9,7 @@ import threading
 import unittest
 from pathlib import Path
 
+from authority_support import publish_covered
 from forgeproof.authority.evidence import EvidenceLedger
 from forgeproof.authority.journal import (
     AuthorityFrozenError,
@@ -271,7 +272,7 @@ class AuthorityS2Tests(unittest.TestCase):
         manifest_blob = self.blobs.seal(self.blobs.stage(b'{"manifest":"v1"}'))
 
         # Race publish vs trust drift -> rejected if expected trust rev mismatches.
-        stale = mb.publish(
+        stale = publish_covered(mb,
             task="t1",
             packet_id="pkt-1",
             recipient="alice",
@@ -291,7 +292,7 @@ class AuthorityS2Tests(unittest.TestCase):
         self.assertEqual(stale.status, "HOLD_TRUST_DRIFT")
 
         # Valid publish before epoch expiry (1050) with separate access window (5000).
-        pub = mb.publish(
+        pub = publish_covered(mb,
             task="t1",
             packet_id="pkt-1",
             recipient="alice",
@@ -393,7 +394,7 @@ class AuthorityS2Tests(unittest.TestCase):
         self.assertEqual(ledger.remaining_capacity("slots"), 0)
 
     def test_t049_trust_custodian_disjoint_roles_and_interval_revocation(self) -> None:
-        custodian = TrustCustodian(self.journal, self.proj, verify_fn=_test_hmac_verify)
+        custodian = TrustCustodian(self.journal, self.proj, verify_fn=_test_hmac_verify, require_authenticated_custodian=False)
         k_owner = b"\x01" * 32
         k_builder = b"\x02" * 32
         k_verifier = b"\x03" * 32

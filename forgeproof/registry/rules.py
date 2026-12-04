@@ -190,6 +190,23 @@ class RuleObligationRegistry:
             refactor_grant_id=grant.grant_id if grant else None,
         )
 
+    def compliance_status(self, *, scope: str, subject_digest: str) -> dict[str, str]:
+        """Latest independent observation per compiled obligation: SATISFIED, VIOLATED or UNOBSERVED (restart-safe)."""
+        compiled = self.compile_obligations(scope)
+        if compiled.status != "ACTIVE":
+            raise RuleObligationError(f"scope '{scope}' is in {compiled.status}; resolve conflicts {compiled.conflicts}")
+        status = {key: "UNOBSERVED" for key in compiled.obligations}
+        for entry in self.journal.read_entries():
+            b = entry.body
+            if (
+                entry.event_type == "RULE_COMPLIANCE_OBSERVED"
+                and b["scope"] == scope
+                and b["subject_digest"] == subject_digest
+                and b["obligation_key"] in status
+            ):
+                status[b["obligation_key"]] = "SATISFIED" if b["satisfied"] is True else "VIOLATED"
+        return status
+
     def record_compliance_observation(
         self,
         *,

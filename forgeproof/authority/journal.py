@@ -252,6 +252,7 @@ class AuthorityJournal:
         lines = raw.splitlines(keepends=True)
         entries: list[JournalEntry] = []
         prev_digest = _GENESIS_DIGEST
+        prev_incarnation = 0
         valid_bytes = 0
         for idx, line in enumerate(lines, start=1):
             is_last = idx == len(lines)
@@ -284,6 +285,8 @@ class AuthorityJournal:
             }
             if set(obj) != expected_keys:
                 raise JournalIntegrityError(f"invalid journal entry schema at seq {idx}")
+            if type(obj["incarnation"]) is int and obj["incarnation"] < prev_incarnation:
+                raise JournalIntegrityError(f"incarnation regressed at seq {idx}")
             if (
                 obj["sequence"] != idx
                 or obj["prev_digest"] != prev_digest
@@ -328,6 +331,7 @@ class AuthorityJournal:
             )
             entries.append(entry)
             prev_digest = entry.entry_digest
+            prev_incarnation = entry.incarnation
             valid_bytes += len(line)
         return entries, valid_bytes
 
@@ -375,16 +379,14 @@ class AuthorityJournal:
                     self._freeze(
                         f"unacknowledged journal tail ahead of witness by {gap} entries"
                     )
-                # Reconcile single unwitnessed tail by truncating strictly back to witness.
+                # Reconcile a single unwitnessed tail: quarantine its bytes, then truncate back to the witness.
+                raw = self.journal_path.read_bytes()
+                keep = sum(len(l) for l in raw.splitlines(keepends=True)[: checkpoint.sequence])
+                self._truncate_with_quarantine_locked(keep, f"seq{checkpoint.sequence + 1}")
                 entries = entries[: checkpoint.sequence]
-                self._rewrite_entries_locked(entries)
             elif reconcile_torn_tail and self.journal_path.exists():
-                actual_size = self.journal_path.stat().st_size
-                if actual_size > valid_bytes:
-                    with open(self.journal_path, "r+b") as handle:
-                        handle.truncate(valid_bytes)
-                        handle.flush()
-                        os.fsync(handle.fileno())
+                if self.journal_path.stat().st_size > valid_bytes:
+                    self._truncate_with_quarantine_locked(valid_bytes, "partial")
 
             if verify_payloads:
                 for entry in entries:
@@ -397,41 +399,31 @@ class AuthorityJournal:
                             )
             return checkpoint
 
-    def _rewrite_entries_locked(self, entries: list[JournalEntry]) -> None:
-        buf = bytearray()
-        for entry in entries:
-            raw = canonical_json(
-                {
-                    "sequence": entry.sequence,
-                    "prev_digest": entry.prev_digest,
-                    "domain_id": entry.domain_id,
-                    "incarnation": entry.incarnation,
-                    "event_type": entry.event_type,
-                    "entity": entry.entity,
-                    "operation_key": entry.operation_key,
-                    "intent_fingerprint": entry.intent_fingerprint,
-                    "fence": entry.fence,
-                    "payload_digests": list(entry.payload_digests),
-                    "body": entry.body,
-                    "timestamp_utc": entry.timestamp_utc,
-                    "entry_digest": entry.entry_digest,
-                }
-            )
-            buf.extend(raw)
-            buf.append(0x0A)
-        tmp = self.journal_path.with_name(
-            f".{self.journal_path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
-        )
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        try:
-            with os.fdopen(fd, "wb", closefd=False) as handle:
-                handle.write(bytes(buf))
-                handle.flush()
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp, self.journal_path)
-        _sync_dir(self.journal_path.parent)
+    def _truncate_with_quarantine_locked(self, keep_bytes: int, label: str) -> None:
+        """Durably save the unwitnessed tail beside the journal, then truncate to the last witnessed byte."""
+        raw = self.journal_path.read_bytes()
+        tail = raw[keep_bytes:]
+        if tail:
+            digest = hashlib.sha256(tail).hexdigest()[:16]
+            qpath = self.journal_path.with_name(f"{self.journal_path.name}.quarantine.{label}.{digest}")
+            fd = os.open(qpath, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            try:
+                os.write(fd, tail)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            _sync_dir(self.journal_path.parent)
+        with open(self.journal_path, "r+b") as handle:
+            handle.truncate(keep_bytes)
+            handle.flush()
+            os.fsync(handle.fileno())
+
+    def find_by_operation_key(self, operation_key: str) -> JournalEntry | None:
+        """Return the witnessed entry recorded under operation_key, if any."""
+        with self.sequenced():
+            self.verify_continuity()
+            entries, _ = self._load_entries_locked()
+            return next((e for e in entries if e.operation_key == operation_key), None)
 
     def current_incarnation(self) -> int:
         with self.sequenced():

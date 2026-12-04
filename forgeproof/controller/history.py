@@ -120,7 +120,8 @@ def _transition(controller, principal, task, intent, expected_version, change, a
         row = db.execute("SELECT version, record_digest FROM states WHERE entity=?", (task,)).fetchone()
         if row is None or row[0] != expected_version:
             raise StateConflict("stale or missing state")
-        state = _initial_state(controller, task, parse_json(read_record(db, row[1])), evidence)
+        prior = parse_json(read_record(db, row[1]))
+        state = _initial_state(controller, task, prior, evidence)
         event = {"actor": principal, "kind": change["kind"], "text": change["text"],
                  "fingerprint": fingerprint}
         if change["kind"] == "attempt-complete":
@@ -187,7 +188,11 @@ def _transition(controller, principal, task, intent, expected_version, change, a
             event["approval"] = {"body": body, "signer": amendment.signer,
                                  "signature": amendment.signature.hex()}
         state["history"].append(event)
-        record_type = "CandidateState" if "candidate" in state else ("LifecycleState" if "lifecycle" in state else "TaskState")
+        # Later pipeline stages carry extra fields; keep their schema instead of inferring a candidate.
+        if prior["type"] in ("BuiltState", "VerifiedState", "DecisionState"):
+            record_type = prior["type"]
+        else:
+            record_type = "CandidateState" if "candidate" in state else ("LifecycleState" if "lifecycle" in state else "TaskState")
         raw = canonical_json({"type": record_type, "version": 1, "body": state})
         digest = put_record(db, raw)
         sequence = compare_and_append_in_transaction(db, task, expected_version, digest, op)

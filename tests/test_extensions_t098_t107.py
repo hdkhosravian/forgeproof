@@ -6,6 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from authority_support import publish_covered
+from forgeproof.authority.crypto import ed25519_generate_keypair, ed25519_sign
 from forgeproof.authority.evidence import EvidenceLedger
 from forgeproof.authority.journal import AuthorityJournal
 from forgeproof.authority.leases import LeaseManager, SuspendAwareClock
@@ -50,6 +52,7 @@ from forgeproof.ops.release_matrix import (
     SupportedCombination,
 )
 from forgeproof.ops.retention import RetentionPolicyController
+from prereq_evidence import prereqs
 from forgeproof.registry.rules import (
     MandatoryRule,
     RoutineRefactorGrant,
@@ -282,10 +285,13 @@ class ExtensionsT098T107Tests(unittest.TestCase):
             owner_pub = b"O" * 32
             challenger_pub = b"C" * 32
 
+            # A3 receipts are authenticated with real Ed25519 (the gate fails closed without a configured key).
+            a3_sk, a3_pk = ed25519_generate_keypair()
+            a3_keys = {"incumbent-verifier-1": a3_pk}
             iso = IsolatedVerifier(
                 blobs,
                 signer_id="incumbent-verifier-1",
-                sign_fn=lambda msg: _fake_sign(verifier_pub, msg),
+                sign_fn=lambda msg: ed25519_sign(a3_sk, msg),
             )
             scenario = AdverseConditionScenario(
                 scenario_id="pay-drop-ack",
@@ -309,6 +315,7 @@ class ExtensionsT098T107Tests(unittest.TestCase):
                 unit_tests_passed=True,
                 external_receipts=(unrelated,),
                 authorized_verifier_ids=frozenset({"incumbent-verifier-1"}),
+                verifier_keys=a3_keys,
                 candidate_floor_lower_request="downgrade_to_A1",
             )
             self.assertEqual(blocked_missing.status, "BLOCKED")
@@ -329,6 +336,7 @@ class ExtensionsT098T107Tests(unittest.TestCase):
                 unit_tests_passed=True,
                 external_receipts=(failed_adverse,),
                 authorized_verifier_ids=frozenset({"incumbent-verifier-1"}),
+                verifier_keys=a3_keys,
             )
             self.assertEqual(blocked_fail.status, "BLOCKED")
 
@@ -347,13 +355,14 @@ class ExtensionsT098T107Tests(unittest.TestCase):
                 unit_tests_passed=True,
                 external_receipts=(passed_adverse,),
                 authorized_verifier_ids=frozenset({"incumbent-verifier-1"}),
+                verifier_keys=a3_keys,
             )
             self.assertEqual(a3_ok.status, "PASSED")
 
             # T102: A4 incumbent-controlled verifier + formal evidence + expert approval.
             journal = AuthorityJournal(root / "j.jsonl", root / "w.json", blobs)
             proj = AuthorityProjection(root / "p.sqlite3", journal)
-            trust = TrustCustodian(journal, proj, verify_fn=_fake_verify)
+            trust = TrustCustodian(journal, proj, verify_fn=_fake_verify, require_authenticated_custodian=False)
             trust.enroll_key(
                 custodian_id="cust-1",
                 key_id="incumbent-verifier-1",
@@ -398,13 +407,26 @@ class ExtensionsT098T107Tests(unittest.TestCase):
                 challenger_pub,
                 {"subject_digest": subject_digest, "outcome": "PASS"},
             )
+            proof_blob = blobs.seal(blobs.stage(b"tla-proof-transcript"))
             proof = FormalEvidenceArtifact(
                 artifact_id="pf-1",
                 kind="model_check",
                 subject_digest=subject_digest,
-                artifact_digest=_sha("tla-proof"),
+                artifact_digest=proof_blob,
                 verifier_tool_digest=_sha("tlc"),
                 outcome="PASS",
+            )
+            checker_rcpt = make_receipt(
+                "chk-1",
+                "incumbent-verifier-1",
+                verifier_pub,
+                {
+                    "subject_digest": subject_digest,
+                    "artifact_digest": proof_blob,
+                    "verifier_tool_digest": _sha("tlc"),
+                    "kind": "model_check",
+                    "outcome": "PASS",
+                },
             )
 
             # Hold when challenger tries to verify/approve itself.
@@ -449,6 +471,8 @@ class ExtensionsT098T107Tests(unittest.TestCase):
                 incumbent_verifier_receipt=inc_v_rcpt,
                 expert_approval_receipt=expert_rcpt,
                 incumbent_verifier_key_ids=frozenset({"incumbent-verifier-1"}),
+                blob_store=blobs,
+                formal_checker_receipts=(checker_rcpt,),
             )
             self.assertEqual(approved.status, "APPROVED")
             proj.close()
@@ -638,7 +662,7 @@ class ExtensionsT098T107Tests(unittest.TestCase):
             erased_bytes = b"pii-source-bytes"
             erased_blob = blobs.seal(blobs.stage(erased_bytes))
 
-            pub_exp = mailbox.publish(
+            pub_exp = publish_covered(mailbox, 
                 task="t-exp",
                 packet_id="pkt-exp",
                 recipient="alice",
@@ -656,7 +680,7 @@ class ExtensionsT098T107Tests(unittest.TestCase):
                 operation_key="pub-exp",
             )
             self.assertEqual(pub_exp.status, "PUBLISHED")
-            pub_rev = mailbox.publish(
+            pub_rev = publish_covered(mailbox, 
                 task="t-rev",
                 packet_id="pkt-rev",
                 recipient="bob",
@@ -718,6 +742,7 @@ class ExtensionsT098T107Tests(unittest.TestCase):
                 release_id="rel-2026.04",
                 combinations=(combo,),
                 alarms=(OperationalAlarm("startup_stall_p95_ms", 5000.0, "ms", "page"),),
+                prerequisite_evidence=prereqs("rel-2026.04"),
             )
             # Admits supported entry point, explicitly denies excluded modes (AT-F10).
             self.assertEqual(

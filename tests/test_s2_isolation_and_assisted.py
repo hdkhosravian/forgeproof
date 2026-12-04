@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from assisted_gate_support import signed_t060_gate
+from authority_support import publish_covered
 from forgeproof.authority.assisted_gate import AssistedGateInputs, evaluate_assisted_gate
 from forgeproof.authority.evidence import EvidenceLedger
 from forgeproof.authority.journal import AuthorityJournal
@@ -375,7 +377,7 @@ class S2IsolationAndAssistedTests(unittest.TestCase):
         ev = EvidenceLedger(self.journal, self.proj)
         mb = JournaledMailbox(self.journal, self.proj, self.leases, ev)
         m_blob = self.blobs.seal(self.blobs.stage(b'{"pkt":"p58"}'))
-        mb.publish(
+        publish_covered(mb,
             task="task-1",
             packet_id="pkt-58",
             recipient="reviewer-1",
@@ -419,6 +421,7 @@ class S2IsolationAndAssistedTests(unittest.TestCase):
         sock_dir = self.root / "sock"
 
         v = install_trusted_user_deployment(
+            pin=None,
             config_path=cfg,
             backup_path=bak,
             binary_path=bin_file,
@@ -437,13 +440,16 @@ class S2IsolationAndAssistedTests(unittest.TestCase):
             AssistedGateInputs(False, True, "claude-haiku-4-5", "haiku", True, True, True, True, True)
         )
         self.assertEqual(held.status, "HOLD")
-        admitted = evaluate_assisted_gate(
-            AssistedGateInputs(True, True, "claude-haiku-4-5", "haiku", True, True, True, True, True)
+        self.assertEqual(
+            evaluate_assisted_gate(AssistedGateInputs(True, True, "claude-haiku-4-5", "haiku", True, True, True, True, True)).status,
+            "ADMITTED_ASSISTED",
         )
+        # The import verifies a decision backed by a real signed reviewer sign-off, not a bare dataclass.
+        ledger, admitted = signed_t060_gate(self.journal, self.proj)
         self.assertEqual(admitted.status, "ADMITTED_ASSISTED")
 
         # T061/T062: Assisted patch import, idempotency, wrong task/base rejection, review-only gate.
-        ctrl = AssistedImportController(self.journal, self.proj, self.blobs)
+        ctrl = AssistedImportController(self.journal, self.proj, self.blobs, ledger)
         base_oid = "a" * 40
         patch = b"diff --git a/app.py b/app.py\n+fixed\n"
         imp1 = ctrl.import_patch(

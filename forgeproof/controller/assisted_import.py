@@ -8,7 +8,9 @@ from dataclasses import dataclass
 from forgeproof.authority.assisted_gate import AssistedGateDecision
 from forgeproof.authority.journal import AuthorityJournal, JournalConflictError
 from forgeproof.authority.projection import AuthorityProjection
+from forgeproof.authority.signoffs import GateSignoffError, GateSignoffLedger
 from forgeproof.core.canonical import canonical_json
+from forgeproof.core.data_scope import DataScopeViolationError, ImportScope, check_owner_import
 from forgeproof.storage.blobs import BlobStore
 
 _HEX40 = re.compile(r"[0-9a-f]{40}\Z", re.ASCII)
@@ -34,7 +36,14 @@ class AssistedPatchImport:
 class AssistedImportController:
     """Imports owner-observed patches into the normal verification pipeline with zero provider dispatches."""
 
-    def __init__(self, journal: AuthorityJournal, projection: AuthorityProjection, blob_store: BlobStore):
+    def __init__(
+        self,
+        journal: AuthorityJournal,
+        projection: AuthorityProjection,
+        blob_store: BlobStore,
+        signoffs: GateSignoffLedger | None = None,
+    ):
+        self.signoffs = signoffs  # without a ledger no gate decision can be verified, so every import is refused
         self.journal = journal
         self.projection = projection
         self.blob_store = blob_store
@@ -79,10 +88,18 @@ class AssistedImportController:
         requested_action: str = "review_packet",
         requested_roles: tuple[str, ...] = ("solver",),
         search_enabled: bool = False,
+        scope: ImportScope | None = None,
     ) -> AssistedPatchImport:
         """Bind owner patch to exact task/base/profile; idempotent on exact replay; enforces review-only gate."""
         if gate.status != "ADMITTED_ASSISTED":
             raise AssistedImportError(f"assisted gate held: {gate.blocking_reasons}")
+        # The decision is a plain dataclass anyone can construct: re-derive it from the journaled reviewer sign-off.
+        if self.signoffs is None:
+            raise AssistedImportError("assisted import requires a gate sign-off ledger to verify the decision")
+        try:
+            self.signoffs.verify_t060_decision(gate)
+        except GateSignoffError as exc:
+            raise AssistedImportError(f"assisted gate decision is not backed by a valid sign-off: {exc}") from exc
         if requested_action != "review_packet":
             raise AssistedImportError("review-only pilot denies production merge or deploy")
         if tuple(requested_roles) != ("solver",):
@@ -97,6 +114,15 @@ class AssistedImportController:
             raise AssistedImportError("patch bytes required")
         if not observed_model or not profile_id:
             raise AssistedImportError("observed model and profile required")
+        if gate.observed_model and gate.observed_model != observed_model:
+            raise AssistedImportError("imported observation differs from the model admitted by the gate")
+        if self.projection.get_contract(task) is None or self.projection.is_revoked("task", task):
+            raise AssistedImportError("import task is not an admitted, unrevoked task")
+        if scope is not None:
+            try:
+                check_owner_import(scope)
+            except DataScopeViolationError as exc:
+                raise AssistedImportError(f"owner import violates data scope: {exc}") from exc
 
         patch_digest = self.blob_store.seal(self.blob_store.stage(patch_bytes))
         usage_disp = "UNKNOWN" if opaque_usage else "OWNER_REPORTED"
@@ -109,6 +135,7 @@ class AssistedImportController:
                 or existing.patch_digest != patch_digest
                 or existing.observed_model != observed_model
                 or existing.profile_id != profile_id
+                or existing.usage_disposition != usage_disp
             ):
                 raise JournalConflictError("assisted import operation_key reused with changed payload")
             return existing

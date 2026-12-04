@@ -54,7 +54,9 @@ class VerifiedBundle:
 
 @dataclass(frozen=True)
 class BundleSearchOutcome:
-    status: str  # "VERIFIED_BUNDLE" | "BUDGET_EXHAUSTED_UNEXPLORED" | "NO_COMPATIBLE_BUNDLE"
+    # "VERIFIED_BUNDLE" | "NOT_INDEPENDENTLY_VERIFIED" (joint check passed without trust-custodian evidence)
+    # | "BUDGET_EXHAUSTED_UNEXPLORED" | "NO_COMPATIBLE_BUNDLE"
+    status: str
     bundle: VerifiedBundle | None
     reopened_candidates: tuple[str, ...]
     unexplored_combinations: tuple[dict[str, str], ...]
@@ -88,6 +90,8 @@ class BundleArchive:
         self.archived: dict[str, list[tuple[ModuleCandidate, ArchivedPrune]]] = {}
         self.edges: list[tuple[str, str, str]] = []  # (mod_a, mod_b, shared_interface)
         self.tried_keys: set[tuple[tuple[str, str], ...]] = set()
+        self.prune_history: list[ArchivedPrune] = []  # scoped prune reasons survive reopening (audit trail)
+        self.glue: dict[str, bytes] = {}  # exact integration glue by sha256, so a bundle can be rebuilt
         self.cursor: int = 0
         if self.storage_path is not None and self.storage_path.is_file():
             self._load()
@@ -128,6 +132,8 @@ class BundleArchive:
             },
             "edges": [list(e) for e in self.edges],
             "tried_keys": [[[m, cid] for m, cid in sorted(k)] for k in sorted(self.tried_keys)],
+            "prune_history": [[p.module_name, p.candidate_id, p.scoped_reason] for p in self.prune_history],
+            "glue_b64": {d: base64.b64encode(g).decode("ascii") for d, g in sorted(self.glue.items())},
             "cursor": self.cursor,
         }
         tmp = self.storage_path.parent / f".{self.storage_path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
@@ -175,6 +181,8 @@ class BundleArchive:
             tuple((pair[0], pair[1]) for pair in key)
             for key in data.get("tried_keys", [])
         }
+        self.prune_history = [ArchivedPrune(p[0], p[1], p[2]) for p in data.get("prune_history", [])]
+        self.glue = {d: base64.b64decode(g.encode("ascii")) for d, g in data.get("glue_b64", {}).items()}
         self.cursor = int(data.get("cursor", 0))
 
     def add_edge(self, mod_a: str, mod_b: str, shared_interface: str) -> None:
@@ -182,10 +190,16 @@ class BundleArchive:
         self._save()
 
     def register_candidate(self, cand: ModuleCandidate, *, pruned_reason: str | None = None) -> None:
+        known = [c for c in self.active.get(cand.module_name, [])] + [c for c, _ in self.archived.get(cand.module_name, [])]
+        for old in known:
+            if old.candidate_id == cand.candidate_id:
+                if old != cand:
+                    raise ValueError(f"candidate '{cand.candidate_id}' already registered with different content")
+                return  # idempotent re-registration
         if pruned_reason is not None:
-            self.archived.setdefault(cand.module_name, []).append(
-                (cand, ArchivedPrune(cand.module_name, cand.candidate_id, pruned_reason))
-            )
+            prune = ArchivedPrune(cand.module_name, cand.candidate_id, pruned_reason)
+            self.archived.setdefault(cand.module_name, []).append((cand, prune))
+            self.prune_history.append(prune)
         else:
             self.active.setdefault(cand.module_name, []).append(cand)
         self._save()
@@ -209,6 +223,7 @@ class BundleArchive:
         expected_tree_digest: str,
         selected_modules: dict[str, str],
         trust: TrustCustodian | None,
+        author_ids: frozenset[str] = frozenset(),
     ) -> bool:
         if not isinstance(evidence, JointVerificationEvidence):
             return False
@@ -216,8 +231,8 @@ class BundleArchive:
             return False
         if not evidence.sealed_product_digest or not evidence.build_record_digest:
             return False
-        if trust is None:
-            return False
+        if trust is None or evidence.verifier_receipt.signer_key_id in author_ids:
+            return False  # a trust custodian is required, and the verifier must not be a candidate author
         try:
             trust.verify_receipt(
                 evidence.verifier_receipt,
@@ -249,6 +264,7 @@ class BundleArchive:
         trust: TrustCustodian | None = None,
         require_signed_evidence: bool = False,
         max_unexplored_report: int = 32,
+        author_ids: frozenset[str] = frozenset(),
     ) -> BundleSearchOutcome:
         """Try local winners first; on shared-interface failure reopen archive and verify compatible bundle under finite budget."""
         if budget < 1:
@@ -260,15 +276,23 @@ class BundleArchive:
         reopened: list[str] = []
         used = 0
         glue_digest = hashlib.sha256(glue_bytes).hexdigest()
+        self.glue[glue_digest] = bytes(glue_bytes)
+        # A combination is only "already tried" for the same merge base and exact glue: corrected glue or an
+        # advanced base must be able to re-verify the same candidates.
+        ctx = hashlib.sha256(merge_base_oid.encode("utf-8") + b"\x00" + glue_digest.encode("ascii")).hexdigest()
+
+        def combo_key(combo: dict[str, ModuleCandidate]) -> tuple[tuple[str, str], ...]:
+            return (("@ctx", ctx),) + tuple((m, combo[m].candidate_id) for m in modules)
 
         def evaluate_combo(combo: dict[str, ModuleCandidate]) -> VerifiedBundle | None:
             nonlocal used
-            key = tuple((m, combo[m].candidate_id) for m in modules)
+            key = combo_key(combo)
             if key in self.tried_keys:
                 return None
             self.tried_keys.add(key)
             used += 1
             self.cursor += 1
+            self._save()  # the spent evaluation is durable BEFORE the joint verification effect runs
             expected_tree = compute_integrated_tree_digest(
                 merge_base_oid=merge_base_oid,
                 glue_bytes=glue_bytes,
@@ -282,6 +306,7 @@ class BundleArchive:
                     expected_tree_digest=expected_tree,
                     selected_modules=selected,
                     trust=trust,
+                    author_ids=author_ids,
                 ):
                     return None
                 return VerifiedBundle(
@@ -297,50 +322,70 @@ class BundleArchive:
                 # Plain booleans cannot establish verified joint build/verification under strict custody.
                 return None
             if raw_res is True:
+                # A bare author-side check is compatibility evidence only; VERIFIED needs trust-custodian evidence.
                 return VerifiedBundle(
                     bundle_id=f"bundle-{expected_tree[:12]}",
                     selected_modules=selected,
                     glue_digest=glue_digest,
                     rebuilt_tree_digest=expected_tree,
-                    verified=True,
+                    verified=False,
                 )
             return None
 
         # Phase 1: Try active (top local winners) combinations lazily.
+        def collect_unexplored(lists: list[list[ModuleCandidate]]) -> tuple[list[dict[str, str]], bool]:
+            found: list[dict[str, str]] = []
+            for prod in itertools.product(*lists):
+                combo = {m: c for m, c in zip(modules, prod)}
+                if combo_key(combo) in self.tried_keys:
+                    continue
+                if len(found) >= max_unexplored_report:
+                    return found, True
+                found.append({m: combo[m].candidate_id for m in modules})
+            return found, False
+
         active_lists = [sorted(self.active.get(m, []), key=lambda c: c.local_rank) for m in modules]
         if all(active_lists):
             for prod in itertools.product(*active_lists):
-                if used >= budget:
-                    break
                 combo = {m: c for m, c in zip(modules, prod)}
+                if combo_key(combo) in self.tried_keys:
+                    continue
+                if used >= budget:
+                    # Budget ran out before the local winners were exhausted: no shared counterexample exists yet,
+                    # so the archive is NOT reopened; report what is left unexplored.
+                    unexplored, more = collect_unexplored(active_lists)
+                    self._save()
+                    return BundleSearchOutcome(
+                        "BUDGET_EXHAUSTED_UNEXPLORED", None, (), tuple(unexplored), used, more, self.cursor
+                    )
                 verified = evaluate_combo(combo)
                 if verified is not None:
                     self._save()
-                    return BundleSearchOutcome("VERIFIED_BUNDLE", verified, tuple(reopened), (), used, False, self.cursor)
+                    return BundleSearchOutcome(
+                        "VERIFIED_BUNDLE" if verified.verified else "NOT_INDEPENDENTLY_VERIFIED",
+                        verified, tuple(reopened), (), used, False, self.cursor,
+                    )
 
-        # Phase 2: Local winners disagreed -> reopen archived alternatives on shared interface lazily!
         reopened.extend(self.reopen_for_interface_conflict(tuple(modules)))
         full_lists = [sorted(self.active.get(m, []), key=lambda c: c.local_rank) for m in modules]
 
-        unexplored: list[dict[str, str]] = []
-        has_more_unexplored = False
         if all(full_lists):
             for prod in itertools.product(*full_lists):
                 combo = {m: c for m, c in zip(modules, prod)}
-                key = tuple((m, combo[m].candidate_id) for m in modules)
-                if key in self.tried_keys:
+                if combo_key(combo) in self.tried_keys:
                     continue
                 if used >= budget:
-                    if len(unexplored) < max_unexplored_report:
-                        unexplored.append({m: combo[m].candidate_id for m in modules})
-                    else:
-                        has_more_unexplored = True
-                        break
-                    continue
+                    break
                 verified = evaluate_combo(combo)
                 if verified is not None:
                     self._save()
-                    return BundleSearchOutcome("VERIFIED_BUNDLE", verified, tuple(reopened), (), used, False, self.cursor)
+                    return BundleSearchOutcome(
+                        "VERIFIED_BUNDLE" if verified.verified else "NOT_INDEPENDENTLY_VERIFIED",
+                        verified, tuple(reopened), (), used, False, self.cursor,
+                    )
+            unexplored, has_more_unexplored = collect_unexplored(full_lists) if used >= budget else ([], False)
+        else:
+            unexplored, has_more_unexplored = [], False
 
         self._save()
         if unexplored or has_more_unexplored:

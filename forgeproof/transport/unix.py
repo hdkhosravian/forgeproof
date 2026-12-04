@@ -1,9 +1,10 @@
-"""Owner-scoped Linux Unix transport for the offline controller fixture."""
+"""Owner-scoped Unix transport (Linux SO_PEERCRED, macOS LOCAL_PEERCRED) for the offline controller fixture."""
 import os
 import socket
 import sqlite3
 import stat
 import struct
+import sys
 import time
 from pathlib import Path
 
@@ -20,8 +21,44 @@ def _directory(path, owner):
         raise ValueError('unsafe socket directory')
 
 
-def _peer_uid(connection):
-    return struct.unpack('iII', connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('iII')))[1]
+# macOS <sys/un.h>: SOL_LOCAL=0, LOCAL_PEERCRED=1 returns struct xucred (version, uid, ngroups, groups[16]).
+_DARWIN_SOL_LOCAL, _DARWIN_LOCAL_PEERCRED, _XUCRED_SIZE = 0, 1, 76
+
+
+def _peer_uid(connection, platform=None):
+    """Kernel-reported UID of the connected peer; fails closed on platforms without a qualified path."""
+    platform = sys.platform if platform is None else platform
+    if platform.startswith('linux'):
+        return struct.unpack('iII', connection.getsockopt(socket.SOL_SOCKET, getattr(socket, 'SO_PEERCRED', 17), struct.calcsize('iII')))[1]
+    if platform == 'darwin':
+        raw = connection.getsockopt(_DARWIN_SOL_LOCAL, _DARWIN_LOCAL_PEERCRED, _XUCRED_SIZE)
+        version, uid = struct.unpack_from('II', raw)
+        if len(raw) != _XUCRED_SIZE or version != 0:
+            raise PermissionError('unrecognized peer credential structure')
+        return uid
+    raise PermissionError('peer identity unavailable on this platform')
+
+
+# Typed, stable error codes. Clients retry only UNAVAILABLE; every other code is a terminal answer.
+STALE_VERSION, CONFLICT, DENIED, INVALID, UNAVAILABLE = 'STALE_VERSION', 'CONFLICT', 'DENIED', 'INVALID', 'UNAVAILABLE'
+
+
+def error_code(error, controller=None, principal=None, params=None):
+    from forgeproof.storage.sqlite import StateConflict
+    if isinstance(error, (PermissionError, LookupError)):
+        return DENIED
+    if isinstance(error, StateConflict):
+        expected, task = (params or {}).get('expected_version'), (params or {}).get('task')
+        if type(expected) is int and controller is not None:
+            try:
+                if controller.status(principal, task)['version'] != expected:
+                    return STALE_VERSION
+            except (LookupError, ValueError, TypeError, KeyError, AttributeError, sqlite3.Error):
+                pass
+        return CONFLICT
+    if isinstance(error, (ValueError, TypeError)):
+        return INVALID
+    return UNAVAILABLE
 
 
 def _receive(connection, timeout=3.0):
@@ -149,6 +186,7 @@ class FixtureSocketServer:
         connection, _ = self.socket.accept()
         with connection:
             connection.settimeout(3)
+            request = None
             try:
                 if _peer_uid(connection) != self.allowed_uid:
                     raise PermissionError('unauthorized peer')
@@ -161,9 +199,11 @@ class FixtureSocketServer:
                     self.assisted_importer,
                 )
                 _send(connection, {'ok': True, 'result': result})
-            except (ValueError, TypeError, LookupError, PermissionError, OSError, sqlite3.Error):
+            except (ValueError, TypeError, LookupError, PermissionError, OSError, sqlite3.Error) as error:
+                params = request.get('params') if type(request) is dict else None
+                code = error_code(error, self.controller, self.principal, params if type(params) is dict else None)
                 try:
-                    _send(connection, {'ok': False, 'error': 'request denied'})
+                    _send(connection, {'ok': False, 'error': 'request denied', 'code': code})
                 except OSError:
                     pass
             finally:

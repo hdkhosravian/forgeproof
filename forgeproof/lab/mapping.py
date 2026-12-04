@@ -41,6 +41,9 @@ class TaskMapping:
             if any(type(name) is not str or not _FILE.fullmatch(name) or type(data) is not bytes
                    for name, data in task.files.items()):
                 raise ValueError("unsafe file or invalid bytes")
+            # Case-insensitive filesystems would silently merge these into one approved file.
+            if len({name.casefold() for name in task.files}) != len(task.files) or any(len(n) > 128 for n in task.files):
+                raise ValueError("colliding or overlong file names")
         if not tasks:
             raise ValueError("no tasks")
         self.spec = SourceViewSpec()

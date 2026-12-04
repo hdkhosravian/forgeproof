@@ -18,6 +18,10 @@ class MissingPlatformInputError(ValueError):
     """Raised when a required dependency lacks an approved archive for the target platform."""
 
 
+class AmbiguousDependencyError(ValueError):
+    """Raised when more than one approved spec matches a dependency name for the target platform."""
+
+
 class UndeclaredDependencyError(ValueError):
     """Raised when resolution requests a dependency not declared in the approved manifest."""
 
@@ -104,14 +108,17 @@ class OfflineDependencyResolver:
             candidates = declared_by_name.get(name)
             if not candidates:
                 raise UndeclaredDependencyError(f"required dependency not declared in specs: {name}")
-            platform_match = next(
-                (spec for spec in candidates if manifest.target_platform in spec.supported_platforms),
-                None,
-            )
-            if platform_match is None:
+            matches = [spec for spec in candidates if manifest.target_platform in spec.supported_platforms]
+            if not matches:
                 raise MissingPlatformInputError(
                     f"dependency {name} has no input for platform {manifest.target_platform}"
                 )
+            if len(matches) > 1:
+                # A frozen graph must not depend on spec ordering to pick a version or archive.
+                raise AmbiguousDependencyError(
+                    f"dependency {name} has {len(matches)} approved specs for platform {manifest.target_platform}"
+                )
+            platform_match = matches[0]
             try:
                 raw = self._blobs.read(platform_match.sha256)
             except Exception as exc:

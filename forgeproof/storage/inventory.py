@@ -26,6 +26,7 @@ class StorageInventory:
         self.blob_store = blob_store
         self.auto_gc_enabled = False
         self._frozen_entities: set[str] = set()
+        self._extra_frozen: set[str] = set()  # entities frozen by caller-supplied roots, not journal-derived
 
     def verify_replay_roots(self, *, extra_roots: dict[str, str] | None = None) -> InventoryReport:
         """Check journal/witness continuity and verify every referenced payload blob.
@@ -57,7 +58,8 @@ class StorageInventory:
                 missing[digest] = tuple(sorted(entities))
                 frozen.update(entities)
 
-        self._frozen_entities.update(frozen)
+        self._frozen_entities = frozen  # a verified restore of the blob clears its dependents
+        self._extra_frozen = {e for e, d in (extra_roots or {}).items() if d in missing}
         return InventoryReport(
             verified_roots=frozenset(verified),
             missing_roots=missing,
@@ -69,8 +71,21 @@ class StorageInventory:
         return entity in self._frozen_entities
 
     def require_unfrozen(self, entity: str) -> None:
+        """Fail closed at a boundary: re-verify the entity's journaled payload roots now, not at last scan."""
         if self.journal.frozen:
             raise AuthorityFrozenError(self.journal.frozen_reason or "domain frozen")
+        digests = {
+            d for e in self.journal.read_entries() if e.entity == entity for d in e.payload_digests
+        }  # read_entries verifies continuity and freezes the domain on a missing interval
+        for digest in sorted(digests):
+            try:
+                self.blob_store.read(digest)
+            except (FileNotFoundError, BlobIntegrityError, ValueError, OSError):
+                self._frozen_entities.add(entity)
+                break
+        else:
+            if entity not in self._extra_frozen:
+                self._frozen_entities.discard(entity)
         if entity in self._frozen_entities:
             raise AuthorityFrozenError(
                 f"dependent decision graph for '{entity}' frozen due to missing payload"

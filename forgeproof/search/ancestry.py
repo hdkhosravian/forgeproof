@@ -52,7 +52,11 @@ class SearchAncestryStore:
         self.conn.close()
 
     def record_candidate(self, node: CandidateNode) -> CandidateNode:
-        """Record candidate immutably; never overwrites an existing eligible incumbent with a failed branch."""
+        """Record candidate immutably; never overwrites an existing eligible incumbent with a failed branch.
+
+        Re-recording an identical candidate is idempotent; reusing a candidate_id with different immutable
+        content is rejected instead of being silently ignored.
+        """
         self.conn.execute("BEGIN IMMEDIATE")
         try:
             self.conn.execute(
@@ -70,17 +74,25 @@ class SearchAncestryStore:
                     json.dumps(node.metrics, sort_keys=True),
                 ),
             )
-            if node.eligible and node.mandatory_passed:
+            stored = self.get_candidate(node.candidate_id)
+            assert stored is not None
+            immutable = ("task", "patch_digest", "subject_digest", "mechanism_family", "parent_ids", "exposure_ids")
+            if any(getattr(stored, f) != getattr(node, f) for f in immutable) or (
+                json.dumps(stored.metrics, sort_keys=True) != json.dumps(node.metrics, sort_keys=True)
+            ):
+                raise ValueError(f"candidate_id '{node.candidate_id}' already recorded with different immutable content")
+            # Incumbent eligibility follows the STORED row (a later invalidation must not be undone by a replay).
+            if stored.eligible and stored.mandatory_passed:
                 existing = self.conn.execute(
-                    "SELECT candidate_id FROM search_incumbents WHERE task=?", (node.task,)
+                    "SELECT candidate_id FROM search_incumbents WHERE task=?", (stored.task,)
                 ).fetchone()
                 if existing is None:
                     self.conn.execute(
                         "INSERT INTO search_incumbents(task, candidate_id) VALUES (?, ?)",
-                        (node.task, node.candidate_id),
+                        (stored.task, stored.candidate_id),
                     )
             self.conn.execute("COMMIT")
-            return node
+            return stored
         except BaseException:
             if self.conn.in_transaction:
                 self.conn.execute("ROLLBACK")
@@ -141,16 +153,18 @@ class SearchAncestryStore:
         ).fetchall()
         return [self._row_to_node(r) for r in rows]
 
-    def _ancestors(self, candidate_id: str, seen: set[str] | None = None) -> set[str]:
-        seen = seen or set()
-        if candidate_id in seen:
-            return seen
-        seen.add(candidate_id)
-        node = self.get_candidate(candidate_id)
-        if node is None:
-            return seen
-        for parent in node.parent_ids:
-            self._ancestors(parent, seen)
+    def _ancestors(self, candidate_id: str) -> set[str]:
+        """Candidate plus all transitive parents (iterative; unknown parent ids still count as shared ancestry)."""
+        seen: set[str] = set()
+        stack = [candidate_id]
+        while stack:
+            cid = stack.pop()
+            if cid in seen:
+                continue
+            seen.add(cid)
+            node = self.get_candidate(cid)
+            if node is not None:
+                stack.extend(node.parent_ids)
         return seen
 
     def _inherited_exposures(self, ancestor_ids: set[str]) -> set[str]:
@@ -167,7 +181,11 @@ class SearchAncestryStore:
         b = self.get_candidate(cand_b)
         if a is None or b is None:
             return False
-        if a.candidate_id == b.candidate_id or a.patch_digest == b.patch_digest:
+        if (
+            a.candidate_id == b.candidate_id
+            or a.patch_digest == b.patch_digest
+            or a.subject_digest == b.subject_digest  # copied branch yielding the identical subject
+        ):
             return False
         if a.mechanism_family == b.mechanism_family:
             return False

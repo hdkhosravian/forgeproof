@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from functools import cmp_to_key
 
 from .ancestry import CandidateNode, SearchAncestryStore
 
@@ -43,6 +44,10 @@ def evaluate_quality_mode(
     """
     if mode not in ("standard", "high"):
         raise ValueError(f"unsupported quality mode '{mode}'")
+    if type(min_distinct_for_high) is not int or min_distinct_for_high < 1:
+        raise ValueError("min_distinct_for_high must be a positive integer")
+    if type(tie_epsilon) not in (int, float) or not math.isfinite(tie_epsilon) or tie_epsilon < 0:
+        raise ValueError("tie_epsilon must be finite and non-negative")
 
     eligible = [c for c in ancestry.list_candidates(task) if c.eligible and c.mandatory_passed]
     if not eligible:
@@ -115,19 +120,23 @@ def evaluate_quality_mode(
                     reason=f"candidate '{c.candidate_id}' missing required ranking metric '{m}'",
                 )
 
-    def sort_key(cand: CandidateNode) -> tuple:
-        parts = []
+    def compare(x: CandidateNode, y: CandidateNode) -> int:
+        # Strict priority order, but a difference inside the measurement tolerance does not decide the
+        # comparison: it falls through to the next configured metric (noisy ties must not outrank priorities).
         for metric, higher_better in active_metrics:
-            val = float(cand.metrics[metric])
-            parts.append(-val if higher_better else val)
-        parts.append(cand.candidate_id)
-        return tuple(parts)
+            dx, dy = float(x.metrics[metric]), float(y.metrics[metric])
+            if abs(dx - dy) > tie_epsilon:
+                return (-1 if dx > dy else 1) if higher_better else (-1 if dx < dy else 1)
+        return (x.candidate_id > y.candidate_id) - (x.candidate_id < y.candidate_id)
 
-    ranked = sorted(eligible, key=sort_key)
-    top, second = ranked[0], ranked[1]
+    ranked = sorted(eligible, key=cmp_to_key(compare))
+    top = ranked[0]
+    # Byte-identical copies are one alternative, not a tie between two.
+    rivals = [c for c in ranked[1:] if c.patch_digest != top.patch_digest and c.subject_digest != top.subject_digest]
+    second = rivals[0] if rivals else None
 
     # Check if top two are within tie_epsilon across all active ranking dimensions -> reasoned tie.
-    is_tie = all(
+    is_tie = second is not None and all(
         abs(float(top.metrics[m]) - float(second.metrics[m])) <= tie_epsilon
         for m, _ in active_metrics
     )

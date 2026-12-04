@@ -11,6 +11,7 @@ from forgeproof.authority.journal import AuthorityJournal, JournalConflictError
 from forgeproof.core.canonical import canonical_json
 
 VALID_CUSTODY_CLASSES = frozenset({"dev", "restricted_promotion", "sealed_final"})
+_CUSTODY_STRICTNESS = {"dev": 0, "restricted_promotion": 1, "sealed_final": 2}
 
 
 class QueryBudgetExhaustedError(RuntimeError):
@@ -45,9 +46,14 @@ class EvaluationQueryCustodian:
         *,
         holdout_limits: dict[str, int],
         authorized_custodians: frozenset[str],
+        holdout_custody: dict[str, str] | None = None,
     ):
         self.journal = journal
         self.holdout_limits = dict(holdout_limits)
+        # A holdout's custody class is bound by the custodian, so a caller cannot ask for a weaker one.
+        self.holdout_custody = dict(holdout_custody or {})
+        if any(h not in self.holdout_limits or c not in VALID_CUSTODY_CLASSES for h, c in self.holdout_custody.items()):
+            raise ValueError("holdout_custody must name known holdouts with valid custody classes")
         self.authorized_custodians = frozenset(authorized_custodians)
         self._lock = threading.Lock()
         self._outputs: dict[str, dict[str, Any]] = {}
@@ -165,6 +171,9 @@ class EvaluationQueryCustodian:
         )
         if effective_custody not in VALID_CUSTODY_CLASSES:
             raise ValueError(f"invalid custody_class '{effective_custody}'")
+        bound = self.holdout_custody.get(holdout_id)
+        if bound is not None and _CUSTODY_STRICTNESS[bound] > _CUSTODY_STRICTNESS[effective_custody]:
+            effective_custody = bound
         if effective_custody == "sealed_final" and not sealed_final:
             sealed_final = True
 

@@ -11,6 +11,7 @@ import time
 import unittest
 from pathlib import Path
 
+from authority_support import publish_covered
 from forgeproof.authority.crypto import ed25519_generate_keypair
 from forgeproof.authority.evidence import EvidenceLedger
 from forgeproof.authority.journal import AuthorityFrozenError, AuthorityJournal
@@ -270,7 +271,7 @@ class Section2AuthorityCustodyTests(unittest.TestCase):
 
                 # Cross-task settlement MUST fail without writing to the journal or mutating task-A.
                 with self.assertRaises(FenceViolationError):
-                    sm.settle(effect_key="eff-A", task="task-B", settlement="ABSENT")
+                    sm.settle(effect_key="eff-A", task="task-B", settlement="ABSENT", live_incarnation=inc1)
                 self.assertEqual(journal.verify_continuity().sequence, seq_before)
 
                 # Cross-task lease closure MUST fail without closing lease-A or writing to journal.
@@ -482,6 +483,7 @@ class Section2AuthorityCustodyTests(unittest.TestCase):
                     "--key-id", "owner-1",
                     "--compromised-at-seq", "1",
                     "--reason", "compromised",
+                    "--custodian-private-key-hex", root_sk.hex(),
                 ],
                 check=True, capture_output=True, text=True,
             )
@@ -608,7 +610,7 @@ class Section2AuthorityCustodyTests(unittest.TestCase):
                 ev = EvidenceLedger(journal, proj)
                 mb = JournaledMailbox(journal, proj, leases, ev)
                 pkt_blob = blobs.seal(blobs.stage(b"packet-bytes"))
-                pub = mb.publish(
+                pub = publish_covered(mb,
                     task="task-rel",
                     packet_id="pkt-rel-1",
                     recipient="bob",

@@ -7,6 +7,7 @@ import threading
 import unittest
 from pathlib import Path
 
+from authority_support import publish_covered
 from forgeproof.authority.evidence import EvidenceLedger
 from forgeproof.authority.journal import AuthorityJournal
 from forgeproof.authority.leases import LeaseManager, SuspendAwareClock
@@ -199,7 +200,7 @@ class S6LearningRegistryOpsTests(unittest.TestCase):
         # T091: Active tasks stay pinned to R while next task sees R+1; executable & self-approval rejected; canary rollback works.
         reg = ReleaseRegistry(self.journal)
         r1 = DeclarativeRelease("rel-1", 1, "repo/demo", "lab-1", "rev-1", "dig1", "prof1")
-        r2 = DeclarativeRelease("rel-2", 2, "repo/demo", "lab-1", "rev-1", "dig2", "prof1", canary_percentage=10)
+        r2 = DeclarativeRelease("rel-2", 2, "repo/demo", "lab-1", "rev-1", "dig2", "prof1", canary_percentage=100)  # T091: 100% canary => next task is eligible (<100 routes by task-id hash)
         v1 = reg.install_release(r1, expected_pointer_version=0, operation_key="inst-1")
         self.assertEqual(v1, 1)
         reg.pin_task("active-task", "repo/demo")
@@ -236,7 +237,7 @@ class S6LearningRegistryOpsTests(unittest.TestCase):
         ev = EvidenceLedger(self.journal, self.proj)
         mb = JournaledMailbox(self.journal, self.proj, lm, ev)
         m_blob = self.blobs.seal(self.blobs.stage(b'{"pkt":"p92"}'))
-        mb.publish(
+        publish_covered(mb,
             task="t-affected", packet_id="pkt-92", recipient="alice", manifest_blob=m_blob, subject="s1",
             expected_trust_revision=self.proj.trust_revision(), expected_contract_version=1, expected_plan_version=1,
             expected_evidence_revision=0, epoch_id="ep-bad", incarnation=1, lease_id="l-bad",
@@ -272,6 +273,14 @@ class S6LearningRegistryOpsTests(unittest.TestCase):
             PairedArmObservation("t2", "f2", "s1", True, "incumbent", False, "REJECTED", False, False, 1.0),
             PairedArmObservation("t2", "f2", "s1", True, "refined", True, "ACCEPTED", True, False, 1.1),
             PairedArmObservation("t2", "f2", "s1", True, "library_off", False, "REJECTED", False, False, 1.1),
+            # Two more families with a clear gain: with only t1/t2 the family-bootstrap lower bound is exactly 0.0,
+            # which still includes "no improvement" and must not promote (T093).
+            PairedArmObservation("t3", "f4", "s1", True, "incumbent", False, "REJECTED", False, False, 1.0),
+            PairedArmObservation("t3", "f4", "s1", True, "refined", True, "ACCEPTED", True, False, 1.1),
+            PairedArmObservation("t3", "f4", "s1", True, "library_off", False, "REJECTED", False, False, 1.1),
+            PairedArmObservation("t4", "f5", "s1", True, "incumbent", False, "REJECTED", False, False, 1.0),
+            PairedArmObservation("t4", "f5", "s1", True, "refined", True, "ACCEPTED", True, False, 1.1),
+            PairedArmObservation("t4", "f5", "s1", True, "library_off", False, "REJECTED", False, False, 1.1),
             PairedArmObservation("t-ood", "f3", "ood", False, "incumbent", True, "CENSORED_UNOBSERVED", False, False, 1.0),
         ]
         assess = evaluate_paired_arms(paired_obs, tested_scope=("python-std",))

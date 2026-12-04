@@ -1,4 +1,10 @@
-"""Linux worker host qualification, image digest pinning, and disposable guest teardown (T051)."""
+"""Linux worker host qualification, image digest pinning, and disposable guest teardown (T051).
+
+Honesty note: this module models a qualified worker host. A guest is a per-lease scratch directory plus
+(optionally) an OS subprocess; NO KVM/QEMU guest is launched, so `teardown_guest` proves scratch wipe and
+lease-bound cleanup only, not VM teardown. `profile` fields are declared by the operator and are not
+observed from the machine. Real VM isolation requires a separately qualified KVM/QEMU supervisor.
+"""
 from __future__ import annotations
 
 import hashlib
@@ -58,6 +64,8 @@ class QualifiedWorkerHost:
             or not _HEX64.fullmatch(profile.image_digest)
             or profile.image_digest not in approved_image_digests
             or profile.service_identity != expected_service_identity
+            or type(profile.isolation_backend) is not str
+            or not profile.isolation_backend
             or not profile.boot_path
         ):
             raise HostQualificationError("worker host profile failed qualification")
@@ -67,6 +75,12 @@ class QualifiedWorkerHost:
         self.work_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self._guests: dict[str, GuestInstance] = {}
         self.teardown_log: list[str] = []
+        self.teardown_failures: list[str] = []
+
+    @property
+    def provides_vm_isolation(self) -> bool:
+        """Always False: no hypervisor launcher exists in this repo; guests are scratch-dir/process fixtures."""
+        return False
 
     def launch_guest(self, *, lease_id: str, incarnation: int, connected: bool = True) -> GuestInstance:
         """Launch a fresh disposable guest bound to a valid live lease."""
@@ -99,8 +113,9 @@ class QualifiedWorkerHost:
             raise HostQualificationError("guest is not active")
         try:
             self.lease_manager.validate_lease(guest.lease_id, incarnation=incarnation, connected=connected)
-        except LeaseExpiredError:
-            self.teardown_guest(guest_id, reason="lease_expired")
+        except Exception as exc:
+            # Expired, fenced, revoked or stale-incarnation leases all end the guest.
+            self.teardown_guest(guest_id, reason="lease_expired" if isinstance(exc, LeaseExpiredError) else "lease_invalid")
             raise
         return action(guest.scratch_root)
 
@@ -116,12 +131,16 @@ class QualifiedWorkerHost:
             self.teardown_guest(guest_id, reason="expiry_watchdog")
             return True
 
-    def teardown_guest(self, guest_id: str, *, reason: str = "completed") -> None:
+    def teardown_guest(self, guest_id: str, *, reason: str = "completed") -> bool:
+        """Wipe guest scratch once. Returns True only if the scratch tree is observed gone."""
         guest = self._guests.get(guest_id)
         if guest is None:
-            return
+            return True
+        if not guest.active:
+            return not guest.scratch_root.exists()
         if guest.scratch_root.exists():
             shutil.rmtree(guest.scratch_root, ignore_errors=True)
+        wiped = not guest.scratch_root.exists()
         self._guests[guest_id] = GuestInstance(
             guest_id=guest.guest_id,
             host_id=guest.host_id,
@@ -132,6 +151,14 @@ class QualifiedWorkerHost:
             active=False,
         )
         self.teardown_log.append(f"{guest_id}:{reason}")
+        if not wiped:
+            self.teardown_failures.append(guest_id)
+        return wiped
+
+    def guest_torn_down(self, guest_id: str) -> bool:
+        """Observed (not assumed) teardown: guest inactive and its scratch tree gone."""
+        guest = self._guests.get(guest_id)
+        return guest is not None and not guest.active and not guest.scratch_root.exists()
 
     def active_guest_count(self) -> int:
         return sum(1 for g in self._guests.values() if g.active)

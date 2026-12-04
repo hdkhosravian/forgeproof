@@ -2,15 +2,15 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import re
 import subprocess
 import tempfile
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
-from .tree import TreeEntry, TreeRejected, commit_tree_oid, inspect_tree_object
+from .tree import TreeEntry, TreeRejected, _read_verified_object, commit_tree_oid, git_env, inspect_tree_object
 
 _MODE_HEADER_RE = re.compile(rb"^(?:old mode|new mode) ([0-9]{6})\r?$", re.MULTILINE)
 
@@ -37,11 +37,18 @@ def _normalize_path_collection(paths: Iterable[str], name: str) -> frozenset[str
     return frozenset(items)
 
 
-def _match_path(path: str, path_set: frozenset[str], *, case_sensitive: bool) -> bool:
-    if case_sensitive:
-        return path in path_set
-    folded = path.casefold()
-    return any(p.casefold() == folded for p in path_set)
+def _path_key(path: str, case_sensitive: bool) -> str:
+    # Unicode-normalizing targets treat NFC/NFD spellings as one path.
+    normalized = unicodedata.normalize("NFC", path)
+    return normalized if case_sensitive else normalized.casefold()
+
+def _match_path(path: str, path_set: frozenset[str], *, case_sensitive: bool, prefix: bool = False) -> bool:
+    key = _path_key(path, case_sensitive)
+    for item in path_set:
+        base = _path_key(item, case_sensitive).rstrip("/")
+        if key == base or (prefix and key.startswith(base + "/")):
+            return True
+    return False
 
 
 def _git(repo: Path, *args: str, data: bytes | None = None, env: dict[str, str] | None = None) -> bytes:
@@ -50,7 +57,7 @@ def _git(repo: Path, *args: str, data: bytes | None = None, env: dict[str, str] 
         input=data,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        env=env,
+        env=env if env is not None else git_env(),
         check=False,
     )
     if proc.returncode != 0:
@@ -82,19 +89,22 @@ def _apply_patch_in_isolated_repo(
     with tempfile.TemporaryDirectory(prefix="forgeproof-patch-") as tmp:
         tmp_root = Path(tmp)
         scratch_bare = tmp_root / "scratch.git"
-        # Clone objects into an isolated bare repository so the source repo is never mutated.
-        proc = subprocess.run(
-            ["git", "clone", "-q", "--bare", "--shared", str(repo_path), str(scratch_bare)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            check=False,
-        )
-        if proc.returncode != 0:
-            raise PatchRejected(f"isolated bare clone failed: {proc.stderr.decode('utf-8', errors='replace').strip()}")
-
+        # Fresh empty-template object database holding only blobs re-verified against their pinned IDs.
+        _git(tmp_root, "init", "-q", "--bare", "--template=", str(scratch_bare), env=git_env())
         index_file = tmp_root / "index"
-        env = {**os.environ, "GIT_INDEX_FILE": str(index_file)}
-        _git(scratch_bare, "read-tree", base_tree, env=env)
+        env = {**git_env(), "GIT_INDEX_FILE": str(index_file)}
+        records = bytearray()
+        try:
+            for entry in base_entries:
+                blob = _read_verified_object(repo_path, "blob", entry.oid)
+                if _git(scratch_bare, "hash-object", "-w", "--stdin", data=blob).decode("ascii").strip() != entry.oid:
+                    raise PatchRejected("copied base blob changed identity")
+                records += f"{entry.mode} {entry.oid}\t{entry.path}".encode("utf-8") + b"\0"
+        except TreeRejected as exc:
+            raise PatchRejected(str(exc)) from exc
+        _git(scratch_bare, "update-index", "--add", "-z", "--index-info", data=bytes(records), env=env)
+        if _git(scratch_bare, "write-tree", env=env).decode("ascii").strip() != base_tree:
+            raise PatchRejected("reconstructed base tree differs from the pinned base")
         _git(scratch_bare, "apply", "--cached", "--binary", "-", data=patch, env=env)
         final_tree = _git(scratch_bare, "write-tree", env=env).decode("ascii", errors="strict").strip()
 
@@ -182,15 +192,18 @@ def _check_scope_and_modes(
     for status, old_mode, new_mode, src_path, dst_path in diff_records:
         touched = [src_path] + ([dst_path] if dst_path is not None else [])
         for path in touched:
-            if _match_path(path, protected_paths, case_sensitive=case_sensitive):
+            if _match_path(path, protected_paths, case_sensitive=case_sensitive, prefix=True):
                 raise PatchRejected(f"patch touches protected path: {path}")
             if not _match_path(path, allowed_paths, case_sensitive=case_sensitive):
                 raise PatchRejected(f"patch modifies out-of-scope path: {path}")
         if status.startswith(("M", "R", "C")) and old_mode != new_mode:
             raise PatchRejected(f"mode change rejected for {src_path}: {old_mode} -> {new_mode}")
+        # Adding, removing or moving an executable file is a mode change of the tree.
+        if (status.startswith("D") and old_mode == "100755") or (not status.startswith(("M", "D")) and new_mode == "100755"):
+            raise PatchRejected(f"executable file addition or removal rejected: {src_path}")
 
     for path in changed_paths:
-        if _match_path(path, protected_paths, case_sensitive=case_sensitive):
+        if _match_path(path, protected_paths, case_sensitive=case_sensitive, prefix=True):
             raise PatchRejected(f"patch touches protected path: {path}")
         if not _match_path(path, allowed_paths, case_sensitive=case_sensitive):
             raise PatchRejected(f"patch modifies out-of-scope path: {path}")

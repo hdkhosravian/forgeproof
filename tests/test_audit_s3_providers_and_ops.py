@@ -290,6 +290,7 @@ class Section3ProvidersAndOpsTests(unittest.TestCase):
         cfg.write_text(json.dumps(original_cfg), encoding="utf-8")
 
         install_trusted_user_deployment(
+            pin=None,
             config_path=cfg, backup_path=bak, binary_path=binary, expected_binary_sha256=sha,
             plugin_entrypoint="forgeproof/v1", socket_dir=sock_dir, plugin_options={"socket": "/tmp/s"},
         )
@@ -306,11 +307,13 @@ class Section3ProvidersAndOpsTests(unittest.TestCase):
 
         # Re-installing same entrypoint or failing with a conflicting entrypoint MUST NOT clobber original backup!
         install_trusted_user_deployment(
+            pin=None,
             config_path=cfg, backup_path=bak, binary_path=binary, expected_binary_sha256=sha,
             plugin_entrypoint="forgeproof/v1", socket_dir=sock_dir,
         )
         with self.assertRaises(DeploymentError):
             install_trusted_user_deployment(
+                pin=None,
                 config_path=cfg, backup_path=bak, binary_path=binary, expected_binary_sha256=sha,
                 plugin_entrypoint="forgeproof/v2", socket_dir=sock_dir,
             )

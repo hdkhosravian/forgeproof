@@ -167,13 +167,24 @@ class PinAndErasureManager:
             if e.event_type == "DATA_ERASED_TOMBSTONE"
         )
 
+    def _erasure_closure(self, erased: frozenset[str]) -> set[str]:
+        """Erased digests plus everything derived from them (traces, claims); caller holds the lock."""
+        out = set(erased)
+        stack = list(erased)
+        while stack:
+            for nxt in self._derived_links.get(stack.pop(), ()):
+                if nxt not in out:
+                    out.add(nxt)
+                    stack.append(nxt)
+        return out
+
     def replay_erasure_tombstones(self) -> tuple[str, ...]:
         """Purge any re-materialized blob bytes from an old backup that match a journaled tombstone."""
         purged: list[str] = []
         with self.journal.sequenced(), self._lock:
             erased = self.erased_digests()
             self._sync_from_journal_locked()
-            for digest in sorted(erased):
+            for digest in sorted(self._erasure_closure(erased)):  # derived trace bytes are purged too
                 if not _HEX64.fullmatch(digest):
                     continue
                 path = self.blob_store.blobs / digest
@@ -239,8 +250,8 @@ class PinAndErasureManager:
                 for e in entries
                 for d in e.payload_digests
             }
-            erased = frozenset(
-                e.entity for e in entries if e.event_type == "DATA_ERASED_TOMBSTONE"
+            erased = self._erasure_closure(
+                frozenset(e.entity for e in entries if e.event_type == "DATA_ERASED_TOMBSTONE")
             )
             for digest in candidate_digests:
                 _require_hex64(digest)

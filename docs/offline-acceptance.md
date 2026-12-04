@@ -6,6 +6,8 @@ Run `python3.12 -m unittest discover -s tests -p test_offline_acceptance.py` for
 
 The following catalog IDs are **partially exercised**, not declared fully passed:
 
+Each ID is named in a test: `test_at_r01_*`, `test_at_c02_*`, `test_at_f01_*` and `test_at_f11_*` in `tests/test_audit_fix_t022_t039.py` (the first, third and fourth through the same fixture server and CLI used above); `test_fixture_receipts.py`, `test_build_binding.py`, `test_patch_scope.py` and `test_git_tree.py` supply the earlier observations.
+
 | Fixture | Local observations | Remaining catalog evidence |
 | --- | --- | --- |
 | AT-R01 | Different sealed subject bytes cannot use the original signed build and receipt; ordinary fake-attempt completion preserves its receipt in `test_fixture_receipts.py`. | The fixed recipe has no generated-input variation; two generated-output builds and actual lease-completion semantics need their later qualified fixtures. |

@@ -43,7 +43,7 @@ class Section4SearchAndBundlesTests(unittest.TestCase):
             require_distinct_witness_domain=True,
         )
         proj = AuthorityProjection(self.root / "p41.db", journal)
-        trust = TrustCustodian(journal, proj)
+        trust = TrustCustodian(journal, proj, require_authenticated_custodian=False)
         v_priv, v_pub = ed25519_generate_keypair()
         trust.enroll_key(custodian_id="c", key_id="ver-1", role="verifier", public_key=v_pub, operation_key="enr-v1")
 
@@ -212,6 +212,7 @@ class Section4SearchAndBundlesTests(unittest.TestCase):
             waves=[w_dup, w_dup],
             required_powered_no_gain_waves=2,
             residual_risk_reviewer_approved=True,
+            expired=True,  # T081: shortfall is emitted on expiry; before expiry the decision is EXTREME_PENDING
         )
         self.assertEqual(res_dup.status, "QUALITY_SHORTFALL")
         self.assertEqual(res_dup.powered_no_gain_waves_for_incumbent, 1)

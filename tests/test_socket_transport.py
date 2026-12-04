@@ -20,7 +20,7 @@ class Counter:
 class SocketTransportTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.path = Path(self.temp.name) / 'controller.sock'
+        self.path = Path(os.path.realpath(self.temp.name)) / 'controller.sock'
         self.counter = Counter()
 
     def tearDown(self):
@@ -70,8 +70,8 @@ class FixtureCliTest(unittest.TestCase):
         import subprocess
         import sys
         self.temp = tempfile.TemporaryDirectory()
-        self.path = Path(self.temp.name) / 'controller.sock'
-        self.db = Path(self.temp.name) / 'state.db'
+        self.path = Path(os.path.realpath(self.temp.name)) / 'controller.sock'
+        self.db = Path(os.path.realpath(self.temp.name)) / 'state.db'
         self.process = subprocess.Popen([sys.executable, '-m', 'forgeproof.transport.fixture_server',
             '--socket', str(self.path), '--db', str(self.db)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.assertEqual(self.process.stdout.readline().strip(), 'READY')

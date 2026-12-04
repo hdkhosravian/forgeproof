@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import random
+from collections import Counter
 from dataclasses import dataclass
 
 REVIEW_OUTCOMES = frozenset({"ACCEPTED", "REJECTED", "MERGED_THEN_REVERTED", "CENSORED_UNOBSERVED"})
@@ -45,6 +46,8 @@ class PairedPromotionAssessment:
     incumbent_gain_ci95: tuple[float, float] = (0.0, 0.0)
     experience_gain_ci95: tuple[float, float] = (0.0, 0.0)
     cost_ratio: float = 0.0
+    # Reviewer outcomes per arm over the matched tasks; censored outcomes are counted, never imputed.
+    review_outcomes_by_arm: tuple[tuple[str, tuple[tuple[str, int], ...]], ...] = ()
 
 
 def _family_bootstrap_ci(
@@ -79,6 +82,7 @@ def evaluate_paired_arms(
     min_gain_over_library_off: float = 0.02,
     max_allowed_regressions: int = 0,
     min_families: int = 2,
+    max_refined_rejections_over_incumbent: int = 0,
     min_observed_refined_reviews: int = 1,
     min_skill_uses: int = 1,
     max_allowed_skill_misuses: int = 0,
@@ -96,14 +100,22 @@ def evaluate_paired_arms(
     ):
         if type(val) not in (int, float) or not math.isfinite(float(val)):
             raise ValueError(f"{param_name} must be finite")
+    if min_ci95_lower < 0.0:
+        raise ValueError("min_ci95_lower must be >= 0 so a CI containing zero can never promote")
     if max_cost_ratio is not None and (
         type(max_cost_ratio) not in (int, float) or not math.isfinite(float(max_cost_ratio)) or max_cost_ratio <= 0.0
     ):
         raise ValueError("max_cost_ratio must be a positive finite number or None")
 
+    # A family bootstrap over a single family has zero width and would fake certainty.
+    if type(min_families) is not int or min_families < 2:
+        raise ValueError("min_families must be an integer >= 2")
+
     seen_keys: set[tuple[str, str]] = set()
     task_families: dict[str, str] = {}
     for obs in observations:
+        if any(type(v) is not bool for v in (obs.in_distribution, obs.tests_passed, obs.skill_used, obs.skill_misused)):
+            raise ValueError(f"boolean fields must be real bools for task '{obs.task_id}'")
         if obs.arm not in VALID_ARMS:
             raise ValueError(f"invalid arm '{obs.arm}'")
         if obs.review_outcome not in REVIEW_OUTCOMES:
@@ -183,6 +195,16 @@ def evaluate_paired_arms(
         1 for t in common_tasks if by_arm["refined"][t].review_outcome != "CENSORED_UNOBSERVED"
     )
     reverted = sum(1 for o in observations if o.review_outcome == "MERGED_THEN_REVERTED")
+    # Matched-arm contamination checks: the library-off control must not use skills.
+    library_off_skill_uses = sum(1 for t in common_tasks if by_arm["library_off"][t].skill_used)
+    # Out-of-distribution work must stay on the safe incumbent default, never the refined or library-off arm.
+    ood_non_incumbent = sum(1 for o in observations if not o.in_distribution and o.arm != "incumbent")
+    review_counts = {
+        arm: Counter(by_arm[arm][t].review_outcome for t in common_tasks)
+        for arm in ("incumbent", "refined", "library_off")
+    }
+    refined_rejections = review_counts["refined"]["REJECTED"]
+    incumbent_rejections = review_counts["incumbent"]["REJECTED"]
 
     inc_total_cost = sum(float(by_arm["incumbent"][t].resource_cost) for t in common_tasks)
     ref_total_cost = sum(float(by_arm["refined"][t].resource_cost) for t in common_tasks)
@@ -204,10 +226,17 @@ def evaluate_paired_arms(
         reasons.append("insufficient_gain_over_incumbent")
     if exp_gain < min_gain_over_library_off:
         reasons.append("insufficient_gain_over_library_off")
-    if inc_gain_ci95[0] < min_ci95_lower or exp_gain_ci95[0] < min_ci95_lower:
+    # Strict: a lower bound exactly at the threshold (0.0 by default) still includes "no improvement".
+    if inc_gain_ci95[0] <= min_ci95_lower or exp_gain_ci95[0] <= min_ci95_lower:
         reasons.append("family_uncertainty_below_threshold")
     if regressions > max_allowed_regressions:
         reasons.append(f"regressions_exceeded:{regressions}>{max_allowed_regressions}")
+    if library_off_skill_uses > 0:
+        reasons.append(f"library_off_arm_used_skills:{library_off_skill_uses}")
+    if ood_non_incumbent > 0:
+        reasons.append(f"ood_work_not_on_incumbent:{ood_non_incumbent}")
+    if refined_rejections - incumbent_rejections > max_refined_rejections_over_incumbent:
+        reasons.append(f"refined_review_rejections_exceed_incumbent:{refined_rejections}>{incumbent_rejections}")
     if reverted > 0:
         reasons.append(f"reverted_outcomes_present:{reverted}")
     if max_cost_ratio is not None and cost_ratio > max_cost_ratio:
@@ -236,4 +265,7 @@ def evaluate_paired_arms(
         incumbent_gain_ci95=inc_gain_ci95,
         experience_gain_ci95=exp_gain_ci95,
         cost_ratio=round(cost_ratio, 6) if math.isfinite(cost_ratio) else math.inf,
+        review_outcomes_by_arm=tuple(
+            (arm, tuple(sorted(counts.items()))) for arm, counts in sorted(review_counts.items())
+        ),
     )

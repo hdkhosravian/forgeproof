@@ -34,6 +34,8 @@ class ScopedObjectStore:
     def set_principal_access(self, principal: str, *, classification: str, views: set[str] | frozenset[str]) -> None:
         if classification not in self._CLASS_RANK:
             raise ValueError(f"unknown classification '{classification}'")
+        if isinstance(views, (str, bytes)):
+            raise ValueError("views must be a collection of view ids, not a string")
         self._principal_classification[principal] = classification
         self._principal_views[principal] = set(views)
 
@@ -50,8 +52,8 @@ class ScopedObjectStore:
     ) -> str:
         if classification not in self._CLASS_RANK:
             raise ValueError(f"unknown classification '{classification}'")
-        if not required_views:
-            raise ValueError("object must declare non-empty required_views")
+        if isinstance(required_views, (str, bytes)) or not required_views:
+            raise ValueError("object must declare non-empty required_views as a collection of view ids")
         digest = self.blob_store.seal(self.blob_store.stage(data))
         for child in nested_digests:
             if child not in self._objects:
@@ -96,21 +98,34 @@ class ScopedObjectStore:
         meta = self._objects.get(digest)
         if meta is None:
             raise SourceAccessDeniedError("object unavailable")
-        # A digest confers identity ONLY, never authorization.
+        # A digest confers identity ONLY, never authorization. Denials below are uniform so a caller who
+        # merely knows a digest cannot distinguish "unknown" from "not in your view" or learn view ids.
         principal_cls = self._principal_classification.get(principal)
         if principal_cls not in self._CLASS_RANK:
-            raise SourceAccessDeniedError(f"principal '{principal}' lacks valid classification clearance")
+            raise SourceAccessDeniedError("object unavailable")
         live_views = self._principal_views.get(principal, set())
         required, required_rank = self._transitive_views_and_rank(digest)
         if self._CLASS_RANK[principal_cls] < required_rank:
-            raise SourceAccessDeniedError(
-                f"principal '{principal}' classification '{principal_cls}' below required transitive clearance"
-            )
+            raise SourceAccessDeniedError("object unavailable")
         if not required.issubset(live_views):
-            raise SourceAccessDeniedError(
-                f"principal '{principal}' lacks current view(s) {sorted(required - live_views)}"
-            )
+            raise SourceAccessDeniedError("object unavailable")
         return meta
+
+    def acl_check_for(self, object_digests: tuple[str, ...] | list[str]):
+        """Build a `FencedMailboxReader.acl_check(recipient, task)` that re-evaluates live transitive ACLs."""
+        digests = tuple(object_digests)
+        if not digests:
+            raise ValueError("acl_check_for requires at least one object digest")
+
+        def _check(recipient: str, _task: str) -> bool:
+            try:
+                for digest in digests:
+                    self.authorize_read(recipient, digest)
+            except SourceAccessDeniedError:
+                return False
+            return True
+
+        return _check
 
     def read_object(self, principal: str, digest: str, *, byte_range: tuple[int, int] | None = None) -> bytes:
         """Read full bytes or a byte range only after verifying current transitive source ACLs."""

@@ -31,7 +31,8 @@ def _sync_dir(path):
 
 
 def _read_regular(path):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    # O_NONBLOCK keeps a planted FIFO from hanging the open; it is a no-op for regular files.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise BlobIntegrityError("blob is not a regular file")

@@ -5,7 +5,7 @@ import math
 from dataclasses import dataclass
 from typing import Callable
 
-from .journal import AuthorityJournal
+from .journal import AuthorityJournal, JournalConflictError
 from .projection import AuthorityProjection, FenceViolationError
 
 
@@ -100,12 +100,38 @@ class LeaseManager:
             raise ValueError("deadlines must be positive integers")
 
         with self.journal.sequenced():
+            prior = self.journal.find_by_operation_key(operation_key)
+            if prior is not None:
+                # Lost-response replay returns the originally journaled bounds, never freshly extended ones.
+                b = prior.body
+                if (
+                    prior.event_type != "LEASE_ISSUED"
+                    or prior.entity != task
+                    or (b["lease_id"], b["epoch_id"], b["workload"], b["incarnation"], b["generation"])
+                    != (lease_id, epoch_id, workload, incarnation, generation)
+                ):
+                    raise JournalConflictError(f"operation_key '{operation_key}' reused with different lease")
+                return BoundedLease(
+                    lease_id=lease_id,
+                    epoch_id=epoch_id,
+                    task=task,
+                    workload=workload,
+                    incarnation=incarnation,
+                    generation=generation,
+                    issued_wall_s=int(b["issued_wall_s"]),
+                    effective_deadline_wall_s=int(b["effective_deadline_wall_s"]),
+                    monotonic_deadline_s=b["monotonic_deadline_ms"] / 1000.0,
+                    boottime_deadline_s=b["boottime_deadline_ms"] / 1000.0,
+                    clock_uncertainty_s=b["clock_uncertainty_ms"] / 1000.0,
+                )
             self.projection.validate_fence(
                 incarnation=incarnation,
                 epoch_id=epoch_id,
                 generation=generation,
                 task=task,
             )
+            if self.projection.conn.execute("SELECT 1 FROM auth_leases WHERE lease_id=?", (lease_id,)).fetchone():
+                raise ValueError(f"lease_id '{lease_id}' already issued; closed or fenced leases are never revived")
             epoch = self.projection.get_epoch(epoch_id)
             if epoch is None or epoch["task"] != task:
                 raise FenceViolationError("epoch does not match task")

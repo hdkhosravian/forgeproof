@@ -87,6 +87,8 @@ def assess_fixture_eligibility(controller, principal, obligation, *, trusted_ver
         return 'HOLD_EVIDENCE_FRONTIER'
     if db.execute("SELECT 1 FROM fixture_diagnostics WHERE task=? AND subject=? AND disposition='CONTRADICTION_PENDING'", (obligation.task, obligation.subject_digest)).fetchone():
         return 'HOLD_CONTRADICTION'
+    if db.execute("SELECT 1 FROM fixture_diagnostics WHERE task=? AND disposition='NEW_REQUIREMENT_PENDING'", (obligation.task,)).fetchone():
+        return 'HOLD_EVIDENCE_FRONTIER'
     excluded = tuple(excluded_keys) + tuple(controller.keys[n] for n in controller.owners | controller.controllers if n in controller.keys)
     count = count_fixture_receipts(db, obligation, trusted_verifiers=trusted_verifiers, revoked=revoked, excluded_keys=excluded)
     return 'COVERED' if count >= obligation.repetitions else 'OPEN'

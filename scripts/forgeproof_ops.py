@@ -7,6 +7,7 @@ import hashlib
 import json
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,6 +35,7 @@ from forgeproof.authority.trust import (
     TrustCustodian,
     TrustCustodyError,
     sign_enrollment_request,
+    sign_revocation_request,
 )
 from forgeproof.gateway.http_adapters import (
     AnthropicMessagesAdapter,
@@ -122,16 +124,35 @@ def _cmd_enroll_key(args: argparse.Namespace) -> int:
         proj.close()
 
 
+def _cmd_install_trust_manifest(args: argparse.Namespace) -> int:
+    journal, proj, trust = _open_ops_authority(Path(args.state_dir))
+    try:
+        keys = trust.install_manifest(Path(args.manifest).read_bytes())
+        print(json.dumps({"status": "INSTALLED", "keys": [k.key_id for k in keys]}, sort_keys=True))
+        return 0
+    except (TrustCustodyError, ValueError, OSError) as exc:
+        print(json.dumps({"status": "DENIED", "error": str(exc)}), file=sys.stderr)
+        return 1
+    finally:
+        proj.close()
+
+
 def _cmd_revoke_key(args: argparse.Namespace) -> int:
     state_dir = Path(args.state_dir)
     journal, proj, trust = _open_ops_authority(state_dir)
     try:
+        if not args.custodian_private_key_hex:
+            print(json.dumps({"status": "DENIED", "error": "--custodian-private-key-hex required"}), file=sys.stderr)
+            return 1
         seq = trust.revoke_key(
             custodian_id=args.custodian_id,
             key_id=args.key_id,
             compromised_at_seq=args.compromised_at_seq,
             reason=args.reason,
             operation_key=f"revoke:{args.key_id}:{args.compromised_at_seq}",
+            custodian_signature=sign_revocation_request(
+                bytes.fromhex(args.custodian_private_key_hex), custodian_id=args.custodian_id, key_id=args.key_id,
+                compromised_at_seq=args.compromised_at_seq, reason=args.reason),
         )
         print(json.dumps({"status": "REVOKED", "key_id": args.key_id, "revoked_seq": seq}, sort_keys=True))
         return 0
@@ -225,6 +246,17 @@ def _cmd_signoff(args: argparse.Namespace) -> int:
 
 
 def _cmd_qualify_http(args: argparse.Namespace) -> int:
+    if args.alias_expires_at_s <= int(time.time()):
+        print(json.dumps({"status": "DENIED", "error": "alias expiry must be a future epoch second"}), file=sys.stderr)
+        return 1
+    # Pre-qualification the profile only references its own configuration; the qualified evidence digest is the
+    # probe-transcript digest in the report below.
+    config_digest = hashlib.sha256(
+        json.dumps(
+            [args.protocol, args.profile_id, args.endpoint, args.requested_model, args.expected_effective_model],
+            separators=(",", ":"),
+        ).encode()
+    ).hexdigest()
     profile = RouteProfile(
         profile_id=args.profile_id,
         adapter_version="http-v1",
@@ -233,7 +265,7 @@ def _cmd_qualify_http(args: argparse.Namespace) -> int:
         credential_source="broker_api_key",
         requested_model=args.requested_model,
         observed_effective_model=args.expected_effective_model,
-        alias_expires_at_s=None,
+        alias_expires_at_s=args.alias_expires_at_s,
         context_limit_tokens=200000,
         supported_modes=frozenset({"text", "tool"}),
         supports_lookup=False,
@@ -242,12 +274,14 @@ def _cmd_qualify_http(args: argparse.Namespace) -> int:
         max_exposure_units=50000,
         allowed_compartments=frozenset({"default"}),
         enabled_roles=frozenset({"solver"}),
-        evidence_digest="0" * 64,
+        evidence_digest=config_digest,
     )
+    # The operator names the env var on this command line, which declares it on the adapter allowlist.
+    allow = frozenset({args.api_key_env})
     adapter = (
-        AnthropicMessagesAdapter()
+        AnthropicMessagesAdapter(env_allowlist=allow)
         if args.protocol == "anthropic"
-        else OpenAICompatibleAdapter()
+        else OpenAICompatibleAdapter(env_allowlist=allow)
     )
     rep = qualify_live_http_profile(profile=profile, adapter=adapter)
     print(
@@ -262,6 +296,8 @@ def _cmd_qualify_http(args: argparse.Namespace) -> int:
                 "settlement_ok": rep.settlement_ok,
                 "disabled_operations": list(rep.disabled_operations),
                 "evidence_digest": rep.evidence_digest,
+                "alias_expires_at_s": args.alias_expires_at_s,
+                "errors": list(rep.errors),
             },
             sort_keys=True,
         )
@@ -307,10 +343,21 @@ def _cmd_verify_packaging(args: argparse.Namespace) -> int:
                     "rollback_verified": res.lifecycle.rollback_verified,
                     "pty_exit_code": res.pty_exit_code,
                     "pty_output_ok": res.pty_output_ok,
+                    "observed_system": res.lifecycle.observed_system,
+                    "observed_machine": res.lifecycle.observed_machine,
+                    "host_matches_target": res.lifecycle.host_matches_target,
+                    "service_restart_verified": False,  # unit file is generated only; no service is started here
                 },
                 sort_keys=True,
             )
         )
+        if not res.lifecycle.host_matches_target:
+            print(
+                f"NOT QUALIFIED: ran on {res.lifecycle.observed_system}/{res.lifecycle.observed_machine}, "
+                f"not on {args.os_target}; this run is not evidence for that target",
+                file=sys.stderr,
+            )
+            return 2
         return 0 if (res.lifecycle.rollback_verified and res.pty_output_ok) else 1
 
 
@@ -335,6 +382,11 @@ def main(argv: list[str] | None = None) -> int:
     p_rev.add_argument("--custodian-id", default="root-custodian")
     p_rev.add_argument("--compromised-at-seq", type=int, required=True)
     p_rev.add_argument("--reason", required=True)
+    p_rev.add_argument("--custodian-private-key-hex", default="")
+
+    p_man = sub.add_parser("install-trust-manifest", help="Install the independently supplied trust manifest on an empty trust table")
+    p_man.add_argument("--state-dir", required=True)
+    p_man.add_argument("--manifest", required=True)
 
     p_sig = sub.add_parser("signoff", help="Record an Ed25519-signed human/owner gate approval using an enrolled key")
     p_sig.add_argument("--state-dir", required=True)
@@ -354,6 +406,7 @@ def main(argv: list[str] | None = None) -> int:
     p_q.add_argument("--api-key-env", required=True)
     p_q.add_argument("--requested-model", required=True)
     p_q.add_argument("--expected-effective-model", required=True)
+    p_q.add_argument("--alias-expires-at-s", required=True, type=int, help="epoch second after which the alias observation lapses")
 
     p_pkg = sub.add_parser("verify-packaging", help="Run OS packaging, service unit, and PTY drill")
     p_pkg.add_argument("--os-target", default="ubuntu-24.04-amd64", choices=("ubuntu-24.04-amd64", "macos-arm64"))
@@ -363,6 +416,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_keygen(args)
     if args.cmd == "enroll-key":
         return _cmd_enroll_key(args)
+    if args.cmd == "install-trust-manifest":
+        return _cmd_install_trust_manifest(args)
     if args.cmd == "revoke-key":
         return _cmd_revoke_key(args)
     if args.cmd == "signoff":

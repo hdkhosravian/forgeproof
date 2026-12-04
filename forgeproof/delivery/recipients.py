@@ -52,6 +52,10 @@ class RecipientTracker:
             reason=reason,
             operation_key=f"withdraw:{operation_key}",
         )
+        with self.journal.sequenced():  # check-then-append must be atomic to keep one notice per recipient
+            return self._record_notices(task, packet_id, reason)
+
+    def _record_notices(self, task: str, packet_id: str, reason: str) -> list[WithdrawalNotice]:
         recipients = self.possible_recipients(task=task, packet_id=packet_id)
         notices: list[WithdrawalNotice] = []
         for recipient in recipients:

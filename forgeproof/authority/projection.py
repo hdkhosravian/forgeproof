@@ -9,6 +9,17 @@ from forgeproof.core.canonical import canonical_json, parse_json
 from .journal import AuthorityFrozenError, AuthorityJournal, JournalEntry
 
 
+TERMINAL_DISPOSITIONS = frozenset(
+    {
+        "DUPLICATE_CLOSED",
+        "IRRELEVANT_CLOSED",
+        "CONTRADICTION_CONFIRMED",
+        "CONTRADICTION_REJECTED",
+        "NEW_REQUIREMENT_APPROVED",
+    }
+)
+
+
 class FenceViolationError(PermissionError):
     """Presented incarnation, epoch, or generation is stale at the resource boundary."""
 
@@ -124,6 +135,15 @@ class AuthorityProjection:
                 settlement TEXT NOT NULL DEFAULT '',
                 prepared_seq INTEGER NOT NULL
             )""",
+            """CREATE TABLE IF NOT EXISTS auth_packet_signers (
+                task TEXT NOT NULL,
+                key_id TEXT NOT NULL,
+                PRIMARY KEY (task, key_id)
+            )""",
+            """CREATE TABLE IF NOT EXISTS auth_pool_limits (
+                budget_pool TEXT PRIMARY KEY,
+                limit_amount INTEGER NOT NULL
+            )""",
             """CREATE TABLE IF NOT EXISTS auth_trust_keys (
                 key_id TEXT PRIMARY KEY,
                 role TEXT NOT NULL,
@@ -161,6 +181,9 @@ class AuthorityProjection:
                 "INSERT OR IGNORE INTO auth_meta(key, value) VALUES ('incarnation', '0')"
             )
             self.conn.execute(
+                "INSERT OR IGNORE INTO auth_meta(key, value) VALUES ('applied_digest', '')"
+            )
+            self.conn.execute(
                 "INSERT OR IGNORE INTO auth_meta(key, value) VALUES ('trust_revision', '0')"
             )
             self.conn.execute("COMMIT")
@@ -168,6 +191,10 @@ class AuthorityProjection:
             if self.conn.in_transaction:
                 self.conn.execute("ROLLBACK")
             raise
+
+    def _meta(self, key: str) -> str:
+        row = self.conn.execute("SELECT value FROM auth_meta WHERE key=?", (key,)).fetchone()
+        return row[0] if row else ""
 
     def applied_sequence(self) -> int:
         row = self.conn.execute("SELECT value FROM auth_meta WHERE key='applied_seq'").fetchone()
@@ -190,7 +217,12 @@ class AuthorityProjection:
                 raise AuthorityFrozenError(
                     f"projection ahead of journal (projection={applied}, journal={checkpoint.sequence})"
                 )
-            entries = self.journal.read_entries(after_sequence=applied, verify_payloads=verify_payloads)
+            entries = self.journal.read_entries(after_sequence=max(applied - 1, 0), verify_payloads=verify_payloads)
+            applied_digest = self._meta("applied_digest")
+            if applied > 0 and applied_digest and (not entries or entries[0].entry_digest != applied_digest):
+                # A restored database from a different journal lineage must never be trusted.
+                raise AuthorityFrozenError(f"projection lineage does not match journal at seq {applied}")
+            entries = [e for e in entries if e.sequence > applied]
             if not entries:
                 return applied
             self.conn.execute("BEGIN IMMEDIATE")
@@ -200,6 +232,10 @@ class AuthorityProjection:
                     self.conn.execute(
                         "UPDATE auth_meta SET value=? WHERE key='applied_seq'",
                         (str(entry.sequence),),
+                    )
+                    self.conn.execute(
+                        "UPDATE auth_meta SET value=? WHERE key='applied_digest'",
+                        (entry.entry_digest,),
                     )
                 self.conn.execute("COMMIT")
                 return entries[-1].sequence
@@ -225,7 +261,7 @@ class AuthorityProjection:
             )
         elif et == "CONTRACT_ADMITTED":
             self.conn.execute(
-                """INSERT OR REPLACE INTO auth_contracts
+                """INSERT OR IGNORE INTO auth_contracts
                 (task, repository, principal, release, contract_version, plan_version, scope_json, criteria_json, status)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active')""",
                 (
@@ -240,7 +276,7 @@ class AuthorityProjection:
                 ),
             )
             self.conn.execute(
-                """INSERT OR REPLACE INTO auth_epochs
+                """INSERT OR IGNORE INTO auth_epochs
                 (epoch_id, task, incarnation, generation, deadline, status, release)
                 VALUES (?, ?, ?, ?, ?, 'active', ?)""",
                 (
@@ -274,7 +310,7 @@ class AuthorityProjection:
                 (entry.entity,),
             )
             self.conn.execute(
-                """INSERT OR REPLACE INTO auth_epochs
+                """INSERT OR IGNORE INTO auth_epochs
                 (epoch_id, task, incarnation, generation, deadline, status, release)
                 VALUES (?, ?, ?, ?, ?, 'active', ?)""",
                 (
@@ -298,7 +334,7 @@ class AuthorityProjection:
             )
         elif et == "AUTHORITY_REVOKED":
             self.conn.execute(
-                """INSERT OR REPLACE INTO auth_revocations
+                """INSERT OR IGNORE INTO auth_revocations
                 (scope_type, target_id, revoked_at_seq, effective_from_seq, reason)
                 VALUES (?, ?, ?, ?, ?)""",
                 (
@@ -317,7 +353,7 @@ class AuthorityProjection:
                 )
         elif et == "LEASE_ISSUED":
             self.conn.execute(
-                """INSERT OR REPLACE INTO auth_leases
+                """INSERT OR IGNORE INTO auth_leases
                 (lease_id, epoch_id, task, workload, incarnation, generation,
                  issued_wall_s, effective_deadline_wall_s, monotonic_deadline_s,
                  boottime_deadline_s, clock_uncertainty_s, status)
@@ -342,6 +378,11 @@ class AuthorityProjection:
                 (b["status"], b["lease_id"], entry.entity),
             )
         elif et == "EVIDENCE_INTAKE":
+            if self.conn.execute(
+                "SELECT 1 FROM auth_diagnostics WHERE task=? AND diagnostic_id=?",
+                (entry.entity, b["diagnostic_id"]),
+            ).fetchone():
+                return  # duplicate diagnostic id can neither reopen nor move an existing diagnostic
             row = self.conn.execute(
                 "SELECT revision, triaged_through FROM auth_evidence_state WHERE task=?",
                 (entry.entity,),
@@ -354,7 +395,7 @@ class AuthorityProjection:
                 (entry.entity, rev, triaged),
             )
             self.conn.execute(
-                """INSERT OR REPLACE INTO auth_diagnostics
+                """INSERT INTO auth_diagnostics
                 (task, diagnostic_id, subject, criterion, kind, payload_digest, signer, intake_rev, disposition, reason)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_TRIAGE', '')""",
                 (
@@ -369,6 +410,12 @@ class AuthorityProjection:
                 ),
             )
         elif et == "EVIDENCE_TRIAGED":
+            prior = self.conn.execute(
+                "SELECT disposition FROM auth_diagnostics WHERE task=? AND diagnostic_id=?",
+                (entry.entity, b["diagnostic_id"]),
+            ).fetchone()
+            if prior is None or prior[0] in TERMINAL_DISPOSITIONS:
+                return  # a closed or confirmed diagnostic is never re-dispositioned
             self.conn.execute(
                 "UPDATE auth_diagnostics SET disposition=?, reason=? WHERE task=? AND diagnostic_id=?",
                 (b["disposition"], b["reason"], entry.entity, b["diagnostic_id"]),
@@ -421,6 +468,18 @@ class AuthorityProjection:
                     b["notification_key"],
                 ),
             )
+            self.conn.execute("DELETE FROM auth_packet_signers WHERE task=?", (entry.entity,))
+            for key_id in b.get("receipt_signers", ()):
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO auth_packet_signers(task, key_id) VALUES (?, ?)",
+                    (entry.entity, key_id),
+                )
+        elif et == "RESERVATION_POOL_CONFIGURED":
+            # A pool's limit is fixed by its first journaled configuration; a restart cannot loosen it.
+            self.conn.execute(
+                "INSERT OR IGNORE INTO auth_pool_limits(budget_pool, limit_amount) VALUES (?, ?)",
+                (b["budget_pool"], int(b["limit"])),
+            )
         elif et == "MAILBOX_WITHDRAWN":
             self.conn.execute(
                 "UPDATE auth_mailbox_packets SET withdrawn=1, withdrawal_reason=? WHERE task=? AND packet_id=?",
@@ -428,7 +487,7 @@ class AuthorityProjection:
             )
         elif et == "EFFECT_PREPARED":
             self.conn.execute(
-                """INSERT OR REPLACE INTO auth_reservations
+                """INSERT OR IGNORE INTO auth_reservations
                 (operation_key, task, epoch_id, incarnation, budget_pool, amount,
                  fingerprint, dependency_class, state, provider_id, settlement, prepared_seq)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PREPARED', '', '', ?)""",
@@ -446,17 +505,23 @@ class AuthorityProjection:
             )
         elif et == "EFFECT_CLAIMED":
             self.conn.execute(
-                "UPDATE auth_reservations SET state='CLAIMED' WHERE operation_key=? AND task=?",
+                "UPDATE auth_reservations SET state='CLAIMED' WHERE operation_key=? AND task=? AND state='PREPARED'",
                 (b["effect_key"], entry.entity),
             )
         elif et == "EFFECT_SETTLED":
             self.conn.execute(
-                "UPDATE auth_reservations SET state=?, provider_id=?, settlement=? WHERE operation_key=? AND task=?",
+                "UPDATE auth_reservations SET state=?, provider_id=?, settlement=? "
+                "WHERE operation_key=? AND task=? AND state NOT IN ('APPLIED', 'ABSENT')",
                 (b["settlement"], b.get("provider_id", ""), b["settlement"], b["effect_key"], entry.entity),
             )
         elif et == "TRUST_KEY_ENROLLED":
+            if self.conn.execute(
+                "SELECT 1 FROM auth_trust_keys WHERE key_id=? OR public_key_hex=?",
+                (b["key_id"], b["public_key_hex"]),
+            ).fetchone():
+                return  # key ids and key material are enrolled once; a role is never rebound
             self.conn.execute(
-                """INSERT OR REPLACE INTO auth_trust_keys
+                """INSERT INTO auth_trust_keys
                 (key_id, role, public_key_hex, enrolled_seq, revoked_seq, compromised_at_seq)
                 VALUES (?, ?, ?, ?, NULL, NULL)""",
                 (b["key_id"], b["role"], b["public_key_hex"], entry.sequence),
@@ -464,8 +529,11 @@ class AuthorityProjection:
             self._bump_trust_revision_locked()
         elif et == "TRUST_KEY_REVOKED":
             self.conn.execute(
-                "UPDATE auth_trust_keys SET revoked_seq=?, compromised_at_seq=? WHERE key_id=?",
-                (entry.sequence, int(b["compromised_at_seq"]), b["key_id"]),
+                """UPDATE auth_trust_keys
+                   SET revoked_seq=COALESCE(revoked_seq, ?),
+                       compromised_at_seq=MIN(COALESCE(compromised_at_seq, ?), ?)
+                   WHERE key_id=?""",
+                (entry.sequence, int(b["compromised_at_seq"]), int(b["compromised_at_seq"]), b["key_id"]),
             )
             self._bump_trust_revision_locked()
         elif et == "READ_DISPATCHED":
@@ -500,6 +568,25 @@ class AuthorityProjection:
             (scope_type, target_id),
         ).fetchone()
         return row is not None
+
+    def blocking_diagnostics(self, task: str, subject: str, *, include_requirements: bool = True) -> tuple[str, ...]:
+        """Diagnostic ids that hold `subject`: untriaged, pending or confirmed contradictions, and (task-wide) pending requirements."""
+        rows = self.conn.execute(
+            """SELECT diagnostic_id FROM auth_diagnostics
+               WHERE task=? AND ((subject=? AND disposition IN ('PENDING_TRIAGE', 'CONTRADICTION_PENDING', 'CONTRADICTION_CONFIRMED'))
+                                 OR (?=1 AND disposition='NEW_REQUIREMENT_PENDING'))
+               ORDER BY intake_rev""",
+            (task, subject, 1 if include_requirements else 0),
+        ).fetchall()
+        return tuple(r[0] for r in rows)
+
+    def packet_signers(self, task: str) -> tuple[str, ...]:
+        return tuple(r[0] for r in self.conn.execute(
+            "SELECT key_id FROM auth_packet_signers WHERE task=? ORDER BY key_id", (task,)))
+
+    def pool_limit(self, budget_pool: str) -> int | None:
+        row = self.conn.execute("SELECT limit_amount FROM auth_pool_limits WHERE budget_pool=?", (budget_pool,)).fetchone()
+        return int(row[0]) if row else None
 
     def get_contract(self, task: str) -> dict[str, Any] | None:
         row = self.conn.execute(

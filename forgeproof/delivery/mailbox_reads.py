@@ -1,11 +1,12 @@
 """Journal-fenced packet read grants with independent access windows (T046)."""
 from __future__ import annotations
 
+import hashlib
 import uuid
 from dataclasses import dataclass
 from typing import Callable
 
-from forgeproof.authority.journal import AuthorityJournal
+from forgeproof.authority.journal import AuthorityFrozenError, AuthorityJournal
 from forgeproof.authority.projection import AuthorityProjection
 from forgeproof.storage.blobs import BlobStore
 
@@ -41,11 +42,15 @@ class FencedMailboxReader:
         acl_check: Callable[[str, str], bool],
         target_observer: Callable[[str, str], str] | None = None,
         require_trusted_target_observer: bool = False,
+        inventory=None,
     ):
+        self.inventory = inventory  # optional StorageInventory: a missing payload freezes its dependents
         self.journal = journal
         self.projection = projection
         self.blob_store = blob_store
         self.clock = clock
+        if not callable(acl_check):
+            raise ValueError("a live source ACL check is mandatory; there is no default allow")
         self.acl_check = acl_check
         self.target_observer = target_observer
         self.require_trusted_target_observer = require_trusted_target_observer
@@ -67,22 +72,38 @@ class FencedMailboxReader:
         with self.journal.sequenced():
             self.projection.replay()
             row = self.projection.conn.execute(
-                """SELECT packet_id, recipient, manifest_blob, access_until_s, withdrawn
+                """SELECT packet_id, recipient, manifest_blob, access_until_s, withdrawn, subject
                    FROM auth_mailbox_packets WHERE task=?""",
                 (task,),
             ).fetchone()
             if row is None:
                 raise PacketReadDeniedError("packet unavailable", code="UNAVAILABLE")
-            packet_id, allowed_recipient, manifest_blob, access_until_s, withdrawn = row
+            packet_id, allowed_recipient, manifest_blob, access_until_s, withdrawn, subject = row
             if allowed_recipient != recipient:
                 raise PacketReadDeniedError("recipient mismatch", code="RECIPIENT_MISMATCH")
             if withdrawn:
                 raise PacketReadDeniedError("packet withdrawn", code="WITHDRAWN")
+            if self.inventory is not None:
+                try:
+                    self.inventory.require_unfrozen(task)
+                except AuthorityFrozenError as exc:
+                    raise PacketReadDeniedError(str(exc), code="FROZEN") from exc
             if self.projection.is_revoked("principal", recipient) or self.projection.is_revoked("task", task):
                 raise PacketReadDeniedError("authority revoked", code="REVOKED")
             contract = self.projection.get_contract(task)
             if contract is not None and self.projection.is_revoked("release", contract["release"]):
                 raise PacketReadDeniedError("release revoked", code="REVOKED")
+            # Current trust: a key whose receipts backed this packet is no longer valid for new grants.
+            for key_id in self.projection.packet_signers(task):
+                row = self.projection.conn.execute(
+                    "SELECT revoked_seq FROM auth_trust_keys WHERE key_id=?", (key_id,)
+                ).fetchone()
+                if row is None or row[0] is not None:
+                    raise PacketReadDeniedError("packet signer key revoked", code="REVOKED")
+            # Evidence recorded after publication (contradiction, untriaged intake) holds the subject at read time.
+            held = self.projection.blocking_diagnostics(task, subject, include_requirements=False)
+            if held:
+                raise PacketReadDeniedError(f"evidence frontier holds subject: {held[0]}", code="EVIDENCE_HOLD")
             if self.acl_check(recipient, task) is not True:
                 raise PacketReadDeniedError("source ACL denied", code="ACL_DENIED")
             if require_fresh_target or self.require_trusted_target_observer or target_observation_status is not None:
@@ -115,7 +136,12 @@ class FencedMailboxReader:
             # Verify manifest bytes exist and match digest before recording grant.
             manifest_bytes = self.blob_store.read(manifest_blob)
 
-            dispatch_id = uuid.uuid4().hex
+            # A caller-keyed retry must replay the same grant, so derive its id from the key.
+            dispatch_id = (
+                hashlib.sha256(f"forgeproof.read.v1\0{task}\0{operation_key}".encode()).hexdigest()[:32]
+                if operation_key
+                else uuid.uuid4().hex
+            )
             op_key = operation_key or f"read-dispatch:{task}:{packet_id}:{dispatch_id}"
             entry = self.journal.append(
                 "READ_DISPATCHED",

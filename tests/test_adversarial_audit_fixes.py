@@ -10,6 +10,7 @@ import threading
 import unittest
 from pathlib import Path
 
+from authority_support import publish_covered
 from forgeproof.authority.crypto import ed25519_generate_keypair, ed25519_sign
 from forgeproof.authority.evidence import EvidenceLedger
 from forgeproof.authority.journal import AuthorityJournal, JournalConflictError
@@ -28,7 +29,7 @@ from forgeproof.build.dependencies import DependencySpec
 from forgeproof.build.isolated import IsolatedBuildError, run_isolated_build
 from forgeproof.build.subjects import SubjectIdentityError, build_native_executable_subject
 from forgeproof.controller.assisted_import import AssistedImportController, AssistedImportError
-from forgeproof.authority.assisted_gate import AssistedGateDecision
+from assisted_gate_support import signed_t060_gate
 from forgeproof.core.canonical import canonical_json
 from forgeproof.core.data_scope import DataLabel
 from forgeproof.delivery.acl import ScopedObjectStore
@@ -123,7 +124,7 @@ class AdversarialAuditFixesTests(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_trust_key_overwrite_and_forged_witness_blocked(self) -> None:
-        cust = TrustCustodian(self.journal, self.proj)
+        cust = TrustCustodian(self.journal, self.proj, require_authenticated_custodian=False)
         sk1, pk1 = ed25519_generate_keypair()
         _, pk2 = ed25519_generate_keypair()
         cust.enroll_key(custodian_id="c1", key_id="v1", role="verifier", public_key=pk1, operation_key="en-1")
@@ -194,7 +195,7 @@ class AdversarialAuditFixesTests(unittest.TestCase):
         )
 
         # Cross-task lease substitution blocked (held with HOLD_AUTHORITY).
-        cross = mb.publish(
+        cross = publish_covered(mb,
             **common, lease_id=l2.lease_id, manifest_blob=b1, operation_key="mb-cross",
         )
         self.assertEqual(cross.status, "HOLD_AUTHORITY")
@@ -209,7 +210,7 @@ class AdversarialAuditFixesTests(unittest.TestCase):
             "EFFECT_CLAIMED", "task-1", "claim:dep-1", {"effect_key": "dep-1", "lease_id": l1.lease_id}, incarnation=1
         )
         self.proj.replay()
-        held = mb.publish(
+        held = publish_covered(mb,
             **common, lease_id=l1.lease_id, manifest_blob=b1, operation_key="mb-dep",
         )
         self.assertEqual(held.status, "HOLD_DEPENDENT_AMBIGUITY")
@@ -218,12 +219,12 @@ class AdversarialAuditFixesTests(unittest.TestCase):
         SettlementManager(self.journal, self.proj).settle(
             effect_key="dep-1", task="task-1", settlement="APPLIED", provider_id="prov-1"
         )
-        committed = mb.publish(
+        committed = publish_covered(mb,
             **common, lease_id=l1.lease_id, manifest_blob=b1, operation_key="mb-ok",
         )
         self.assertEqual(committed.status, "PUBLISHED")
         with self.assertRaises(ValueError):
-            mb.publish(
+            publish_covered(mb,
                 **common, lease_id=l1.lease_id, manifest_blob=b2, operation_key="mb-ok",
             )
 
@@ -369,10 +370,10 @@ class AdversarialAuditFixesTests(unittest.TestCase):
         )
         sm = SettlementManager(self.journal, self.proj)
         with self.assertRaises(ValueError):
-            sm.settle(effect_key="nonexistent", task="task-1", settlement="ABSENT")
+            sm.settle(effect_key="nonexistent", task="task-1", settlement="ABSENT", live_incarnation=1)
         sm.settle(effect_key="e1", task="task-1", settlement="APPLIED", provider_id="req-1")
         with self.assertRaises(ValueError):
-            sm.settle(effect_key="e1", task="task-1", settlement="ABSENT")
+            sm.settle(effect_key="e1", task="task-1", settlement="ABSENT", live_incarnation=1)
 
         broker = ProfileBroker(allowlisted_profiles={"p1"}, clock=lambda: self.now[0])
         prof = RouteProfile(
@@ -463,8 +464,8 @@ class AdversarialAuditFixesTests(unittest.TestCase):
         with self.assertRaises(SubjectIdentityError):
             build_native_executable_subject(name="bin", platform="linux", binary_digest="Z" * 64, toolchain_digest="a" * 64)
 
-        aic = AssistedImportController(self.journal, self.proj, self.blobs)
-        gate = AssistedGateDecision("ADMITTED_ASSISTED", "p1", ())
+        ledger, gate = signed_t060_gate(self.journal, self.proj, model="haiku")
+        aic = AssistedImportController(self.journal, self.proj, self.blobs, ledger)
         with self.assertRaises(AssistedImportError):
             aic.import_patch(
                 gate=gate, task="task-1", expected_task="task-1",
@@ -477,7 +478,7 @@ class AdversarialAuditFixesTests(unittest.TestCase):
             patch_bytes=b"diff-1", observed_model="haiku", profile_id="p1", operation_key="imp-1",
         )
         # Restart AssistedImportController -> replay works and conflict is caught!
-        aic2 = AssistedImportController(self.journal, self.proj, self.blobs)
+        aic2 = AssistedImportController(self.journal, self.proj, self.blobs, ledger)
         self.assertEqual(
             aic2.import_patch(
                 gate=gate, task="task-1", expected_task="task-1",
@@ -580,6 +581,7 @@ class AdversarialAuditFixesTests(unittest.TestCase):
         sym_cfg.symlink_to(target_cfg)
         with self.assertRaises(DeploymentError):
             install_trusted_user_deployment(
+                pin=None,
                 config_path=sym_cfg, backup_path=self.root / "bak.json",
                 binary_path=real_bin, expected_binary_sha256=sha,
                 plugin_entrypoint="fp", socket_dir=self.root / "sock",

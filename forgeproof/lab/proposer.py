@@ -196,6 +196,8 @@ def simulate_harness2_schedule(
     """
     if mode not in ("single_mode", "shared_base_dual") or type(k_tasks) is not int or k_tasks < 1:
         raise ValueError("invalid mode or k_tasks")
+    if type(run_id) is not str or not _RUN_PART.fullmatch(run_id):
+        raise ValueError("invalid run_id")
     if any(type(v) is not int or v < 0 for v in (retry_calls, selection_calls, reflection_calls)):
         raise ValueError("extra call counts must be non-negative integers")
 
@@ -218,6 +220,9 @@ def simulate_harness2_schedule(
             for i in range(k_tasks)
             for s in range(3)
         )
+    all_ids = baselines + probes + finals + editors
+    if len(all_ids) != len(set(all_ids)):  # a set-based count would otherwise hide this silently
+        raise ValueError("duplicate typed run IDs in schedule")
     return ScheduleActivityCounts(
         run_id=run_id,
         mode=mode,

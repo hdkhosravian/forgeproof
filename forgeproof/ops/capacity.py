@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import threading
 from collections import deque
 from dataclasses import dataclass
 
@@ -27,6 +28,7 @@ class CapacityController:
         if type(verifier_reserve) is not int or verifier_reserve < 1 or verifier_reserve > caps["verifier"] or verifier_reserve > caps["host"]:
             raise ValueError("invalid verifier_reserve")
         self.caps = dict(caps)
+        self._lock = threading.Lock()
         self.verifier_reserve = verifier_reserve
         self._active: dict[str, set[str]] = {p: set() for p in RESOURCE_POOLS}
         self._queues: dict[str, deque[tuple[str, bool]]] = {p: deque() for p in RESOURCE_POOLS}
@@ -40,6 +42,10 @@ class CapacityController:
 
     def acquire(self, pool: str, work_id: str, *, is_verifier_critical: bool = False) -> str:
         """Return 'ADMITTED' if within pool cap (respecting verifier reserve), else 'QUEUED'."""
+        with self._lock:
+            return self._acquire(pool, work_id, is_verifier_critical)
+
+    def _acquire(self, pool: str, work_id: str, is_verifier_critical: bool) -> str:
         if pool not in self._active or not work_id:
             raise ValueError("invalid pool or work_id")
         if work_id in self._active[pool] or any(w == work_id for w, _ in self._queues[pool]):
@@ -53,8 +59,20 @@ class CapacityController:
 
     def release(self, pool: str, work_id: str, *, latency_ms: float = 0.0, stalled: bool = False) -> str | None:
         """Free quota on teardown and promote next eligible queued work item without violating verifier reserve."""
+        with self._lock:
+            return self._release(pool, work_id, latency_ms, stalled)
+
+    def _release(self, pool: str, work_id: str, latency_ms: float, stalled: bool) -> str | None:
         if pool not in self._active:
             raise ValueError("invalid pool")
+        if type(latency_ms) not in (int, float) or not math.isfinite(latency_ms) or latency_ms < 0:
+            raise ValueError("latency_ms must be a finite non-negative number")
+        queued = [i for i, (w, _) in enumerate(self._queues[pool]) if w == work_id]
+        if queued:  # cancelled before admission: drop it so it can never launch later
+            del self._queues[pool][queued[0]]
+            return None
+        if work_id not in self._active[pool]:  # idempotent teardown: nothing to free, no phantom latency sample
+            return None
         self._active[pool].discard(work_id)
         self._latencies[pool].append(float(latency_ms))
         if stalled:
@@ -67,6 +85,10 @@ class CapacityController:
         return None
 
     def snapshot(self, pool: str) -> PoolSnapshot:
+        with self._lock:
+            return self._snapshot(pool)
+
+    def _snapshot(self, pool: str) -> PoolSnapshot:
         lats = sorted(self._latencies[pool])
         if not lats:
             p95 = 0.0

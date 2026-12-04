@@ -32,3 +32,18 @@ def resolve_binding(task, epoch, release, role, overrides=None):
         raise ValueError("unknown or unqualified route")
     return RouteBinding(task, epoch, release, role, overrides.get(role, "fake"),
                         HAIKU_PREFERENCES[role])
+
+
+def authorize_route_data(binding, label, *, reader, purpose, classification, compartments, live_active_sources):
+    """Deny a route whose name is not a permitted destination of the derived label (narrower fallback fails)."""
+    from .data_scope import check_transfer
+
+    check_transfer(
+        label,
+        target_classification=classification,
+        target_compartments=compartments,
+        target_reader=reader,
+        target_purpose=purpose,
+        target_destination=binding.route,
+        live_active_sources=live_active_sources,
+    )

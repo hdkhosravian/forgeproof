@@ -1,7 +1,12 @@
-"""Multi-OS trusted installation, upgrade, and rollback packaging verifier (T097)."""
+"""Multi-OS trusted installation, upgrade, and rollback packaging verifier (T097).
+
+The lifecycle runs against whatever host executes it. ``os_target`` is a label, so a pass proves nothing about the
+named OS unless ``host_matches_target`` is True; PTY and service-restart evidence are not produced here.
+"""
 from __future__ import annotations
 
 import json
+import platform
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -33,6 +38,18 @@ class UpgradeOutcome:
     settings_preserved: bool
     conflicted_plugins_detected: bool
     rollback_verified: bool
+    observed_system: str = ""
+    observed_machine: str = ""
+    host_matches_target: bool = False
+
+
+_TARGET_HOST = {"ubuntu-24.04-amd64": ("Linux", {"x86_64", "amd64"}), "macos-arm64": ("Darwin", {"arm64", "aarch64"})}
+
+
+def host_matches_os_target(os_target: str) -> bool:
+    """True only when the running host's OS family and CPU match the target label (distro/version are not checked)."""
+    system, machines = _TARGET_HOST[os_target]
+    return platform.system() == system and platform.machine().lower() in machines
 
 
 def verify_os_package_lifecycle(
@@ -63,6 +80,7 @@ def verify_os_package_lifecycle(
 
     # Fresh install of v1.
     install_trusted_user_deployment(
+        pin=None,
         config_path=cfg,
         backup_path=bak,
         binary_path=bin_v1,
@@ -75,6 +93,7 @@ def verify_os_package_lifecycle(
     if v2_manifest.plugin_entrypoint != v1_manifest.plugin_entrypoint:
         try:
             install_trusted_user_deployment(
+                pin=None,
                 config_path=cfg,
                 backup_path=home / "v2.bak.json",
                 binary_path=bin_v2,
@@ -91,6 +110,7 @@ def verify_os_package_lifecycle(
 
     # Clean install of v2 after rollback succeeds.
     v2_res = install_trusted_user_deployment(
+        pin=None,
         config_path=cfg,
         backup_path=bak,
         binary_path=bin_v2,
@@ -112,4 +132,7 @@ def verify_os_package_lifecycle(
         settings_preserved=settings_preserved and v2_res.unrelated_settings_preserved,
         conflicted_plugins_detected=conflict_detected,
         rollback_verified=(inspected.plugin_state == "INSTALLED"),
+        observed_system=platform.system(),
+        observed_machine=platform.machine(),
+        host_matches_target=host_matches_os_target(v1_manifest.os_target),
     )

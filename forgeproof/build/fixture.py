@@ -5,6 +5,7 @@ import hashlib
 import os
 import platform
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -73,6 +74,8 @@ def run_fixture_build(
     observed = observe_fixture_environment()
     if observed != expected_environment:
         raise BuildFailure("fixture build environment mismatch")
+    if observed.system != "Linux" or observed.machine != "x86_64" or not observed.python_version.startswith("3.12."):
+        raise BuildFailure("fixture build requires Linux x86-64 and Python 3.12")
 
     checked, contents = capture_checked_tree(
         repository,
@@ -90,27 +93,25 @@ def run_fixture_build(
     parent.mkdir(parents=True, exist_ok=True)
     build_root = Path(tempfile.mkdtemp(prefix="fixture-build-", dir=str(parent)))
     try:
-        if recipe == "fixture-empty-control-v1":
-            raise BuildFailure("fixture-empty-control-v1 produced no build artifact")
-
-        if "next_integer.py" not in contents:
-            raise BuildFailure("expected next_integer.py in checked tree")
-        mode, payload = contents["next_integer.py"]
-        if mode != "100644":
-            raise BuildFailure(f"unexpected artifact mode in tree: {mode}")
-
         artifact = build_root / "next_integer.py"
-        fd = os.open(str(artifact), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-        try:
+        payload = b""
+        if recipe == "fixture-copy-v1":
+            if "next_integer.py" not in contents:
+                raise BuildFailure("expected next_integer.py in checked tree")
+            mode, payload = contents["next_integer.py"]
+            if mode != "100644":
+                raise BuildFailure(f"unexpected artifact mode in tree: {mode}")
+            fd = os.open(str(artifact), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
             with os.fdopen(fd, "wb") as handle:
                 handle.write(payload)
-        except BaseException:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-            raise
-        os.chmod(artifact, 0o644)
+            os.chmod(artifact, 0o644)
+        # fixture-empty-control-v1 emits nothing; only the fresh root is examined, never a sibling.
+        try:
+            produced = stat.S_ISREG(os.lstat(artifact).st_mode)
+        except FileNotFoundError:
+            produced = False
+        if not produced:
+            raise BuildFailure(f"{recipe} produced no declared build artifact")
 
         return FixtureBuildResult(
             root=build_root,

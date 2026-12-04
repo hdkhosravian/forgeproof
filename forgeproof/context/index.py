@@ -115,7 +115,7 @@ class AttemptIndexOverlay:
         self.attempt_id = attempt_id
         self.allowed_compartments = frozenset(allowed_compartments)
         self.live_active_sources = frozenset(live_active_sources)
-        self._invalidated_files: set[str] = set()
+        self._invalidated_files: set[tuple[str, str, str]] = set()
         self._overlay_symbols: dict[str, list[IndexedSymbol]] = {}
         self._memory_samples: list[float] = [float(base_index.base_memory_bytes)]
         self._latency_ms_samples: list[float] = []
@@ -162,13 +162,15 @@ class AttemptIndexOverlay:
         # Build replacement overlay dictionary atomically and swap.
         new_overlay: dict[str, list[IndexedSymbol]] = {}
         for sym, entries in self._overlay_symbols.items():
-            remaining = [s for s in entries if s.file_path != file_path]
+            remaining = [
+                s for s in entries if (s.compartment, s.source_id, s.file_path) != (compartment, source_id, file_path)
+            ]
             if remaining:
                 new_overlay[sym] = remaining
         for sym_entry in validated_batch:
             new_overlay.setdefault(sym_entry.symbol, []).append(sym_entry)
 
-        self._invalidated_files.add(file_path)
+        self._invalidated_files.add((compartment, source_id, file_path))
         self._overlay_symbols = new_overlay
 
         overlay_bytes = sum(
@@ -187,7 +189,12 @@ class AttemptIndexOverlay:
     ) -> LookupResult:
         """Query overlay first, then non-invalidated base entries, honoring requested_compartment strictly."""
         start = time.perf_counter()
-        active_sources = live_active_sources if live_active_sources is not None else self.live_active_sources
+        # A caller may only narrow the opened view (e.g. a source ACL revoked since); never widen it.
+        active_sources = (
+            self.live_active_sources & frozenset(live_active_sources)
+            if live_active_sources is not None
+            else self.live_active_sources
+        )
         if requested_compartment is not None and requested_compartment not in self.allowed_compartments:
             raise DataScopeViolationError(f"compartment '{requested_compartment}' not permitted in this view")
 
@@ -200,18 +207,15 @@ class AttemptIndexOverlay:
             for s in self._overlay_symbols.get(symbol, ())
             if s.compartment in target_compartments and s.source_id in active_sources
         ]
-        if overlay_hits:
-            res = self._classify_hits(symbol, tuple(overlay_hits), from_overlay=True)
-        else:
-            base_hits = [
-                s
-                for s in self.base_index.raw_lookup(symbol)
-                if s.file_path not in self._invalidated_files
-                and s.compartment in target_compartments
-                and s.source_id in active_sources
-            ]
-            # Never leak symbols from another compartment or revoked source.
-            res = self._classify_hits(symbol, tuple(base_hits), from_overlay=False)
+        # Unedited base entries stay visible beside overlay entries (same name may be defined in several files).
+        base_hits = [
+            s
+            for s in self.base_index.raw_lookup(symbol)
+            if (s.compartment, s.source_id, s.file_path) not in self._invalidated_files
+            and s.compartment in target_compartments
+            and s.source_id in active_sources
+        ]
+        res = self._classify_hits(symbol, tuple(overlay_hits + base_hits), from_overlay=bool(overlay_hits))
 
         elapsed_ms = (time.perf_counter() - start) * 1000.0
         self._latency_ms_samples.append(elapsed_ms)
@@ -237,7 +241,11 @@ class AttemptIndexOverlay:
         *,
         live_active_sources: frozenset[str] | None = None,
     ) -> IndexTelemetryReport:
-        """Evaluate retrieval accuracy vs ground truth (including explicit UNKNOWN edges) and compute p95 metrics."""
+        """Evaluate retrieval accuracy vs ground truth (including explicit UNKNOWN edges) and compute p95 metrics.
+
+        p95_memory_bytes is a deterministic payload-size estimate (canonical base bytes plus overlay text bytes), not
+        process RSS; p95_lookup_ms is measured wall time. Neither is a production capacity measurement.
+        """
         exact = 0
         false_pos = 0
         unknowns = 0

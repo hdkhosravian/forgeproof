@@ -41,16 +41,21 @@ def run_diagnostic_matrix(
     *,
     candidates: tuple[str, ...],
     test_ids: tuple[str, ...],
+    approved_test_ids: frozenset[str],
     budget_cap: int,
     run_cell_fn: Callable[[str, str], tuple[str, str]],
 ) -> DiagnosticMatrix:
-    """Schedule isolated (BASE + candidates) x diagnostic tests under finite cell budget.
+    """Run only approved diagnostic tests; schedule isolated (BASE + candidates) x diagnostic tests under finite cell budget.
 
     Missing/unscheduled cells stay UNKNOWN; malformed or failing T3 tests remain strictly diagnostic
     and never hard-reject a candidate (AT-S1).
     """
-    if budget_cap < 0:
-        raise ValueError("budget_cap must be >= 0")
+    if type(budget_cap) is not int or budget_cap < 0:
+        raise ValueError("budget_cap must be an integer >= 0")
+    if "BASE" in candidates or len(set(candidates)) != len(candidates) or len(set(test_ids)) != len(test_ids):
+        raise ValueError("candidates and test_ids must be unique and BASE is reserved")
+    if not set(test_ids) <= set(approved_test_ids):
+        raise ValueError(f"unapproved diagnostic tests cannot run: {sorted(set(test_ids) - set(approved_test_ids))}")
     subjects = ("BASE",) + tuple(candidates)
     cells: dict[tuple[str, str], DiagnosticCellResult] = {}
     executed = 0
@@ -63,6 +68,9 @@ def run_diagnostic_matrix(
             executed += 1
             try:
                 raw_status, detail = run_cell_fn(subj, tid)
+            except OSError as exc:  # includes TimeoutError/ConnectionError: infrastructure, zero evidence credit
+                cells[(subj, tid)] = DiagnosticCellResult(subj, tid, "UNKNOWN", False, f"infrastructure_failure: {exc}")
+                continue
             except Exception as exc:
                 cells[(subj, tid)] = DiagnosticCellResult(subj, tid, "MALFORMED_DIAGNOSTIC", False, str(exc))
                 continue

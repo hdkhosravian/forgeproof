@@ -3,7 +3,14 @@ import argparse
 import sys
 
 from forgeproof.core.canonical import canonical_json, parse_json
-from .unix import fixture_call
+from .unix import INVALID, UNAVAILABLE, fixture_call
+
+
+def _fail(message, code):
+    """Local failures also emit a typed document so callers can tell retryable from terminal ones."""
+    print(message, file=sys.stderr)
+    sys.stdout.buffer.write(canonical_json({'ok': False, 'error': message, 'code': code}) + b'\n')
+    return 2
 
 
 def main():
@@ -42,8 +49,7 @@ def main():
         if args.op == 'submit':
             data = sys.stdin.buffer.read(65537) if args.request_stdin else args.request_json.encode('utf-8')
             if len(data) > 65536:
-                print('fixture request too large', file=sys.stderr)
-                return 2
+                return _fail('fixture request too large', INVALID)
             params = {'intent': args.intent, 'request': parse_json(data)}
         elif args.op == 'status':
             params = {'task': args.task}
@@ -64,26 +70,22 @@ def main():
         else:
             data = sys.stdin.buffer.read(65537)
             if len(data) > 65536:
-                print('fixture request too large', file=sys.stderr)
-                return 2
+                return _fail('fixture request too large', INVALID)
             params = parse_json(data)
     except ValueError:
-        print('invalid fixture request', file=sys.stderr)
-        return 2
+        return _fail('invalid fixture request', INVALID)
     operation = args.action if args.op == 'action' else args.op
     try:
         response = fixture_call(args.socket, {'version': args.version, 'op': operation, 'params': params})
     except (OSError, ValueError, PermissionError):
-        print('fixture controller unavailable', file=sys.stderr)
-        return 2
+        return _fail('fixture controller unavailable', UNAVAILABLE)
     if args.op == 'fetch' and response.get('ok') is True:
         from forgeproof.delivery.verify_packet import verify_fixture_bundle
         try:
             verify_fixture_bundle(response['result'], expected_task=args.task, expected_recipient=args.recipient,
                                   trusted_builders=trusted_builders, excluded_keys=excluded_keys)
         except (ValueError, KeyError, TypeError):
-            print('fixture packet verification failed', file=sys.stderr)
-            return 2
+            return _fail('fixture packet verification failed', INVALID)
     sys.stdout.buffer.write(canonical_json(response) + b'\n')
     return 0 if response.get('ok') is True else 2
 

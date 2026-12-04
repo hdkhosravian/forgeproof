@@ -190,12 +190,12 @@ def accept_fixture_receipt(db, receipt, obligation, *, trusted_verifiers, revoke
 
 
 def count_fixture_receipts(db, obligation, *, trusted_verifiers, revoked, excluded_keys):
-    """Count currently trusted matching PASS invocations in the local fixture ledger."""
+    """Count currently trusted matching PASS invocations; any matching signed FAIL leaves none conclusive."""
     if type(obligation) is not FixtureObligation:
         raise ValueError("invalid fixture obligation")
     rows = db.execute("SELECT canonical, digest, signer, signature, observation FROM fixture_receipts WHERE task=? AND criterion=? ORDER BY invocation",
                       (obligation.task, obligation.criterion)).fetchall()
-    count = 0
+    count = failures = 0
     for canonical, digest, signer, signature, raw_observation in rows:
         _verifier_key(signer, trusted_verifiers, revoked, excluded_keys)
         try:
@@ -207,4 +207,7 @@ def count_fixture_receipts(db, obligation, *, trusted_verifiers, revoked, exclud
             continue
         if observed.outcome == "PASS":
             count += 1
-    return count
+        else:
+            failures += 1
+    # A valid signed failure of the same obligation makes earlier passes non-conclusive.
+    return 0 if failures else count

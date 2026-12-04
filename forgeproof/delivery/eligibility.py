@@ -80,6 +80,8 @@ def assess_fixture_packet(controller, principal, task, *, build_record, trusted_
             return FixtureDecision('HOLD_EVIDENCE_FRONTIER')
         if db.execute("SELECT 1 FROM fixture_diagnostics WHERE task=? AND subject=? AND disposition='CONTRADICTION_PENDING'", (task, subject['sha256'])).fetchone():
             return FixtureDecision('HOLD_CONTRADICTION')
+        if db.execute("SELECT 1 FROM fixture_diagnostics WHERE task=? AND disposition='NEW_REQUIREMENT_PENDING'", (task,)).fetchone():
+            return FixtureDecision('HOLD_EVIDENCE_FRONTIER')  # an unapproved requirement may still change the plan
         verifier_exclusions = tuple(excluded_verifier_keys) + tuple(controller.keys[n] for n in controller.owners | controller.controllers if n in controller.keys) + tuple(trusted_builders.values())
         if any(count_fixture_receipts(db, item, trusted_verifiers=trusted_verifiers, revoked=revoked,
                                       excluded_keys=verifier_exclusions) < item.repetitions for item in obligations):

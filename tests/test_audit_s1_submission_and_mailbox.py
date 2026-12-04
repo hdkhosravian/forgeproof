@@ -13,6 +13,7 @@ import time
 import unittest
 from pathlib import Path
 
+from assisted_gate_support import signed_t060_gate
 from forgeproof.authority.assisted_gate import AssistedGateInputs, evaluate_assisted_gate
 from forgeproof.authority.crypto import ed25519_generate_keypair, ed25519_public_key_from_private, ed25519_sign
 from forgeproof.authority.evidence import EvidenceLedger
@@ -310,7 +311,7 @@ class Section1SubmissionAndMailboxTests(unittest.TestCase):
             require_distinct_witness_domain=True,
         )
         proj = AuthorityProjection(self.root / "s12.db", journal)
-        trust = TrustCustodian(journal, proj)
+        trust = TrustCustodian(journal, proj, require_authenticated_custodian=False)
         leases = LeaseManager(journal, proj, clock)
         evidence = EvidenceLedger(journal, proj)
 
@@ -386,18 +387,30 @@ class Section1SubmissionAndMailboxTests(unittest.TestCase):
         r1 = mailbox.publish(operation_key="pub-no-rcpt", **common)
         self.assertEqual(r1.status, "HOLD_COVERAGE")
 
+        # A validly signed receipt from a currently valid key is not enough: issuance must be independently witnessed.
+        unwitnessed = _make_verifier_receipt(v_priv, signer_key_id="verifier-a", task="t12", subject=subj, criterion="c1", receipt_id="r-unw")
+        unwitnessed_c2 = _make_verifier_receipt(v_priv, signer_key_id="verifier-a", task="t12", subject=subj, criterion="c2", receipt_id="r-unw2")
+        r0 = mailbox.publish(operation_key="pub-unwitnessed", receipts=(unwitnessed, unwitnessed_c2), **common)
+        self.assertEqual((r0.status, "witnessed" in r0.reason), ("HOLD_COVERAGE", True))
+
         # Partial coverage (only c1) -> denied
-        rcpt_c1 = _make_verifier_receipt(v_priv, signer_key_id="verifier-a", task="t12", subject=subj, criterion="c1", receipt_id="r1")
+        rcpt_c1 = trust.witness_receipt(
+            _make_verifier_receipt(v_priv, signer_key_id="verifier-a", task="t12", subject=subj, criterion="c1", receipt_id="r1"),
+            operation_key="w-r1")
         r2 = mailbox.publish(operation_key="pub-partial", receipts=(rcpt_c1,), **common)
         self.assertEqual(r2.status, "HOLD_COVERAGE")
 
         # Wrong subject on c2 -> denied
-        rcpt_bad_subj = _make_verifier_receipt(v_priv, signer_key_id="verifier-a", task="t12", subject="b" * 64, criterion="c2", receipt_id="r2b")
+        rcpt_bad_subj = trust.witness_receipt(
+            _make_verifier_receipt(v_priv, signer_key_id="verifier-a", task="t12", subject="b" * 64, criterion="c2", receipt_id="r2b"),
+            operation_key="w-r2b")
         r3 = mailbox.publish(operation_key="pub-wrong-subj", receipts=(rcpt_c1, rcpt_bad_subj), **common)
         self.assertEqual(r3.status, "HOLD_COVERAGE")
 
         # Valid receipts but trusted target_observer reports STALE -> denied despite spoofed target_status
-        rcpt_c2 = _make_verifier_receipt(v_priv, signer_key_id="verifier-a", task="t12", subject=subj, criterion="c2", receipt_id="r2")
+        rcpt_c2 = trust.witness_receipt(
+            _make_verifier_receipt(v_priv, signer_key_id="verifier-a", task="t12", subject=subj, criterion="c2", receipt_id="r2"),
+            operation_key="w-r2")
         r4 = mailbox.publish(operation_key="pub-stale-target", receipts=(rcpt_c1, rcpt_c2), **common)
         self.assertEqual(r4.status, "HOLD_TARGET")
 
@@ -419,7 +432,7 @@ class Section1SubmissionAndMailboxTests(unittest.TestCase):
             require_distinct_witness_domain=True,
         )
         proj = AuthorityProjection(self.root / "s13.db", journal)
-        trust = TrustCustodian(journal, proj)
+        trust = TrustCustodian(journal, proj, require_authenticated_custodian=False)
         leases = LeaseManager(journal, proj, clock)
         evidence = EvidenceLedger(journal, proj)
         v_priv, v_pub = ed25519_generate_keypair()
@@ -445,7 +458,9 @@ class Section1SubmissionAndMailboxTests(unittest.TestCase):
         )
         blob = blobs.seal(blobs.stage(b"manifest-13"))
         subj = "c" * 64
-        rcpt = _make_verifier_receipt(v_priv, signer_key_id="v1", task="t13", subject=subj, criterion="c1")
+        rcpt = trust.witness_receipt(
+            _make_verifier_receipt(v_priv, signer_key_id="v1", task="t13", subject=subj, criterion="c1"),
+            operation_key="w-t13")
         pub = mailbox.publish(
             task="t13", packet_id="pkt-13", recipient="alice", manifest_blob=blob, subject=subj,
             expected_trust_revision=proj.trust_revision(), expected_contract_version=1, expected_plan_version=1,
@@ -592,15 +607,8 @@ class Section1SubmissionAndMailboxTests(unittest.TestCase):
             incarnation=aj.current_incarnation(),
         )
         ap.replay()
-        gate = evaluate_assisted_gate(
-            AssistedGateInputs(
-                owner_account_authorized=True, owner_approved_data_view=True,
-                observed_effective_model="claude-haiku-4-5-20251001", required_model_family="haiku",
-                isolation_evidence_passed=True, recovery_drill_passed=True,
-                trust_custody_enrolled=True, deployment_verified=True, reviewer_approved=True,
-            )
-        )
-        importer = AssistedImportController(aj, ap, blobs)
+        ledger, gate = signed_t060_gate(aj, ap, model="claude-haiku-4-5-20251001", owner="alice")
+        importer = AssistedImportController(aj, ap, blobs, ledger)
 
         def assisted_cb(principal, **kwargs):
             if principal != "alice":

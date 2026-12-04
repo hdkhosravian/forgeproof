@@ -1,5 +1,6 @@
 """T039 negative controls through fixture submission, build and delivery."""
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -12,7 +13,7 @@ from fixture_packet_seed import keys, seed
 class OfflineAcceptanceTest(unittest.TestCase):
     def test_substitution_scope_and_contradiction_produce_no_handoff(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(os.path.realpath(temporary))  # transport rejects symlinked dirs (macOS /var)
             sock = root / 'controller.sock'
             server = subprocess.Popen([sys.executable, '-m', 'forgeproof.transport.fixture_server',
                 '--socket', str(sock), '--db', str(root / 'controller.db'), '--fixture-store',

@@ -31,11 +31,13 @@ def withdraw_fixture_packet(controller, principal, task, *, reason):
         raise
 
 
-def read_fixture_packet(db, store, task, recipient, *, authorize, clock, max_total=None):
+def read_fixture_packet(db, store, task, recipient, *, authorize, clock, max_total=None, revoked=()):
     """Grant and return all fixture bytes to the current scoped recipient.
 
     ``authorize`` is a trusted fixture identity/ACL callback, not packet data.
     A read already returned cannot be retracted by a later withdrawal.
+    Every read re-checks the live evidence frontier and, when ``revoked`` is supplied, the packet's
+    current signer revocations, so evidence or trust changes recorded after publication stop new grants.
     """
     if type(task) is not str or not task or type(recipient) is not str or not recipient or not callable(authorize):
         raise ValueError('invalid fixture reader')
@@ -55,6 +57,13 @@ def read_fixture_packet(db, store, task, recipient, *, authorize, clock, max_tot
         if (canonical != raw or manifest['type'] != 'DeliveryManifest' or body['task'] != task or body['recipient'] != recipient or
                 type(now) not in (int, float) or not math.isfinite(now) or type(validity.get('access_until')) is not int or
                 now < 0 or now >= validity['access_until']):
+            raise LookupError('packet unavailable')
+        if (db.execute("SELECT 1 FROM fixture_diagnostics WHERE task=? AND ((subject=? AND disposition='CONTRADICTION_PENDING')"
+                       " OR disposition='NEW_REQUIREMENT_PENDING')", (task, body['subject'])).fetchone() or
+                validity.get('build_signer') in revoked or
+                any(signer in revoked for (signer,) in db.execute(
+                    'SELECT signer FROM fixture_receipts WHERE task=? AND digest IN (%s)' % ','.join('?' * len(body['receipts'])),
+                    (task, *body['receipts'])))):
             raise LookupError('packet unavailable')
         base = store.read(validity['base_bundle_blob'])
         patch = store.read(validity['patch_blob'])

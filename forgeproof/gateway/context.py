@@ -73,7 +73,11 @@ def _build_envelope(
 
 
 def _measure_envelope_tokens(envelope: dict, token_estimator: Callable[[str], int]) -> int:
-    return int(token_estimator(canonical_json(envelope).decode("utf-8")))
+    tokens = token_estimator(canonical_json(envelope).decode("utf-8"))
+    # A broken estimator that under-reports would silently admit an overflowing envelope.
+    if type(tokens) is not int or tokens < 0:
+        raise ValueError("token_estimator must return a non-negative int")
+    return tokens
 
 
 def preflight_native_context(
@@ -89,6 +93,15 @@ def preflight_native_context(
     """Measure complete serialized native envelope with output reserve; trim optional excerpts first; fail closed on mandatory overflow."""
     if context_limit_tokens <= 0 or output_reserve_tokens < 0 or output_reserve_tokens >= context_limit_tokens:
         raise ValueError("invalid context_limit_tokens or output_reserve_tokens")
+
+    ids = [e.excerpt_id for e in optional_excerpts]
+    if len(set(ids)) != len(ids):
+        raise ValueError("duplicate optional excerpt ids")
+    pairs = restart_state.paired_tool_results
+    if any(type(p) is not tuple or len(p) != 2 or not all(type(x) is str for x in p) or not p[0] for p in pairs) or len(
+        {p[0] for p in pairs}
+    ) != len(pairs):
+        raise ValueError("paired_tool_results must be unique non-empty (tool_call_id, result) string pairs")
 
     available_for_inputs = context_limit_tokens - output_reserve_tokens
     mandatory_envelope = _build_envelope(

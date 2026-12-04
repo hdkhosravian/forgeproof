@@ -2,8 +2,30 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from typing import Mapping
+
+# T106 'Needs': each prerequisite task must contribute typed passing evidence bound to this release.
+REQUIRED_PREREQUISITE_KINDS: Mapping[str, str] = {
+    "T093": "paired_evaluation_promotion",
+    "T096": "ops_drill_report",
+    "T097": "install_upgrade_rollback",
+    "T104": "scoped_engineering_rules",
+    "T105": "retention_recipient_tracking",
+}
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+
+
+@dataclass(frozen=True)
+class PrerequisiteEvidence:
+    """Reference to the passing evidence record a prerequisite task produced for exactly this release."""
+
+    task_id: str
+    kind: str
+    release_id: str
+    digest: str
+    outcome: str = "PASS"
 
 
 class EntryPointDeniedError(PermissionError):
@@ -62,6 +84,7 @@ class ReleaseCompatibilityMatrix:
         combinations: tuple[SupportedCombination, ...],
         alarms: tuple[OperationalAlarm, ...],
         excluded_modes: frozenset[str] = frozenset({"lab", "search", "conditional_merge"}),
+        prerequisite_evidence: tuple[PrerequisiteEvidence, ...] = (),
     ):
         if not release_id:
             raise ValueError("release_id required")
@@ -71,6 +94,24 @@ class ReleaseCompatibilityMatrix:
         }
         self.alarms = tuple(alarms)
         self.excluded_modes = frozenset(excluded_modes)
+        self.prerequisite_evidence = tuple(prerequisite_evidence)
+
+    def _check_prerequisites(self) -> list[str]:
+        problems: list[str] = []
+        by_task: dict[str, list[PrerequisiteEvidence]] = {}
+        for ev in self.prerequisite_evidence:
+            by_task.setdefault(ev.task_id, []).append(ev)
+        for task_id, kind in REQUIRED_PREREQUISITE_KINDS.items():
+            refs = by_task.get(task_id, [])
+            if not refs:
+                problems.append(f"missing_prerequisite_evidence:{task_id}")
+            elif not any(
+                e.kind == kind and e.release_id == self.release_id and e.outcome == "PASS"
+                and _SHA256_HEX.fullmatch(e.digest or "") is not None
+                for e in refs
+            ):
+                problems.append(f"invalid_prerequisite_evidence:{task_id}: need passing '{kind}' for {self.release_id} with sha256 digest")
+        return problems
 
     def admit_entry_point(
         self,
@@ -156,6 +197,7 @@ class ReleaseCompatibilityMatrix:
                 unevaluated_exclusions=tuple(unevaluated_exclusions),
             )
 
+        missing.extend(self._check_prerequisites())
         multi_combo = len(self._combos) > 1
         verified_count = 0
         for key, combo in sorted(self._combos.items()):

@@ -42,6 +42,7 @@ from forgeproof.ops.release_matrix import (
     ReleaseCompatibilityMatrix,
     SupportedCombination,
 )
+from prereq_evidence import prereqs
 from forgeproof.ops.runners import (
     run_assisted_pilot_e2e,
     run_managed_dual_route_integration,
@@ -49,6 +50,23 @@ from forgeproof.ops.runners import (
 )
 from forgeproof.storage.blobs import BlobStore
 from forgeproof.verify.assurance import A3GateDecision, FormalEvidenceArtifact, evaluate_a4_gate
+
+
+def _install_fixture_deployment(root: Path) -> dict:
+    """Install the plugin into a temp OpenCode config with a fixture binary; returns inspect_deployment kwargs."""
+    from forgeproof.ops.install import install_trusted_user_deployment, sha256_file  # noqa: PLC0415
+
+    binary = root / "opencode-fixture"
+    binary.write_bytes(b"fixture-opencode-binary")
+    kw = dict(
+        config_path=root / "opencode.json",
+        binary_path=binary,
+        expected_binary_sha256=sha256_file(binary),
+        plugin_entrypoint="forgeproof/tui",
+        socket_dir=root / "sock",
+    )
+    install_trusted_user_deployment(pin=None, backup_path=root / "opencode.bak", **kw)
+    return kw
 
 
 class _LoopbackProviderHandler(http.server.BaseHTTPRequestHandler):
@@ -178,7 +196,7 @@ class GatesHttpPtyAndEd25519Tests(unittest.TestCase):
             blobs = BlobStore(root / "blobs")
             journal = AuthorityJournal(root / "j.jsonl", root / "w.json", blobs)
             proj = AuthorityProjection(root / "p.sqlite3", journal)
-            trust = TrustCustodian(journal, proj)  # REAL Ed25519!
+            trust = TrustCustodian(journal, proj, require_authenticated_custodian=False)  # REAL Ed25519!
             ledger = GateSignoffLedger(journal, trust)
 
             rev_sk, rev_pk = ed25519_generate_keypair()
@@ -268,7 +286,17 @@ class GatesHttpPtyAndEd25519Tests(unittest.TestCase):
             exp_o = WitnessedReceipt(
                 "o1", "owner-1", e_body, ed25519_sign(own_sk, b"forgeproof.receipt.v1\x00" + canonical_json(e_body)), 2
             )
-            proof = FormalEvidenceArtifact("p1", "proof", subj, hashlib.sha256(b"proof").hexdigest(), hashlib.sha256(b"coq").hexdigest(), "PASS")
+            proof_blob = blobs.seal(blobs.stage(b"proof"))
+            coq_digest = hashlib.sha256(b"coq").hexdigest()
+            proof = FormalEvidenceArtifact("p1", "proof", subj, proof_blob, coq_digest, "PASS")
+            chk_body = {
+                "subject_digest": subj, "artifact_digest": proof_blob, "verifier_tool_digest": coq_digest,
+                "kind": "proof", "outcome": "PASS",
+            }
+            chk_rcpt = WitnessedReceipt(
+                "chk1", "inc-verifier-1", chk_body,
+                ed25519_sign(ver_sk, b"forgeproof.receipt.v1\x00" + canonical_json(chk_body)), 3,
+            )
             a4_res = evaluate_a4_gate(
                 trust_custodian=trust,
                 task_class="payments",
@@ -280,6 +308,8 @@ class GatesHttpPtyAndEd25519Tests(unittest.TestCase):
                 incumbent_verifier_receipt=inc_v,
                 expert_approval_receipt=exp_o,
                 incumbent_verifier_key_ids=frozenset({"inc-verifier-1"}),
+                blob_store=blobs,
+                formal_checker_receipts=(chk_rcpt,),
             )
             self.assertEqual(a4_res.status, "APPROVED")
 
@@ -292,6 +322,7 @@ class GatesHttpPtyAndEd25519Tests(unittest.TestCase):
                 release_id="rel-2026.05",
                 combinations=(combo,),
                 alarms=(OperationalAlarm("p95_ms", 2000.0, "ms", "page"),),
+                prerequisite_evidence=prereqs("rel-2026.05"),
             )
             at_obs = {"AT-R01": "PASS", "AT-F10": "PASS"}
             met_obs = {"p95_ms": 800.0}
@@ -329,6 +360,7 @@ class GatesHttpPtyAndEd25519Tests(unittest.TestCase):
                 release_id="rel-2026.05",
                 combinations=(combo,),
                 alarms=(OperationalAlarm("p95_ms", 5000.0, "ms", "page"),),
+                prerequisite_evidence=prereqs("rel-2026.05"),
             )
             held_after_mutation = ledger.verify_t106_release_matrix_signoff(
                 matrix=mutated_matrix, observed_at_results=at_obs, observed_metrics=met_obs, author_id="rel-bot"
@@ -379,7 +411,11 @@ class GatesHttpPtyAndEd25519Tests(unittest.TestCase):
             rev_sk, rev_pk = ed25519_generate_keypair()
             bld_sk, _ = ed25519_generate_keypair()
             ver_sk, _ = ed25519_generate_keypair()
+            deploy = _install_fixture_deployment(Path(tmp))
             report = run_assisted_pilot_e2e(
+                owner_account_authorized=True,
+                owner_approved_data_view=True,
+                deployment=deploy,
                 work_dir=Path(tmp) / "pilot",
                 owner_key_id="owner-alice",
                 reviewer_key_id="reviewer-bob",

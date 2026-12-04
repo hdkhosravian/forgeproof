@@ -121,8 +121,11 @@ class FixtureBuildSession:
         data = json.loads(self._result_path.read_text(encoding="utf-8"))
         if data.get("status") != "OK":
             raise BuildFailure(data.get("error", "fixture build worker failed"))
+        root = Path(data["root"])
+        if root.parent != Path(self.job["output_parent"]):
+            raise BuildFailure("fixture build output is outside its fresh output parent")
         return FixtureBuildResult(
-            root=Path(data["root"]),
+            root=root,
             artifact=Path(data["artifact"]),
             artifact_sha256=data["artifact_sha256"],
             patch_digest=data["patch_digest"],
@@ -222,26 +225,31 @@ def start_fixture_build(
 
 
 def _read_verified_artifact(result: FixtureBuildResult) -> bytes:
-    """Verify the build output directory contains only the exact regular artifact file."""
-    root = result.root
-    artifact = result.artifact
-    if not root.is_dir() or root.is_symlink():
-        raise BuildFailure("build output root is missing or unsafe")
-    entries = list(root.iterdir())
-    if len(entries) != 1 or entries[0].name != "next_integer.py" or entries[0] != artifact:
-        raise BuildFailure("unexpected files in build output directory")
+    """Verify the build output directory contains only the exact regular artifact file.
 
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    Traversal is root-relative from an opened directory handle and never follows links.
+    """
+    root = result.root
+    if result.artifact != root / "next_integer.py":
+        raise BuildFailure("unexpected artifact location")
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(str(artifact), flags)
+        directory = os.open(str(root), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow)
     except OSError as exc:
-        raise BuildFailure(f"artifact cannot be opened safely: {exc}") from exc
+        raise BuildFailure("build output root is missing or unsafe") from exc
+    fd = -1
     try:
+        if os.listdir(directory) != ["next_integer.py"]:
+            raise BuildFailure("unexpected files in build output directory")
+        try:
+            fd = os.open("next_integer.py", os.O_RDONLY | nofollow, dir_fd=directory)
+        except OSError as exc:
+            raise BuildFailure(f"artifact cannot be opened safely: {exc}") from exc
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise BuildFailure("artifact is not a regular file")
-        if st.st_nlink != 1:
-            raise BuildFailure("artifact has unexpected hard links")
+        if st.st_nlink != 1 or st.st_uid != os.geteuid():
+            raise BuildFailure("artifact has unexpected hard links or owner")
         if (st.st_mode & 0o777) != 0o644:
             raise BuildFailure(f"artifact mode tampered: {oct(st.st_mode & 0o777)}")
         with os.fdopen(fd, "rb") as handle:
@@ -250,6 +258,7 @@ def _read_verified_artifact(result: FixtureBuildResult) -> bytes:
     finally:
         if fd >= 0:
             os.close(fd)
+        os.close(directory)
 
     if hashlib.sha256(data).hexdigest() != result.artifact_sha256:
         raise BuildFailure("artifact bytes differ from observed build sha256")

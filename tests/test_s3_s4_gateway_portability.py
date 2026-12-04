@@ -150,6 +150,7 @@ class S3S4GatewayPortabilityTests(unittest.TestCase):
             task="task-1",
             supports_lookup=True,
             lookup_fn=lambda _k: ("ABSENT", ""),
+            live_incarnation=1,  # releasing capacity needs the live fence (T063/T064)
         )
         self.assertEqual(rec_abs.settlement, "ABSENT")
         self.assertTrue(rec_abs.capacity_released)

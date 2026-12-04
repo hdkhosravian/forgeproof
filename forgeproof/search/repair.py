@@ -33,9 +33,16 @@ def reproduce_and_repair(
     reproduce_fn: Callable[[str, bytes], bool],
     repair_fn: Callable[[CandidateNode, bytes], tuple[bytes, bytes]],
     verify_full_final_plan_fn: Callable[[str], bool],
+    candidate_author_ids: frozenset[str],
     signer: str = "verifier-1",
+    repaired_metrics: dict[str, float] | None = None,
 ) -> RepairOutcome:
-    """Independently reproduce a counterexample, hold/invalidate the green subject, and verify repaired subject."""
+    """Independently reproduce a counterexample, hold/invalidate the green subject, and verify repaired subject.
+
+    ``signer`` is the reproducer identity; it must not be one of ``candidate_author_ids`` (T078 independence).
+    """
+    if not signer or signer in candidate_author_ids:
+        raise PermissionError(f"reproducer '{signer}' is not independent of the candidate authors")
     orig = ancestry.get_candidate(candidate_id)
     if orig is None or orig.task != task:
         raise LookupError(f"unknown candidate '{candidate_id}'")
@@ -91,7 +98,8 @@ def reproduce_and_repair(
         exposure_ids=orig.exposure_ids + (diagnostic_id,),
         eligible=full_plan_ok,
         mandatory_passed=full_plan_ok,
-        metrics=dict(orig.metrics),
+        # The repaired subject is new: never inherit the original's measurements as if they described it.
+        metrics=dict(repaired_metrics or {}),
     )
     ancestry.record_candidate(repaired_node)
     if full_plan_ok:

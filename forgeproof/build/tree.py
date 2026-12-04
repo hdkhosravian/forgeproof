@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import subprocess
 import unicodedata
@@ -16,6 +17,23 @@ _LFS_PREFIXES = (
 )
 
 
+# Documented bounds: commit 1 MiB, tree 16 MiB, blob 64 MiB, depth 128, 100,000 entries.
+_MAX_BYTES = {"commit": 1 << 20, "tree": 16 << 20, "blob": 64 << 20}
+_MAX_DEPTH = 128
+_MAX_ENTRIES = 100_000
+
+def git_env() -> dict[str, str]:
+    """Environment that disables replacement objects, lazy fetches and ambient Git configuration."""
+    return {
+        **os.environ,
+        "GIT_NO_REPLACE_OBJECTS": "1",
+        "GIT_NO_LAZY_FETCH": "1",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_OPTIONAL_LOCKS": "0",
+    }
+
 class TreeRejected(ValueError):
     """Raised when a Git commit or tree violates pre-checkout safety invariants."""
 
@@ -27,9 +45,11 @@ class TreeEntry:
     oid: str
 
 
-def _run_git(repo: Path, *args: str) -> bytes:
+def _run_git(repo: Path, *args: str, data: bytes | None = None) -> bytes:
     proc = subprocess.run(
         ["git", "-C", str(repo), *args],
+        input=data,
+        env=git_env(),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         check=False,
@@ -40,16 +60,21 @@ def _run_git(repo: Path, *args: str) -> bytes:
     return proc.stdout
 
 
-def _object_type(repo: Path, oid: str) -> str:
+def _object_header(repo: Path, oid: str) -> tuple[str, int]:
     if not isinstance(oid, str) or not _OID_RE.fullmatch(oid):
         raise TreeRejected("invalid git object id")
-    return _run_git(repo, "cat-file", "-t", oid).decode("ascii", errors="strict").strip()
+    fields = _run_git(repo, "cat-file", "--batch-check", data=oid.encode("ascii") + b"\n").decode("ascii", errors="strict").split()
+    if len(fields) != 3 or fields[0] != oid or not fields[2].isdigit():
+        raise TreeRejected("missing git object")
+    return fields[1], int(fields[2])
 
 
 def _read_verified_object(repo: Path, kind: str, oid: str) -> bytes:
-    actual_kind = _object_type(repo, oid)
+    actual_kind, size = _object_header(repo, oid)
     if actual_kind != kind:
         raise TreeRejected(f"expected {kind} object, got {actual_kind}")
+    if size > _MAX_BYTES[kind]:
+        raise TreeRejected(f"git {kind} object exceeds size bound")
     data = _run_git(repo, "cat-file", kind, oid)
     header = f"{kind} {len(data)}\0".encode("ascii")
     if hashlib.sha1(header + data).hexdigest() != oid:
@@ -78,7 +103,7 @@ def _validate_component(raw_name: bytes) -> str:
         name = raw_name.decode("utf-8", errors="strict")
     except UnicodeDecodeError as exc:
         raise TreeRejected("non-utf8 path component") from exc
-    if name in (".", "..") or "/" in name or "\\" in name or "\0" in name:
+    if name in (".", "..") or "/" in name or "\\" in name or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
         raise TreeRejected(f"unsafe path component: {name!r}")
     if name.casefold() == ".git":
         raise TreeRejected("reserved .git path component")
@@ -123,8 +148,12 @@ def inspect_tree_object(
     collected: list[TreeEntry] = []
     seen_full_nfc: set[str] = set()
     seen_full_folded: set[str] = set()
+    total_entries = 0
 
-    def _walk(current_oid: str, prefix: str) -> None:
+    def _walk(current_oid: str, prefix: str, depth: int) -> None:
+        nonlocal total_entries
+        if depth > _MAX_DEPTH:
+            raise TreeRejected("tree nesting exceeds bound")
         raw_tree = _read_verified_object(repo_path, "tree", current_oid)
         raw_entries = _parse_raw_tree(raw_tree)
         seen_raw: set[bytes] = set()
@@ -132,6 +161,9 @@ def inspect_tree_object(
         seen_folded: set[str] = set()
 
         for mode, raw_name, child_oid in raw_entries:
+            total_entries += 1
+            if total_entries > _MAX_ENTRIES:
+                raise TreeRejected("tree entry count exceeds bound")
             if mode not in _ALLOWED_MODES:
                 raise TreeRejected(f"disallowed git mode: {mode}")
             if raw_name in seen_raw:
@@ -161,14 +193,14 @@ def inspect_tree_object(
                 seen_full_folded.add(rel_fold)
 
             if mode == "40000":
-                _walk(child_oid, rel_path)
+                _walk(child_oid, rel_path, depth + 1)
             else:
                 blob = _read_verified_object(repo_path, "blob", child_oid)
                 if _is_lfs_pointer(blob):
                     raise TreeRejected(f"git lfs pointer rejected: {rel_path}")
                 collected.append(TreeEntry(path=rel_path, mode=mode, oid=child_oid))
 
-    _walk(tree_oid, "")
+    _walk(tree_oid, "", 1)
     collected.sort(key=lambda e: e.path)
     return tuple(collected)
 

@@ -7,16 +7,19 @@ from dataclasses import dataclass
 
 from forgeproof.authority.journal import AuthorityJournal, JournalConflictError
 from forgeproof.authority.projection import AuthorityProjection
-from forgeproof.authority.reservations import ReservationLedger
+from forgeproof.authority.reservations import CapacityExceededError, ReservationLedger
 from forgeproof.core.canonical import canonical_json
 
-_HEX_NOISE = re.compile(r"\b(?:0x)?[0-9a-f]{8,64}\b", re.IGNORECASE)
+_UUID_NOISE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.IGNORECASE)
+# Unbounded length so SHA-512/longer digests are normalized too; 0x literals need >=4 digits to stay meaningful.
+_HEX_NOISE = re.compile(r"\b(?:0x[0-9a-f]{4,}|[0-9a-f]{8,})\b", re.IGNORECASE)
 _WS = re.compile(r"\s+")
 
 
 def canonical_failure_discriminator(criterion: str, error_class: str, failure_location: str, normalized_trace: str) -> str:
     """Produce a stable semantic failure discriminator independent of renamed hypotheses or volatile hashes."""
-    cleaned = _HEX_NOISE.sub("<HEX>", normalized_trace.strip().lower())
+    cleaned = _UUID_NOISE.sub("<HEX>", normalized_trace.strip().lower())
+    cleaned = _HEX_NOISE.sub("<HEX>", cleaned)
     cleaned = _WS.sub(" ", cleaned)
     material = {
         "criterion": criterion.strip(),
@@ -24,7 +27,7 @@ def canonical_failure_discriminator(criterion: str, error_class: str, failure_lo
         "failure_location": failure_location.strip(),
         "trace": cleaned,
     }
-    return hashlib.sha256(b"forgeproof.discriminator.v1\x00" + canonical_json(material)).hexdigest()
+    return hashlib.sha256(b"forgeproof.discriminator.v2\x00" + canonical_json(material)).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -115,16 +118,20 @@ class WaveAdmissionController:
                     reason="duplicate failure discriminator; zero novelty credit",
                 )
 
-            res = self.reservations.prepare(
-                effect_key=f"wave:{task}:{wave_id}",
-                task=task,
-                epoch_id=epoch_id,
-                incarnation=incarnation,
-                budget_pool=budget_pool,
-                amount=budget_amount,
-                destination="search-wave",
-                payload={"wave_id": wave_id, "discriminator": disc, "hypothesis": hypothesis_label},
-            )
+            try:
+                res = self.reservations.prepare(
+                    effect_key=f"wave:{task}:{wave_id}",
+                    task=task,
+                    epoch_id=epoch_id,
+                    incarnation=incarnation,
+                    budget_pool=budget_pool,
+                    amount=budget_amount,
+                    destination="search-wave",
+                    payload={"wave_id": wave_id, "discriminator": disc, "hypothesis": hypothesis_label},
+                )
+            except CapacityExceededError as exc:
+                # Finite budget exhausted: hold with a reason; nothing is journaled so no novelty is consumed.
+                return WaveAdmission(wave_id, False, 0, disc, None, f"budget_exhausted: {exc}")
             self.journal.append(
                 "WAVE_DISCRIMINATOR_RECORDED",
                 task,

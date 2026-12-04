@@ -21,7 +21,8 @@ class UsageReport:
 @dataclass(frozen=True)
 class SubmissionAttempt:
     attempt_number: int
-    status: str  # "OK" | "RETRYABLE_ERROR" | "CANCELED" | "DEADLINE_EXCEEDED" | "TERMINAL_ERROR"
+    # "OK" | "RETRYABLE_ERROR" | "CANCELED" | "DEADLINE_EXCEEDED" | "TERMINAL_ERROR" | "TRANSPORT_UNKNOWN"
+    status: str
     http_status: int | None
     backoff_ms: int
     usage: UsageReport
@@ -29,7 +30,8 @@ class SubmissionAttempt:
 
 @dataclass(frozen=True)
 class GatewayCallOutcome:
-    status: str  # "APPLIED" | "CANCELED_HELD" | "DEADLINE_HELD" | "EXHAUSTED_ABSENT"
+    # "APPLIED" | "CANCELED_HELD" | "DEADLINE_HELD" | "EXHAUSTED_ABSENT" (proven refusals only) | "UNKNOWN_HELD"
+    status: str
     result: Any
     attempts: tuple[SubmissionAttempt, ...]
     reconciled_usage: UsageReport
@@ -105,6 +107,7 @@ def aggregate_usage(reports: list[UsageReport], *, strategy_budget_class: str = 
     if not reports:
         return UsageReport(None, None, None, None, None, None, "UNKNOWN", (), strategy_budget_class)
     any_unknown = any(r.disposition != "KNOWN" for r in reports)
+    all_unknown = all(r.disposition == "UNKNOWN" for r in reports)
     def _sum_opt(attr: str) -> int | None:
         vals = [getattr(r, attr) for r in reports]
         if any(v is None for v in vals):
@@ -119,10 +122,15 @@ def aggregate_usage(reports: list[UsageReport], *, strategy_budget_class: str = 
         cache_read_tokens=_sum_opt("cache_read_tokens"),
         cache_write_tokens=_sum_opt("cache_write_tokens"),
         reported_total=_sum_opt("reported_total"),
-        disposition="PARTIAL_UNKNOWN" if any_unknown else "KNOWN",
+        disposition="UNKNOWN" if all_unknown else ("PARTIAL_UNKNOWN" if any_unknown else "KNOWN"),
         unknown_fields=unknowns,
         strategy_budget_class=strategy_budget_class,
     )
+
+
+# Definitive refusals: the provider rejected the request before any work, so absence is proven.
+PROVEN_ABSENT_HTTP_STATUSES = frozenset({400, 401, 403, 404, 422, 429})
+_UNPROVEN_RETRY_STATUSES = frozenset({500, 502, 503, 504})
 
 
 class ResilientGatewayRunner:
@@ -136,6 +144,8 @@ class ResilientGatewayRunner:
         max_attempts: int = 3,
         base_backoff_ms: int = 100,
     ):
+        if type(max_attempts) is not int or max_attempts < 1 or type(base_backoff_ms) is not int or base_backoff_ms < 0:
+            raise ValueError("max_attempts must be >= 1 and base_backoff_ms >= 0")
         self.clock_ms = clock_ms
         self.sleep_ms = sleep_ms
         self.max_attempts = max_attempts
@@ -148,88 +158,78 @@ class ResilientGatewayRunner:
         is_canceled: Callable[[], bool],
         call_fn: Callable[[int], dict[str, Any]],
         strategy_budget_class: str = "standard",
+        destination_idempotent: bool = False,
     ) -> GatewayCallOutcome:
+        """Run call_fn with bounded retries.
+
+        429 is repeated because the provider refused the request. A 5xx or lost response may follow real execution,
+        so it is repeated only when destination_idempotent is true; otherwise the outcome is held as UNKNOWN_HELD.
+        """
         attempts: list[SubmissionAttempt] = []
         usages: list[UsageReport] = []
 
+        def outcome(status: str, result: Any = None) -> GatewayCallOutcome:
+            return GatewayCallOutcome(
+                status=status,
+                result=result,
+                attempts=tuple(attempts),
+                reconciled_usage=aggregate_usage(usages, strategy_budget_class=strategy_budget_class),
+                total_submissions=len(usages),
+            )
+
+        no_usage = reconcile_usage(None, strategy_budget_class=strategy_budget_class)
         for attempt in range(1, self.max_attempts + 1):
             if is_canceled():
-                attempts.append(
-                    SubmissionAttempt(attempt, "CANCELED", None, 0, reconcile_usage(None, strategy_budget_class=strategy_budget_class))
-                )
-                return GatewayCallOutcome(
-                    status="CANCELED_HELD",
-                    result=None,
-                    attempts=tuple(attempts),
-                    reconciled_usage=aggregate_usage(usages, strategy_budget_class=strategy_budget_class),
-                    total_submissions=len(usages),
-                )
+                attempts.append(SubmissionAttempt(attempt, "CANCELED", None, 0, no_usage))
+                return outcome("CANCELED_HELD")
             if self.clock_ms() >= deadline_ms:
-                attempts.append(
-                    SubmissionAttempt(attempt, "DEADLINE_EXCEEDED", None, 0, reconcile_usage(None, strategy_budget_class=strategy_budget_class))
-                )
-                return GatewayCallOutcome(
-                    status="DEADLINE_HELD",
-                    result=None,
-                    attempts=tuple(attempts),
-                    reconciled_usage=aggregate_usage(usages, strategy_budget_class=strategy_budget_class),
-                    total_submissions=len(usages),
-                )
+                attempts.append(SubmissionAttempt(attempt, "DEADLINE_EXCEEDED", None, 0, no_usage))
+                return outcome("DEADLINE_HELD")
 
-            resp = call_fn(attempt)
-            usage = reconcile_usage(resp.get("usage"), strategy_budget_class=strategy_budget_class)
+            try:
+                resp = call_fn(attempt)
+            except Exception as exc:
+                # The submission happened: record it. Without a typed HTTP status the effect is unknowable.
+                status_code = getattr(exc, "status_code", None)
+                if type(status_code) is not int:
+                    usages.append(no_usage)
+                    attempts.append(SubmissionAttempt(attempt, "TRANSPORT_UNKNOWN", None, 0, no_usage))
+                    return outcome("UNKNOWN_HELD")
+                resp = {"http_status": status_code}
+            http_status = resp.get("http_status") if isinstance(resp, dict) else None
+            usage = reconcile_usage(resp.get("usage") if isinstance(resp, dict) else None, strategy_budget_class=strategy_budget_class)
             usages.append(usage)
-            http_status = resp.get("http_status", 200)
+            if type(http_status) is not int:
+                attempts.append(SubmissionAttempt(attempt, "TRANSPORT_UNKNOWN", None, 0, usage))
+                return outcome("UNKNOWN_HELD")
 
             # Cancel check AFTER response: late authority cannot commit!
             if is_canceled():
                 attempts.append(SubmissionAttempt(attempt, "CANCELED", http_status, 0, usage))
-                return GatewayCallOutcome(
-                    status="CANCELED_HELD",
-                    result=None,
-                    attempts=tuple(attempts),
-                    reconciled_usage=aggregate_usage(usages, strategy_budget_class=strategy_budget_class),
-                    total_submissions=len(usages),
-                )
+                return outcome("CANCELED_HELD")
             if self.clock_ms() >= deadline_ms:
                 attempts.append(SubmissionAttempt(attempt, "DEADLINE_EXCEEDED", http_status, 0, usage))
-                return GatewayCallOutcome(
-                    status="DEADLINE_HELD",
-                    result=None,
-                    attempts=tuple(attempts),
-                    reconciled_usage=aggregate_usage(usages, strategy_budget_class=strategy_budget_class),
-                    total_submissions=len(usages),
-                )
+                return outcome("DEADLINE_HELD")
 
-            if http_status == 200:
+            payload = resp.get("payload")
+            # A 200 with no usable body proves nothing was delivered: the work may have been done (AT-O3), so it is
+            # treated like an unproven 5xx rather than as APPLIED.
+            blank = payload.strip() if isinstance(payload, (str, bytes)) else payload
+            empty_200 = http_status == 200 and (payload is None or (isinstance(blank, (str, bytes, dict, list, tuple)) and not blank))
+            if http_status == 200 and not empty_200:
                 attempts.append(SubmissionAttempt(attempt, "OK", 200, 0, usage))
-                return GatewayCallOutcome(
-                    status="APPLIED",
-                    result=resp.get("payload"),
-                    attempts=tuple(attempts),
-                    reconciled_usage=aggregate_usage(usages, strategy_budget_class=strategy_budget_class),
-                    total_submissions=len(usages),
-                )
+                return outcome("APPLIED", payload)
 
-            if http_status in (429, 500, 502, 503, 504) and attempt < self.max_attempts:
+            retryable = http_status == 429 or (
+                destination_idempotent and (http_status in _UNPROVEN_RETRY_STATUSES or empty_200)
+            )
+            if retryable and attempt < self.max_attempts:
                 backoff = self.base_backoff_ms * (2 ** (attempt - 1))
                 attempts.append(SubmissionAttempt(attempt, "RETRYABLE_ERROR", http_status, backoff, usage))
                 self.sleep_ms(backoff)
                 continue
 
             attempts.append(SubmissionAttempt(attempt, "TERMINAL_ERROR", http_status, 0, usage))
-            return GatewayCallOutcome(
-                status="EXHAUSTED_ABSENT",
-                result=None,
-                attempts=tuple(attempts),
-                reconciled_usage=aggregate_usage(usages, strategy_budget_class=strategy_budget_class),
-                total_submissions=len(usages),
-            )
+            return outcome("EXHAUSTED_ABSENT" if http_status in PROVEN_ABSENT_HTTP_STATUSES else "UNKNOWN_HELD")
 
-        return GatewayCallOutcome(
-            status="EXHAUSTED_ABSENT",
-            result=None,
-            attempts=tuple(attempts),
-            reconciled_usage=aggregate_usage(usages, strategy_budget_class=strategy_budget_class),
-            total_submissions=len(usages),
-        )
+        return outcome("EXHAUSTED_ABSENT")

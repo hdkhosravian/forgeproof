@@ -49,8 +49,9 @@ def _cluster_bootstrap_ci(
     if not family_rates:
         return (0.0, 0.0)
     if len(family_rates) == 1:
-        v = family_rates[0]
-        return (v, v)
+        # One family carries no between-family information: uncertainty is not estimable, so report the full range
+        # instead of a zero-width interval that would look like certainty.
+        return (0.0, 1.0)
     rng = random.Random(seed)
     n = len(family_rates)
     means: list[float] = []
@@ -92,6 +93,14 @@ def compare_search_arms(
             or obs.resource_cost_units < 0.0
         ):
             raise ValueError("resource_cost_units must be a finite non-negative number")
+        if (
+            type(obs.selected_correct) is not bool
+            or type(obs.any_correct) is not bool
+            or type(obs.abstained) is not bool
+            or (obs.selected_correct and not obs.any_correct)
+            or (obs.abstained and obs.selected_correct)
+        ):
+            raise ValueError("inconsistent outcome flags: selected implies any-correct and excludes abstention")
         key = (obs.arm, obs.task_id)
         if key in seen_arm_task:
             raise ValueError(f"duplicate observation for arm='{obs.arm}' task_id='{obs.task_id}'")
@@ -146,3 +155,61 @@ def compare_search_arms(
             matched_population_complete=(len(missing) == 0 and len(extra) == 0),
         )
     return reports
+
+
+@dataclass(frozen=True)
+class PairedArmDifference:
+    baseline_arm: str
+    treatment_arm: str
+    family_count: int
+    task_count: int
+    selected_correct_delta: float
+    selected_delta_ci95: tuple[float, float]
+    any_correct_delta: float
+    any_delta_ci95: tuple[float, float]
+
+
+def paired_arm_difference(
+    observations: list[TaskRunObservation],
+    *,
+    baseline_arm: str = "single_attempt",
+    treatment_arm: str = "search",
+    seed: int = 20261202,
+    expected_task_ids: set[str] | frozenset[str] | None = None,
+) -> PairedArmDifference:
+    """Family-clustered paired (treatment - baseline) differences in selected-correct and any-correct rates.
+
+    Both arms must cover exactly the same frozen task population (validated by ``compare_search_arms``); the
+    task-level paired difference is averaged within a family, then bootstrapped across families.
+    """
+    reports = compare_search_arms(observations, seed=seed, expected_task_ids=expected_task_ids)
+    if baseline_arm not in reports or treatment_arm not in reports:
+        raise ValueError("both baseline and treatment arms are required")
+    base = {o.task_id: o for o in observations if o.arm == baseline_arm}
+    treat = {o.task_id: o for o in observations if o.arm == treatment_arm}
+    fam_sel: dict[str, list[float]] = {}
+    fam_any: dict[str, list[float]] = {}
+    for tid in sorted(base):
+        b, t = base[tid], treat[tid]
+        fam_sel.setdefault(b.family_id, []).append(float(t.selected_correct) - float(b.selected_correct))
+        fam_any.setdefault(b.family_id, []).append(float(t.any_correct) - float(b.any_correct))
+    fams = sorted(fam_sel)
+    sel = [sum(fam_sel[f]) / len(fam_sel[f]) for f in fams]
+    anyc = [sum(fam_any[f]) / len(fam_any[f]) for f in fams]
+
+    def ci(values: list[float], offset: int) -> tuple[float, float]:
+        if len(values) < 2:
+            return (-1.0, 1.0)
+        lo, hi = _cluster_bootstrap_ci(values, seed=seed + offset)
+        return (lo, hi)
+
+    return PairedArmDifference(
+        baseline_arm=baseline_arm,
+        treatment_arm=treatment_arm,
+        family_count=len(fams),
+        task_count=len(base),
+        selected_correct_delta=round(sum(sel) / len(sel), 6),
+        selected_delta_ci95=ci(sel, 2),
+        any_correct_delta=round(sum(anyc) / len(anyc), 6),
+        any_delta_ci95=ci(anyc, 3),
+    )

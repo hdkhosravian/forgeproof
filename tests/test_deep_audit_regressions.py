@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from authority_support import publish_covered
 from forgeproof.authority.crypto import ed25519_generate_keypair, ed25519_sign
 from forgeproof.authority.evidence import EvidenceLedger
 from forgeproof.authority.journal import AuthorityJournal, JournalConflictError
@@ -92,7 +93,7 @@ class DeepAuditRegressionsTests(unittest.TestCase):
                 incarnation=inc, generation=1, request_deadline_s=400, lease_deadline_s=400, operation_key="lk1",
             )
             pkt_blob = blobs.seal(blobs.stage(b"manifest"))
-            pub = mailbox.publish(
+            pub = publish_covered(mailbox, 
                 task="t1", packet_id="pkt-1", recipient="alice", manifest_blob=pkt_blob,
                 subject=_sha("s"), expected_trust_revision=proj.trust_revision(),
                 expected_contract_version=1, expected_plan_version=1, expected_evidence_revision=0,
