@@ -19,7 +19,7 @@ Add a local mode (`forgeproof/local/`, command `forgeproof`) that runs the same 
 5. **Decide.** The controller key signs `PUBLISHED` or a typed hold. Every stage is an idempotent entry in the authority journal with its witness, so a repeated intent resumes or replays.
 6. **Deliver.** A packet directory holds the contract, patch, build record, receipt and decision. `forgeproof verify` rechecks signatures, linkage and the rebuilt tree. `forgeproof apply` applies a verified, published patch to a clean working tree at the same base commit and never commits. Merge stays a human step, as in ADR 0001.
 
-Four distinct role keys are generated per repository under `.forgeproof/keys` (mode 0600), and a trust file must hold four different public keys.
+Four distinct role keys are generated per repository under `<git-dir>/forgeproof/keys` (mode 0600; inside `.git`, so never in the working tree or a clone), and a trust file must hold four different public keys.
 
 ## Alternatives
 
@@ -31,6 +31,7 @@ Reusing the fixture pipeline unchanged would keep its tight fixture assumptions 
 - **Isolation is a subprocess, not a VM.** The owner's commands and the repository's code run with the user's privileges, on the user's network. Only run it on repositories and commands you trust. The scrubbed environment, time limit and output cap reduce accidents, not malice.
 - **Role separation is procedural.** All four keys sit on one machine, so a user with file access can sign any role. The signatures show that the stages ran in order and the artifacts are unchanged, not that independent parties approved them.
 - A check is only as good as the owner's commands. `require_baseline_failure` refuses a fix that the checks could not have detected.
+- Scratch copies live in the system temp directory, outside the repository, and the proposer gets a scrubbed environment (no inherited API keys or tokens) but your real HOME, because OpenCode needs its configuration and login. A proposer or check that runs code as your user can still read the keys by absolute path; only an OS boundary (container, separate user) would stop that, and local mode does not provide one.
 - Proposers see the repository export. Treat model output and repository text as untrusted.
 
 ## Validation

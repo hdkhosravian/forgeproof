@@ -153,6 +153,25 @@ class LocalModeTest(unittest.TestCase):
         with self.assertRaises(LocalError):
             self.ws.trust()
 
+    def test_a_patch_whose_hunk_path_differs_from_its_header_is_held(self):
+        sneaky = GOOD.replace(b"+++ b/src/calc.py", b"+++ b/tests/test_calc.py")
+        self.assertTrue(self.run_patch(sneaky, "sneaky")["status"].startswith("HOLD_"))
+        self.assertIn("a - b", (self.repo / "tests/../src/calc.py").read_text())
+
+    def test_a_published_packet_missing_its_receipt_is_rejected(self):
+        packet = Path(self.run_patch(GOOD)["packet"])
+        (packet / "receipt.json").unlink()
+        with self.assertRaisesRegex(LocalError, "missing"):
+            verify_packet(self.ws, packet)
+        with self.assertRaises(LocalError):
+            apply_packet(self.ws, packet)
+
+    def test_state_lives_inside_the_git_dir_not_the_working_tree(self):
+        self.assertEqual(self.ws.root, (self.repo / ".git" / "forgeproof").resolve())
+        self.assertFalse((self.repo / ".forgeproof").exists())
+        tracked = subprocess.run(["git", "ls-files"], cwd=self.repo, capture_output=True, text=True).stdout
+        self.assertNotIn("forgeproof", tracked)
+
     def test_patch_paths_reads_renames_and_dev_null(self):
         patch = b"diff --git a/src/a b/src/b\nrename from src/a\nrename to src/b\n"
         self.assertEqual(patch_paths(patch), ["src/a", "src/b"])

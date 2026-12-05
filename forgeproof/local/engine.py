@@ -9,8 +9,8 @@ from typing import Any
 
 from forgeproof.core.canonical import canonical_json
 
-from .common import (LocalError, apply_patch, export, git, head, in_scope, is_clean, patch_paths, run_command, sha256,
-                     sign, tree_digest, verify)
+from .common import (LocalError, apply_patch, changed_paths, export, git, head, in_scope, is_clean, patch_paths,
+                     run_command, sha256, sign, snapshot, tree_digest, verify)
 from .workspace import Workspace
 
 PUBLISHED = "PUBLISHED"
@@ -38,7 +38,7 @@ def _append(journal, task: str, stage: str, body: dict, payloads: tuple[str, ...
 
 def _check_all(ws: Workspace, base: str, patch: bytes | None, commands: list[dict]) -> tuple[str, dict]:
     """Run every command in a fresh export of `base` (+ patch). Returns the tree digest and the results."""
-    with tempfile.TemporaryDirectory(dir=ws.root / "work") as raw:
+    with tempfile.TemporaryDirectory(prefix="forgeproof-") as raw:
         scratch = Path(raw)
         tree, home = scratch / "tree", scratch / "home"
         tree.mkdir()
@@ -51,19 +51,28 @@ def _check_all(ws: Workspace, base: str, patch: bytes | None, commands: list[dic
     return digest, {"passed": all(r["exit_code"] == 0 for r in results), "results": results}
 
 
-def _build(ws: Workspace, contract: dict, patch: bytes) -> dict:
-    touches = patch_paths(patch)
-    for path in touches:
+def _check_scope(contract: dict, paths: list[str]) -> None:
+    for path in paths:
         if not in_scope(path, contract["scope"]):
             raise LocalError(f"{path} is outside the allowed scope", "SCOPE", "HOLD_SCOPE")
         if in_scope(path, contract["protected"]):
             raise LocalError(f"{path} is protected", "PROTECTED", "HOLD_SCOPE")
-    with tempfile.TemporaryDirectory(dir=ws.root / "work") as raw:
+
+
+def _build(ws: Workspace, contract: dict, patch: bytes) -> dict:
+    named = patch_paths(patch)
+    _check_scope(contract, named)  # before anything is applied
+    with tempfile.TemporaryDirectory(prefix="forgeproof-") as raw:
         tree = Path(raw) / "tree"
         tree.mkdir()
         export(ws.repo, contract["base"], tree)
+        before = snapshot(tree)
         apply_patch(patch, tree)
+        after = snapshot(tree)
         digest = tree_digest(tree)
+    # Scope is also judged on what the patch actually changed, not only on what its headers say.
+    touches = sorted(set(named) | set(changed_paths(before, after)))
+    _check_scope(contract, touches)
     return {"task": contract["task"], "contract_digest": _digest(contract), "base": contract["base"],
             "patch_sha256": sha256(patch), "tree_digest": digest, "touches": touches}
 
@@ -83,7 +92,7 @@ def run_task(ws: Workspace, *, text: str, scope: list[str] | None, proposer, int
     else:
         scope = scope or config["scope"]
         if not scope:
-            raise LocalError("no scope: pass --scope or set one in .forgeproof/config.json", "SCOPE")
+            raise LocalError("no scope: pass --scope or set one in <git-dir>/forgeproof/config.json", "SCOPE")
         if not config["commands"]:
             raise LocalError("no verification commands: run `forgeproof init --command ...`", "NO_CHECKS")
         body = {"task": task, "base": head(ws.repo), "text": text, "scope": list(scope),
@@ -115,7 +124,7 @@ def run_task(ws: Workspace, *, text: str, scope: list[str] | None, proposer, int
     try:
         # 2. propose (no authority: the result is only bytes to be built and checked)
         if "propose" not in events:
-            with tempfile.TemporaryDirectory(dir=ws.root / "work") as raw:
+            with tempfile.TemporaryDirectory(prefix="forgeproof-") as raw:
                 copy = Path(raw) / "copy"
                 copy.mkdir()
                 export(ws.repo, contract["base"], copy)
@@ -193,6 +202,10 @@ def verify_packet(ws: Workspace, packet: Path, *, rerun: bool = False) -> dict:
     """Check a packet from its files alone: signatures, linkage, the patch and the rebuilt tree."""
     ws.require()
     keys = ws.trust()
+    return {k: v for k, v in _verify_packet(ws, packet, keys, rerun).items() if not k.startswith("_")}
+
+
+def _verify_packet(ws: Workspace, packet: Path, keys: dict, rerun: bool) -> dict:
     load = lambda name: json.loads((packet / name).read_text())  # noqa: E731
     try:
         contract, decision = load("contract.json"), load("decision.json")
@@ -203,8 +216,11 @@ def verify_packet(ws: Workspace, packet: Path, *, rerun: bool = False) -> dict:
         if decision["body"]["contract_digest"] != _digest(contract["body"]):
             raise LocalError("decision is bound to a different contract", "LINKAGE")
         out = {"ok": True, "status": decision["body"]["status"], "effect": None}
-        if not (packet / "receipt.json").exists():
+        needs_receipt = decision["body"]["status"] == PUBLISHED or decision["body"]["receipt_digest"] is not None
+        if not needs_receipt:
             return out
+        if not all((packet / n).is_file() for n in ("build.json", "receipt.json", "patch.diff")):
+            raise LocalError("packet is missing its build, receipt or patch", "PACKET")
         build, receipt = load("build.json"), load("receipt.json")
         verify(keys["builder"], "build", build["body"], build["signature"])
         verify(keys["verifier"], "receipt", receipt["body"], receipt["signature"])
@@ -220,6 +236,7 @@ def verify_packet(ws: Workspace, packet: Path, *, rerun: bool = False) -> dict:
         if rebuilt["tree_digest"] != build["body"]["tree_digest"]:
             raise LocalError("rebuilding the patch gives a different tree", "SUBJECT")
         out["effect"] = receipt["body"]["effect"]
+        out["_patch"], out["_base"] = patch, contract["body"]["base"]
         if decision["body"]["status"] == PUBLISHED and not receipt["body"]["after"]["passed"]:
             raise LocalError("published decision without passing receipt", "LINKAGE")
         if rerun:
@@ -232,15 +249,16 @@ def verify_packet(ws: Workspace, packet: Path, *, rerun: bool = False) -> dict:
 
 def apply_packet(ws: Workspace, packet: Path) -> dict:
     """Apply a verified, published patch to the working tree. Never commits. Refuses a stale or dirty tree."""
-    checked = verify_packet(ws, packet)
-    if checked["status"] != PUBLISHED:
+    ws.require()
+    checked = _verify_packet(ws, packet, ws.trust(), False)
+    if checked["status"] != PUBLISHED or checked["effect"] is None:
         raise LocalError(f"packet is {checked['status']}, not {PUBLISHED}", "NOT_PUBLISHED")
-    base = json.loads((packet / "contract.json").read_text())["body"]["base"]
+    patch, base = checked["_patch"], checked["_base"]  # the exact bytes that were verified
     if head(ws.repo) != base:
         raise LocalError("the repository moved since this task started; run it again", "STALE")
     if not is_clean(ws.repo):
         raise LocalError("working tree has uncommitted changes; commit or stash first", "DIRTY")
-    patch = (packet / "patch.diff").read_bytes()
+    files = patch_paths(patch)
     git("apply", "--check", "-", cwd=ws.repo, input=patch)
     git("apply", "-", cwd=ws.repo, input=patch)
-    return {"applied": True, "files": patch_paths(patch)}
+    return {"applied": True, "files": files}

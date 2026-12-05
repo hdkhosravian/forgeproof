@@ -1,4 +1,4 @@
-"""The .forgeproof directory of a repository: config, role keys, trust file, journal and objects."""
+"""The forgeproof state directory (inside .git) of a repository: config, role keys, trust file, journal and objects."""
 from __future__ import annotations
 
 import json
@@ -30,7 +30,8 @@ class Workspace:
     root: Path = field(init=False)
 
     def __post_init__(self):
-        self.root = self.repo / ".forgeproof"
+        # Inside the git directory: never part of the working tree, so it cannot be tracked or shipped with a clone.
+        self.root = Path(git("rev-parse", "--absolute-git-dir", cwd=self.repo).decode().strip()) / "forgeproof"
 
     # --- layout -------------------------------------------------------------------------------------------------
     @property
@@ -72,12 +73,6 @@ class Workspace:
         config.update(commands=[{"id": f"check-{i + 1}", "run": c, "timeout_s": 600} for i, c in enumerate(commands)],
                       scope=scope, protected=protected)
         self.config_path.write_text(json.dumps(config, indent=2) + "\n")
-        exclude = Path(git("rev-parse", "--git-path", "info/exclude", cwd=self.repo).decode().strip())
-        exclude = exclude if exclude.is_absolute() else self.repo / exclude
-        exclude.parent.mkdir(parents=True, exist_ok=True)
-        existing = exclude.read_text() if exclude.exists() else ""
-        if ".forgeproof/" not in existing.splitlines():
-            exclude.write_text(existing + (".forgeproof/\n" if existing.endswith("\n") or not existing else "\n.forgeproof/\n"))
 
     # --- accessors ----------------------------------------------------------------------------------------------
     def config(self) -> dict:

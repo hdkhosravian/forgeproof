@@ -80,7 +80,7 @@ def tree_digest(root: Path) -> str:
 
 
 _HEADER = re.compile(r"diff --git a/(\S+) b/(\S+)")
-_RESERVED = (".git", ".forgeproof")
+_RESERVED = (".git", ".forgeproof")  # a path may never start with these
 
 
 def _check_path(path: str) -> str:
@@ -98,11 +98,13 @@ def patch_paths(patch: bytes) -> list[str]:
     except UnicodeDecodeError as exc:
         raise LocalError("patch is not UTF-8 text", "PATCH", "HOLD_BUILD") from exc
     paths: set[str] = set()
+    headers: set[str] = set()
     for line in text.splitlines():
         if line.startswith("diff --git "):
             match = _HEADER.fullmatch(line)
             if not match:
                 raise LocalError("unsupported diff header (spaces or quoting in a path)", "PATCH", "HOLD_BUILD")
+            headers.update(match.groups())
             paths.update(match.groups())
         elif line.startswith(("GIT binary patch", "Binary files")):
             raise LocalError("binary changes are not accepted", "PATCH", "HOLD_BUILD")
@@ -116,7 +118,28 @@ def patch_paths(patch: bytes) -> list[str]:
                 paths.add(name[2:] if name[:2] in ("a/", "b/") else name)
     if not paths:
         raise LocalError("patch changes nothing", "PATCH", "HOLD_EMPTY")
+    if not headers or not paths <= headers:
+        raise LocalError("patch names a path that its diff --git header does not", "PATCH", "HOLD_BUILD")
     return sorted(_check_path(p) for p in paths)
+
+
+def snapshot(root: Path) -> dict[str, str]:
+    """Path -> content/mode/link digest for every file under root (ignores .git)."""
+    out: dict[str, str] = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d != ".git"]
+        for name in filenames:
+            path = Path(dirpath, name)
+            rel = path.relative_to(root).as_posix()
+            if path.is_symlink():
+                out[rel] = "l" + sha256(os.readlink(path).encode())
+            else:
+                out[rel] = ("x" if path.lstat().st_mode & 0o111 else "f") + sha256(path.read_bytes())
+    return out
+
+
+def changed_paths(before: dict[str, str], after: dict[str, str]) -> list[str]:
+    return sorted(p for p in before.keys() | after.keys() if before.get(p) != after.get(p))
 
 
 def in_scope(path: str, scope: list[str]) -> bool:

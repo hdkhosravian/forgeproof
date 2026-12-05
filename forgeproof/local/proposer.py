@@ -20,6 +20,14 @@ class StaticProposer:
         return self.patch
 
 
+_ENV_ALLOW = ("PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "TMPDIR", "SHELL", "CLAUDE_CONFIG_DIR", "OPENCODE_CLAUDE_PATH")
+
+
+def scrubbed_env() -> dict[str, str]:
+    """Only what OpenCode needs to find its config and login: no inherited API keys or tokens."""
+    return {k: v for k, v in os.environ.items() if k in _ENV_ALLOW or k.startswith(("XDG_", "OPENCODE_CONFIG"))}
+
+
 def _prompt(text: str, scope: list[str], protected: list[str]) -> str:
     return (
         "You are the proposer in a Forgeproof run. Work only in the current directory, a throwaway copy of a git "
@@ -51,7 +59,7 @@ class OpenCodeProposer:
         command = [self.binary, "run", "--agent", self.agent] + (["--model", self.model] if self.model else [])
         command.append(_prompt(text, scope, protected))
         try:
-            done = subprocess.run(command, cwd=str(workdir), env=dict(os.environ), capture_output=True,
+            done = subprocess.run(command, cwd=str(workdir), env=scrubbed_env(), capture_output=True,
                                   stdin=subprocess.DEVNULL, timeout=self.timeout_s)
         except subprocess.TimeoutExpired as exc:
             raise LocalError(f"proposer timed out after {self.timeout_s}s", "PROPOSER", "HOLD_PROPOSER") from exc

@@ -23,7 +23,7 @@ def _print(value) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="forgeproof", description=__doc__)
     sub = parser.add_subparsers(dest="op", required=True)
-    init = sub.add_parser("init", help="create .forgeproof (keys, config) in this git repository")
+    init = sub.add_parser("init", help="create forgeproof state (keys, config) inside this repository's .git directory")
     init.add_argument("--command", action="append", default=[], help="a verification command (repeatable)")
     init.add_argument("--scope", action="append", default=[], help="default allowed path/dir//glob (repeatable)")
     init.add_argument("--protect", action="append", default=[], help="paths a patch may never touch")
