@@ -54,6 +54,12 @@ class ReviewFixesTest(LabBase):
         with self.assertRaisesRegex(LocalError, "unbounded"):
             lab.propose_skill(self.ws, lambda p: reply(trigger_pattern=".*.*.*.*.*ZZZ"))
 
+    def test_bounded_repeat_chains_and_conditionals_are_rejected(self):
+        self.seed()
+        for pat in (".{0,999}.{0,999}.{0,999}ZZZ", r"(a)?(?(1)b|c)"):
+            with self.assertRaises(LocalError, msg=pat):
+                lab.propose_skill(self.ws, lambda p, pat=pat: reply(trigger_pattern=pat))
+
     def test_the_editor_that_proposed_a_skill_cannot_approve_it(self):
         self.seed()
         lab.propose_skill(self.ws, lambda p: reply(), editor_id="claude-agent/sonnet")

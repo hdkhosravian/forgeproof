@@ -213,16 +213,19 @@ def _trajectory_prompt(rows: list[dict], token_budget: int) -> str:
 
 
 def _one_unbounded_repeat(pattern: str) -> bool:
-    """True when the trigger has at most one unbounded repeat. The library check misses sequential repeats such as
-    `.*.*.*X`, which are polynomial on CPython's `re` (it has no match timeout)."""
+    """True when the trigger has at most one repeat that can match more than once (bounded or not) and no
+    conditional or back reference. The library check misses sequential repeats such as `.*.*.*X` and `.{0,999}`
+    chains, which are polynomial on CPython's `re` (no match timeout). Unknown opcodes are refused."""
     from re import _constants as C, _parser as P
     count = 0
+    repeats = (C.MAX_REPEAT, C.MIN_REPEAT, C.POSSESSIVE_REPEAT)
+    plain = {C.LITERAL, C.NOT_LITERAL, C.IN, C.ANY, C.AT, C.CATEGORY, C.RANGE, C.NEGATE}
 
     def walk(items) -> None:
         nonlocal count
         for op, av in items:
-            if op in (C.MAX_REPEAT, C.MIN_REPEAT, C.POSSESSIVE_REPEAT):
-                if av[1] == C.MAXREPEAT or av[1] > 1000:
+            if op in repeats:
+                if av[1] == C.MAXREPEAT or av[1] > 1:
                     count += 1
                 walk(av[2])
             elif op is C.BRANCH:
@@ -232,10 +235,12 @@ def _one_unbounded_repeat(pattern: str) -> bool:
                 walk(av[-1])
             elif op in (C.ASSERT, C.ASSERT_NOT):
                 walk(av[1])
+            elif op not in plain:
+                raise ValueError(f"unsupported regex construct {op}")
     try:
         walk(P.parse(pattern))
-    except Exception:  # an invalid regex is reported by the library validation
-        return True
+    except Exception:  # invalid or unsupported pattern: refuse
+        return False
     return count <= 1
 
 
@@ -292,6 +297,8 @@ def approve_skill(ws: Workspace, skill_id: str, reviewer: str) -> dict:
     entry = _read_json(pending)
     if entry is None:
         raise LocalError(f"no pending skill {skill_id}", "SKILL")
+    if not _one_unbounded_repeat(entry["skill"]["trigger_pattern"]):
+        raise LocalError("trigger_pattern is too repeat-heavy (ReDoS risk)", "SKILL")
     if str(entry.get("proposed_by") or "").strip().casefold() == reviewer.casefold():
         raise LocalError("reviewer must not be the editor that proposed the skill", "SELF_APPROVAL")
     try:
