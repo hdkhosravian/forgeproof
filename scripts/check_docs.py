@@ -6,7 +6,7 @@ import sys
 from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parents[1]
-SKIP = {".git", ".venv", "__pycache__"}
+SKIP = {".git", ".venv", ".local", "__pycache__"}
 errors: list[str] = []
 
 for file in ROOT.rglob("*.md"):
