@@ -43,6 +43,14 @@ docker run --rm -it --platform linux/amd64 -v "$PWD":/work forgeproof-linux sh -
 
 `--pipeline` makes a submit continue through build, verification and publication, and the submit reply then contains `pipeline.status` (`PUBLISHED_FIXTURE` on success). It needs `git` and takes a few seconds, hence `--timeout`. Without `--pipeline` a submit stops at the candidate. The fixture accepts only the synthetic repository, scope and fake route, with deterministic public test keys. See [the socket notes](fixture-socket.md) for the protocol and typed error codes and [the OpenCode fixture notes](fixture-opencode.md) for the plugin.
 
+## Try the OpenCode plugin interactively
+
+```sh
+scripts/try_plugin.sh /path/to/any/project
+```
+
+The script starts the fixture server (with `--pipeline`) and the pinned OpenCode 1.19.6 Linux binary inside the container, with a throwaway HOME and config. The project directory is mounted read-only and only shown to OpenCode: the fixture accepts a synthetic task, not your repository. Type any text in the composer and press Enter twice, then use `/packet` in the session to fetch and verify the packet. Quit with Ctrl+C. Your real OpenCode configuration is not touched. The plugin is qualified on 1.19.6 only, not on OpenCode v2.
+
 ## Operator tools
 
 `scripts/forgeproof_ops.py` has `keygen`, `install-trust-manifest`, `enroll-key`, `revoke-key`, `signoff`, `qualify-http` and `verify-packaging`. Custodian authentication is on by default: install the independently supplied trust manifest first, then every enroll and revoke needs a signed custodian request. Human gate sign-offs (`T040_ADR_REVIEW`, `T060_ASSISTED_PILOT`, `T102_A4_EXPERT`, `T106_RELEASE_MATRIX`) need the reviewer's own key, which this setup does not create.
