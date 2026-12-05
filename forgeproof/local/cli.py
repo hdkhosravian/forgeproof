@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import secrets
 import sys
 from pathlib import Path
 
@@ -20,6 +21,66 @@ def _print(value) -> None:
     print(json.dumps(value, indent=2, sort_keys=True))
 
 
+def _team(ws: Workspace, args) -> dict:
+    from .roles import OpenCodeRole
+    from .team import STRATEGIES, Candidate, Strategy, run_team
+    config = ws.config()
+    p = config["proposer"]
+    models = [m for m in args.models.split(",") if m]
+    families = list(STRATEGIES)
+    from .lab import record_trajectory, skills_prompt
+    guidance = skills_prompt(ws, args.task)
+    extra = f"\n\nLearned guidance (approved skills):\n{guidance}" if guidance else ""
+    cands = []
+    for i in range(max(1, args.candidates)):
+        model, family = models[i % len(models)], families[i % len(families)]
+        inner = OpenCodeProposer(p["agent"], model, p["timeout_s"])
+        cands.append(Candidate(f"c{i + 1}-{family}", family, Strategy(inner, family, extra), model))
+    mk = lambda role, model: OpenCodeRole(role, p["agent"], model, p["timeout_s"])  # noqa: E731
+    record = lambda row: record_trajectory(ws, row)  # noqa: E731
+    return run_team(
+        ws, text=args.task, scope=args.scope or None, candidates=cands, mode=args.mode, intent=args.intent,
+        diagnostics=None if args.no_diagnostics else mk("diagnostic_author", models[-1]),
+        reviewer=None if args.no_review else mk("reviewer", args.reviewer_model),
+        selector=mk("selector", args.reviewer_model),
+        challenger=(lambda extra_text: Strategy(OpenCodeProposer(p["agent"], models[-1], p["timeout_s"]), "minimal",
+                                                extra_text)) if args.mode == "extreme" else None,
+        waves=args.waves, record=record, commands=args.check or None,
+        challenger_model=models[-1] if args.mode == "extreme" else None)
+
+
+def _lab(ws: Workspace, args) -> dict:
+    from . import lab
+    config = ws.config()
+    p = config["proposer"]
+    if args.lab_op == "propose":
+        return lab.propose_skill(ws, lab.OpenCodeEditor(p["agent"], args.model), editor_id=args.model)
+    if args.lab_op == "approve":
+        return lab.approve_skill(ws, args.skill_id, args.reviewer)
+    if args.lab_op == "revoke":
+        lab.revoke_skill(ws, args.skill_id)
+        return {"revoked": args.skill_id}
+    if args.lab_op == "list":
+        pending = sorted(x.stem for x in (ws.root / "lab" / "skills" / "pending").glob("*.json"))
+        return {"trajectories": len(lab.read_trajectories(ws)), "pending": pending,
+                "approved": [s["skill_id"] for s in lab.approved_skills(ws)]}
+    tasks = json.loads(Path(args.tasks).read_text())
+    run_nonce = secrets.token_hex(6)  # a fresh run: never replay packets cached under an older skill library
+
+    def run_arm(task: dict, library_on: bool) -> dict:
+        guidance = lab.skills_prompt(ws, task["text"]) if library_on else ""
+        from .team import Strategy
+        extra = f"\n\nLearned guidance (approved skills):\n{guidance}" if guidance else ""
+        proposer = Strategy(OpenCodeProposer(p["agent"], args.model, p["timeout_s"]), "minimal", extra)
+        arm = "on" if library_on else "off"
+        result = run_task(ws, text=task["text"], scope=task.get("scope"), proposer=proposer, commands=task.get("commands"),
+                          intent=f"eval/{task['task_id']}/{arm}/{run_nonce}")
+        passed = result["status"] == "PUBLISHED"
+        return {"tests_passed": passed, "review_outcome": "ACCEPTED" if passed else "REJECTED",
+                "skill_used": library_on and bool(guidance), "cost": 1.0}
+    return lab.evaluate_library(ws, tasks, run_arm)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="forgeproof", description=__doc__)
     sub = parser.add_subparsers(dest="op", required=True)
@@ -33,6 +94,32 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--scope", action="append", default=[], help="override the allowed paths for this task")
     run.add_argument("--patch", help="use this patch file instead of a model proposer")
     run.add_argument("--intent", help="repeat the same intent to resume or replay")
+    team = sub.add_parser("team", help="several independent proposers, cross-testing, selection and review")
+    team.add_argument("--task", required=True)
+    team.add_argument("--scope", action="append", default=[])
+    team.add_argument("--mode", choices=("standard", "high", "extreme"), default="high")
+    team.add_argument("--candidates", type=int, default=3)
+    team.add_argument("--models", default="claude-agent/haiku,claude-agent/sonnet,claude-agent/opus",
+                      help="comma list; candidate i uses model i (cycled)")
+    team.add_argument("--reviewer-model", default="claude-agent/fable", help="must differ from every candidate model")
+    team.add_argument("--waves", type=int, default=2, help="extreme mode challenge waves")
+    team.add_argument("--check", action="append", default=[], help="override the configured checks for this task")
+    team.add_argument("--no-diagnostics", action="store_true")
+    team.add_argument("--no-review", action="store_true")
+    team.add_argument("--intent")
+    lab = sub.add_parser("lab", help="Harness2-style learning: trajectories, skills, library on/off evaluation")
+    ls = lab.add_subparsers(dest="lab_op", required=True)
+    lp = ls.add_parser("propose", help="the editor agent proposes a skill from recorded trajectories")
+    lp.add_argument("--model", default="claude-agent/sonnet")
+    la = ls.add_parser("approve", help="approve a pending skill (the reviewer must not be a proposer)")
+    la.add_argument("skill_id")
+    la.add_argument("--reviewer", required=True)
+    lr = ls.add_parser("revoke")
+    lr.add_argument("skill_id")
+    ls.add_parser("list", help="trajectories count, pending and approved skills")
+    le = ls.add_parser("eval", help="run every task with the library off and on, then compare")
+    le.add_argument("--tasks", required=True, help="JSON list of {task_id, family_id, text, scope, commands}")
+    le.add_argument("--model", default="claude-agent/haiku")
     status = sub.add_parser("status", help="list tasks and decisions")
     verify = sub.add_parser("verify", help="verify a packet directory")
     verify.add_argument("packet")
@@ -55,6 +142,10 @@ def main(argv: list[str] | None = None) -> int:
             result = run_task(ws, text=args.task, scope=args.scope or None, proposer=proposer, intent=args.intent)
             _print(result)
             return 0 if result["status"] == "PUBLISHED" else 3
+        elif args.op == "team":
+            _print(_team(ws, args))
+        elif args.op == "lab":
+            _print(_lab(ws, args))
         elif args.op == "status":
             ws.require()
             rows = []

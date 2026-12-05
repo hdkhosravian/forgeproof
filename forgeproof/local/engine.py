@@ -77,7 +77,8 @@ def _build(ws: Workspace, contract: dict, patch: bytes) -> dict:
             "patch_sha256": sha256(patch), "tree_digest": digest, "touches": touches}
 
 
-def run_task(ws: Workspace, *, text: str, scope: list[str] | None, proposer, intent: str | None = None) -> dict:
+def run_task(ws: Workspace, *, text: str, scope: list[str] | None, proposer, intent: str | None = None,
+             commands: list[str] | None = None) -> dict:
     ws.require()
     config, journal, store = ws.config(), ws.journal(), ws.store()
     intent = intent or secrets.token_hex(8)
@@ -87,16 +88,22 @@ def run_task(ws: Workspace, *, text: str, scope: list[str] | None, proposer, int
     # 1. submit: the owner signs the contract (what to do, where, how it is checked).
     if "submit" in events:
         signed = events["submit"].body["contract"]
-        if signed["body"]["text"] != text:
-            raise LocalError("this intent already exists with a different request", "CONFLICT")
+        old = signed["body"]
+        if old["text"] != text or (commands and [c["run"] for c in old["commands"]] != list(commands)):
+            raise LocalError("this intent already exists with a different request or checks", "CONFLICT")
     else:
         scope = scope or config["scope"]
         if not scope:
             raise LocalError("no scope: pass --scope or set one in <git-dir>/forgeproof/config.json", "SCOPE")
-        if not config["commands"]:
+        if commands:
+            checks = [{"id": f"check-{i + 1}", "run": c, "timeout_s": 600} for i, c in enumerate(commands)]
+        else:
+            checks = config["commands"]
+        if not checks:
             raise LocalError("no verification commands: run `forgeproof init --command ...`", "NO_CHECKS")
         body = {"task": task, "base": head(ws.repo), "text": text, "scope": list(scope),
-                "protected": list(config["protected"]), "commands": config["commands"],
+                "protected": list(config["protected"]), "commands": checks,
+                "checks_source": "override" if commands else "configured",
                 "require_baseline_failure": bool(config["require_baseline_failure"])}
         signed = _signed(ws, "owner", "contract", body)
         _append(journal, task, "submit", {"contract": signed})
@@ -188,7 +195,9 @@ def _write_packet(ws: Workspace, store, task: str, events: dict) -> Path:
     contract = events["submit"].body["contract"]["body"]
     lines = [f"# Forgeproof packet {task}", "", f"- Status: {d['status']}", f"- Reason: {d['reason']}",
              f"- Request: {contract['text']}", f"- Base commit: {contract['base']}",
-             f"- Scope: {', '.join(contract['scope'])}"]
+             f"- Scope: {', '.join(contract['scope'])}",
+             f"- Checks ({contract.get('checks_source', 'configured')}): "
+             + "; ".join(c["run"] for c in contract["commands"])]
     if "verify" in events:
         r = events["verify"].body["receipt"]["body"]
         lines += [f"- Effect: {r['effect']}", f"- Built tree: {r['tree_digest']}"]

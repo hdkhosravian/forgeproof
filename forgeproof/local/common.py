@@ -169,6 +169,8 @@ def run_command(command: str, cwd: Path, timeout_s: int, home: Path) -> dict:
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         resource.setrlimit(resource.RLIMIT_FSIZE, (256 << 20, 256 << 20))
 
+    import time
+    started = time.monotonic()
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(home), "LANG": "C.UTF-8",
            "PYTHONDONTWRITEBYTECODE": "1", "CI": "1"}
     process = subprocess.Popen(["/bin/sh", "-c", command], cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
@@ -181,6 +183,7 @@ def run_command(command: str, cwd: Path, timeout_s: int, home: Path) -> dict:
         output, _ = process.communicate()
         timed_out = True
     return {"exit_code": -9 if timed_out else process.returncode, "timed_out": timed_out,
+            "duration_ms": int((time.monotonic() - started) * 1000),
             "output_sha256": sha256(output), "output_tail": output[-2000:].decode("utf-8", "replace")}
 
 

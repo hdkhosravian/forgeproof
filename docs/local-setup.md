@@ -51,6 +51,29 @@ scripts/try_plugin.sh /path/to/any/project
 
 The script starts the fixture server (with `--pipeline`) and the pinned OpenCode 1.19.6 Linux binary inside the container, with a throwaway HOME and config. The project directory is mounted read-only and only shown to OpenCode: the fixture accepts a synthetic task, not your repository. Type any text in the composer and press Enter twice, then use `/packet` in the session to fetch and verify the packet. Quit with Ctrl+C. Your real OpenCode configuration is not touched. The plugin is qualified on 1.19.6 only, not on OpenCode v2.
 
+## Use it on a real repository
+
+```sh
+cd /path/to/your/repo
+forgeproof init --command "python3 -m unittest" --scope "src/" --protect "tests/"
+forgeproof run  --task "what to fix"                 # one proposer
+forgeproof team --task "what to fix" --mode high     # three independent candidates, cross-tested, reviewed
+forgeproof team --task "..." --mode extreme --waves 2
+forgeproof status; forgeproof verify <packet>; forgeproof apply <packet>
+forgeproof lab list | propose | approve <id> --reviewer <you> | eval --tasks tasks.json
+```
+
+State lives under `.git/forgeproof`. Proposers, the diagnostic author, the selector and the reviewer all run through `opencode run`, so the model route is whatever OpenCode has (here `claude-agent/*`). `team` uses `--models` for the candidates and `--reviewer-model`, which must differ from every candidate model. Use `--check "<command>"` to replace the configured checks for one task. See [ADR 0015](adr/0015-local-real-use-mode.md) and [ADR 0016](adr/0016-local-teams-and-learning.md) for what this does and does not prove.
+
+Live evidence (2026-12-05, small Python repository, Claude Agent through OpenCode; not a statistical result):
+
+- `run`: a one-function bug was fixed, verified, applied. Effect `FIXED`.
+- `team --mode high`, three candidates (haiku, sonnet, opus) on a two-bug task: all three verified (`FIXED`); the diagnostic author wrote 3 to 4 scripts; the reviewer (another model) answered `ACCEPT`; the smallest patch won. In a second run the diagnostics split the candidates (one script failed two of them), which changed the ranking inputs.
+- `team --mode extreme --waves 2`: the challenger repeated the incumbent in wave 1 (no credit) and offered a different patch in wave 2 without a measured gain. The result was `QUALITY_SHORTFALL` (one axis covered, one missing), as the rules require.
+- `lab propose` produced a valid skill from three recorded trajectories; it was approved by the owner; a self-approval attempt was refused.
+- `lab eval`, four tasks in three families, library off versus on: every task passed in both arms, so no promotion (`insufficient_gain`). The tasks were too easy to show a gain. This is an honest negative, not a demonstration that the library helps.
+- Not exercised live: the selector tie-break (ties were broken by patch size or by the diagnostics).
+
 ## Operator tools
 
 `scripts/forgeproof_ops.py` has `keygen`, `install-trust-manifest`, `enroll-key`, `revoke-key`, `signoff`, `qualify-http` and `verify-packaging`. Custodian authentication is on by default: install the independently supplied trust manifest first, then every enroll and revoke needs a signed custodian request. Human gate sign-offs (`T040_ADR_REVIEW`, `T060_ASSISTED_PILOT`, `T102_A4_EXPERT`, `T106_RELEASE_MATRIX`) need the reviewer's own key, which this setup does not create.
