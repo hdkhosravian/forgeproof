@@ -34,14 +34,14 @@ Inside the container (or any Linux host with the project installed), using an ow
 ```sh
 docker run --rm -it --platform linux/amd64 -v "$PWD":/work forgeproof-linux sh -c '
   D=$(mktemp -d); chmod 700 $D
-  python -m forgeproof.transport.fixture_server --socket $D/controller.sock --db $D/state.db --fake-attempt --fixture-store $D/store &
+  python -m forgeproof.transport.fixture_server --socket $D/controller.sock --db $D/state.db --fake-attempt --fixture-store $D/store --pipeline &
   sleep 2
-  python -m forgeproof.transport.cli --socket $D/controller.sock submit --intent intent-1 \
+  python -m forgeproof.transport.cli --socket $D/controller.sock --timeout 120 submit --intent intent-1 \
     --request-json "{\"repository\":\"fixture\",\"text\":\"repair\",\"scope\":[\"next_integer.py\"],\"criteria\":[\"successor\"],\"route\":\"fake\"}"
   python -m forgeproof.transport.cli --socket $D/controller.sock status --task <result.task from the submit output>'
 ```
 
-The fixture accepts only the synthetic repository, scope and fake route, with deterministic public test keys. See [the socket notes](fixture-socket.md) for the protocol and typed error codes and [the OpenCode fixture notes](fixture-opencode.md) for the plugin.
+`--pipeline` makes a submit continue through build, verification and publication, and the submit reply then contains `pipeline.status` (`PUBLISHED_FIXTURE` on success). It needs `git` and takes a few seconds, hence `--timeout`. Without `--pipeline` a submit stops at the candidate. The fixture accepts only the synthetic repository, scope and fake route, with deterministic public test keys. See [the socket notes](fixture-socket.md) for the protocol and typed error codes and [the OpenCode fixture notes](fixture-opencode.md) for the plugin.
 
 ## Operator tools
 

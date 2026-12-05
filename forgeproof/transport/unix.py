@@ -221,7 +221,7 @@ class FixtureSocketServer:
             pass
 
 
-def fixture_call(path, request, *, server_uid=None):
+def fixture_call(path, request, *, server_uid=None, timeout=3):
     """Authenticate the configured local server before sending fixture input."""
     uid = os.geteuid() if server_uid is None else server_uid
     path = Path(path).absolute()
@@ -230,7 +230,7 @@ def fixture_call(path, request, *, server_uid=None):
     if not stat.S_ISSOCK(info.st_mode) or info.st_uid != uid or stat.S_IMODE(info.st_mode) & 0o077:
         raise PermissionError('untrusted fixture socket')
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-        connection.settimeout(3)
+        connection.settimeout(timeout)
         connection.connect(str(path))
         if _peer_uid(connection) != uid:
             raise PermissionError('untrusted fixture server')

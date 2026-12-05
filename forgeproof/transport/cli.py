@@ -17,6 +17,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--socket', required=True)
     parser.add_argument('--version', type=int, default=1)
+    parser.add_argument('--timeout', type=float, default=3, help='seconds to wait for a reply; raise it for submit with --pipeline')
     operations = parser.add_subparsers(dest='op', required=True)
     submit = operations.add_parser('submit')
     submit.add_argument('--intent', required=True)
@@ -76,7 +77,7 @@ def main():
         return _fail('invalid fixture request', INVALID)
     operation = args.action if args.op == 'action' else args.op
     try:
-        response = fixture_call(args.socket, {'version': args.version, 'op': operation, 'params': params})
+        response = fixture_call(args.socket, {'version': args.version, 'op': operation, 'params': params}, timeout=args.timeout)
     except (OSError, ValueError, PermissionError):
         return _fail('fixture controller unavailable', UNAVAILABLE)
     if args.op == 'fetch' and response.get('ok') is True:

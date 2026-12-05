@@ -5,7 +5,7 @@ import { AgentConversationEngine } from "./lib/agent-engine.mjs";
 
 const WEIRD_PORT = Number(process.env.WEIRD_PORT) || 47319;
 const PREVIEW_PORT = Number(process.env.PORT) || 3000;
-const HOST = "0.0.0.0";
+const HOST = process.env.HOST || "127.0.0.1";
 const ROOT = process.cwd();
 const PUBLIC_DIR = path.join(ROOT, "public");
 
