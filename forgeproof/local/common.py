@@ -1,0 +1,176 @@
+"""Git, patch, scope, hashing and signing helpers for local mode. No fixture assumptions."""
+from __future__ import annotations
+
+import fnmatch
+import hashlib
+import io
+import os
+import re
+import signal
+import subprocess
+import tarfile
+from pathlib import Path
+
+from forgeproof.authority.crypto import ed25519_sign, ed25519_verify
+from forgeproof.core.canonical import canonical_json
+
+MAX_OUTPUT = 1_000_000
+
+
+class LocalError(Exception):
+    """A typed, user-facing failure. `code` is stable; `hold` names the decision status when it ends a task."""
+
+    def __init__(self, message: str, code: str = "ERROR", hold: str | None = None):
+        super().__init__(message)
+        self.code, self.hold = code, hold
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def git_env() -> dict[str, str]:
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_CONFIG_GLOBAL": os.devnull, "LC_ALL": "C"}
+    return env
+
+
+def git(*args: str, cwd: str | Path, input: bytes | None = None) -> bytes:
+    done = subprocess.run(["git", *args], cwd=str(cwd), input=input, capture_output=True, env=git_env())
+    if done.returncode != 0:
+        raise LocalError(f"git {args[0]} failed: {done.stderr.decode('utf-8', 'replace').strip()[:300]}", "GIT")
+    return done.stdout
+
+
+def repo_root(path: str | Path) -> Path:
+    return Path(git("rev-parse", "--show-toplevel", cwd=path).decode().strip()).resolve()
+
+
+def head(repo: Path) -> str:
+    return git("rev-parse", "--verify", "HEAD^{commit}", cwd=repo).decode().strip()
+
+
+def is_clean(repo: Path) -> bool:
+    return git("status", "--porcelain", "--untracked-files=no", cwd=repo) == b""
+
+
+def export(repo: Path, commit: str, dest: Path) -> None:
+    """Materialize the tracked files of `commit` into the empty directory `dest`."""
+    raw = git("archive", "--format=tar", commit, cwd=repo)
+    with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
+        archive.extractall(dest, filter="data")
+
+
+def tree_digest(root: Path) -> str:
+    """Deterministic digest of file paths, executable bit and content (symlinks by target). Ignores .git."""
+    h = hashlib.sha256()
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d != ".git")
+        for name in sorted(filenames):
+            path = Path(dirpath, name)
+            rel = path.relative_to(root).as_posix()
+            info = path.lstat()
+            if path.is_symlink():
+                entry = f"l {rel} {sha256(os.readlink(path).encode())}\n"
+            else:
+                kind = "x" if info.st_mode & 0o111 else "f"
+                entry = f"{kind} {rel} {sha256(path.read_bytes())}\n"
+            h.update(entry.encode())
+    return h.hexdigest()
+
+
+_HEADER = re.compile(r"diff --git a/(\S+) b/(\S+)")
+_RESERVED = (".git", ".forgeproof")
+
+
+def _check_path(path: str) -> str:
+    parts = path.split("/")
+    if (not path or path.startswith("/") or ".." in parts or "" in parts or parts[0] in _RESERVED
+            or "\\" in path or "\x00" in path):
+        raise LocalError(f"unsafe path in patch: {path!r}", "PATCH", "HOLD_SCOPE")
+    return path
+
+
+def patch_paths(patch: bytes) -> list[str]:
+    """Every path a unified diff names. Rejects binary, mode, symlink and unparsable headers."""
+    try:
+        text = patch.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise LocalError("patch is not UTF-8 text", "PATCH", "HOLD_BUILD") from exc
+    paths: set[str] = set()
+    for line in text.splitlines():
+        if line.startswith("diff --git "):
+            match = _HEADER.fullmatch(line)
+            if not match:
+                raise LocalError("unsupported diff header (spaces or quoting in a path)", "PATCH", "HOLD_BUILD")
+            paths.update(match.groups())
+        elif line.startswith(("GIT binary patch", "Binary files")):
+            raise LocalError("binary changes are not accepted", "PATCH", "HOLD_BUILD")
+        elif line.startswith(("old mode", "new mode", "new file mode 120000", "deleted file mode 120000")):
+            raise LocalError("mode and symlink changes are not accepted", "PATCH", "HOLD_BUILD")
+        elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
+            paths.add(line.split(" ", 2)[2])
+        elif line.startswith(("--- ", "+++ ")):
+            name = line[4:].split("\t")[0]
+            if name != "/dev/null":
+                paths.add(name[2:] if name[:2] in ("a/", "b/") else name)
+    if not paths:
+        raise LocalError("patch changes nothing", "PATCH", "HOLD_EMPTY")
+    return sorted(_check_path(p) for p in paths)
+
+
+def in_scope(path: str, scope: list[str]) -> bool:
+    return any(path == s or (s.endswith("/") and path.startswith(s)) or fnmatch.fnmatchcase(path, s) for s in scope)
+
+
+def apply_patch(patch: bytes, workdir: Path) -> None:
+    """Apply in a directory that is not inside any git repository: inside one, git silently skips paths."""
+    env = git_env()
+    env["GIT_CEILING_DIRECTORIES"] = str(workdir.parent)
+    before = tree_digest(workdir)
+    done = subprocess.run(["git", "apply", "--whitespace=nowarn", "-"], cwd=str(workdir), input=patch,
+                          capture_output=True, env=env)
+    if done.returncode != 0:
+        raise LocalError(f"patch does not apply: {done.stderr.decode('utf-8', 'replace').strip()[:300]}",
+                         "PATCH", "HOLD_BUILD")
+    if tree_digest(workdir) == before:
+        raise LocalError("patch applied but changed nothing", "PATCH", "HOLD_BUILD")
+
+
+def run_command(command: str, cwd: Path, timeout_s: int, home: Path) -> dict:
+    """Run one owner command in `cwd` with a scrubbed environment, a time limit and capped output."""
+    import resource
+
+    def limits():
+        os.setsid()
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        resource.setrlimit(resource.RLIMIT_FSIZE, (256 << 20, 256 << 20))
+
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(home), "LANG": "C.UTF-8",
+           "PYTHONDONTWRITEBYTECODE": "1", "CI": "1"}
+    process = subprocess.Popen(["/bin/sh", "-c", command], cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, preexec_fn=limits)
+    try:
+        output, _ = process.communicate(timeout=timeout_s)
+        timed_out = False
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        output, _ = process.communicate()
+        timed_out = True
+    return {"exit_code": -9 if timed_out else process.returncode, "timed_out": timed_out,
+            "output_sha256": sha256(output), "output_tail": output[-2000:].decode("utf-8", "replace")}
+
+
+def signing_input(purpose: str, body: dict) -> bytes:
+    return b"forgeproof.local.v1\0" + purpose.encode("ascii") + b"\0" + canonical_json(body)
+
+
+def sign(private: bytes, purpose: str, body: dict) -> str:
+    return ed25519_sign(private, signing_input(purpose, body)).hex()
+
+
+def verify(public: bytes, purpose: str, body: dict, signature_hex: str) -> None:
+    try:
+        ed25519_verify(public, bytes.fromhex(signature_hex), signing_input(purpose, body))
+    except ValueError as exc:
+        raise LocalError(f"invalid {purpose} signature", "SIGNATURE") from exc

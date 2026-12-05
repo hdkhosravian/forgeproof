@@ -1,0 +1,162 @@
+"""Local real-use mode on real temporary git repositories with real subprocess checks (ADR 0015)."""
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from forgeproof.local import engine
+from forgeproof.local.common import LocalError, patch_paths
+from forgeproof.local.engine import apply_packet, run_task, verify_packet
+from forgeproof.local.proposer import StaticProposer
+from forgeproof.local.workspace import Workspace
+
+GOOD = b"""diff --git a/src/calc.py b/src/calc.py
+--- a/src/calc.py
++++ b/src/calc.py
+@@ -1,2 +1,2 @@
+ def add(a, b):
+-    return a - b
++    return a + b
+"""
+TEST_EDIT = b"""diff --git a/tests/test_calc.py b/tests/test_calc.py
+--- a/tests/test_calc.py
++++ b/tests/test_calc.py
+@@ -6 +6 @@
+-        self.assertEqual(add(2, 3), 5)
++        self.assertEqual(add(2, 3), -1)
+"""
+STILL_WRONG = GOOD.replace(b"a + b", b"a * b")
+TEST = ('import sys, unittest\nsys.path.insert(0, "src")\nfrom calc import add\nclass T(unittest.TestCase):\n'
+        '    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\nunittest.main()\n')
+
+
+def sh(*args, cwd):
+    subprocess.run(args, cwd=cwd, check=True, capture_output=True)
+
+
+class LocalModeTest(unittest.TestCase):
+    def setUp(self):
+        import os
+        self.tmp = tempfile.TemporaryDirectory(dir=os.path.realpath(tempfile.gettempdir()))
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name)
+        sh("git", "init", "-q", "-b", "main", cwd=self.repo)
+        sh("git", "config", "user.email", "t@t", cwd=self.repo)
+        sh("git", "config", "user.name", "t", cwd=self.repo)
+        (self.repo / "src").mkdir()
+        (self.repo / "tests").mkdir()
+        (self.repo / "src/calc.py").write_text("def add(a, b):\n    return a - b\n")
+        (self.repo / "tests/test_calc.py").write_text(TEST)
+        sh("git", "add", "-A", cwd=self.repo)
+        sh("git", "commit", "-qm", "init", cwd=self.repo)
+        self.ws = Workspace(self.repo)
+        self.ws.init(commands=["python3 tests/test_calc.py"], scope=["src/"], protected=["tests/"])
+
+    def run_patch(self, patch, intent="i1", text="fix add"):
+        return run_task(self.ws, text=text, scope=None, proposer=StaticProposer(patch), intent=intent)
+
+    def test_good_patch_is_published_verified_and_applied(self):
+        result = self.run_patch(GOOD)
+        self.assertEqual((result["status"], result["effect"]), ("PUBLISHED", "FIXED"))
+        packet = Path(result["packet"])
+        self.assertEqual(verify_packet(self.ws, packet, rerun=True)["rerun_passed"], True)
+        self.assertEqual(apply_packet(self.ws, packet)["files"], ["src/calc.py"])
+        self.assertIn("a + b", (self.repo / "src/calc.py").read_text())
+
+    def test_out_of_scope_and_protected_paths_hold(self):
+        self.assertEqual(self.run_patch(TEST_EDIT, "i2")["status"], "HOLD_SCOPE")
+        other = GOOD.replace(b"src/calc.py", b"README.md")
+        self.assertEqual(self.run_patch(other, "i3")["status"], "HOLD_SCOPE")
+
+    def test_failing_patch_holds_on_the_owners_checks(self):
+        result = self.run_patch(STILL_WRONG)
+        self.assertEqual((result["status"], result["effect"]), ("HOLD_VERIFY", "FAILED"))
+        with self.assertRaises(LocalError):
+            apply_packet(self.ws, Path(result["packet"]))
+
+    def test_unsafe_patches_never_reach_the_tree(self):
+        for name, patch in {"traversal": GOOD.replace(b"src/calc.py", b"src/../../x"),
+                            "git dir": GOOD.replace(b"src/calc.py", b".git/hooks/x"),
+                            "binary": b"diff --git a/src/a b/src/a\nGIT binary patch\nliteral 0\n",
+                            "mode": GOOD.replace(b"--- a", b"old mode 100644\nnew mode 100755\n--- a", 1),
+                            "empty": b"\n"}.items():
+            with self.subTest(name):
+                self.assertTrue(self.run_patch(patch, f"u-{name}")["status"].startswith("HOLD_"))
+        self.assertIn("a - b", (self.repo / "src/calc.py").read_text())
+
+    def test_a_patch_that_changes_nothing_is_held(self):
+        noop = b"diff --git a/src/calc.py b/src/calc.py\n--- a/src/calc.py\n+++ b/src/calc.py\n@@ -1,2 +1,2 @@\n def add(a, b):\n-    return a - b\n+    return a - b\n"
+        self.assertTrue(self.run_patch(noop, "noop")["status"].startswith("HOLD_"))
+
+    def test_tampered_packets_fail_verification(self):
+        packet = Path(self.run_patch(GOOD)["packet"])
+        verify_packet(self.ws, packet)
+        original = (packet / "patch.diff").read_bytes()
+        (packet / "patch.diff").write_bytes(original.replace(b"a + b", b"a + b + 1"))
+        with self.assertRaises(LocalError):
+            verify_packet(self.ws, packet)
+        (packet / "patch.diff").write_bytes(original)
+        receipt = json.loads((packet / "receipt.json").read_text())
+        receipt["body"]["effect"] = "FAILED"
+        (packet / "receipt.json").write_text(json.dumps(receipt))
+        with self.assertRaisesRegex(LocalError, "signature"):
+            verify_packet(self.ws, packet)
+
+    def test_same_intent_replays_and_a_different_request_conflicts(self):
+        first = self.run_patch(GOOD, "same")
+        self.assertEqual(self.run_patch(STILL_WRONG, "same")["status"], first["status"])
+        with self.assertRaises(LocalError):
+            self.run_patch(GOOD, "same", text="something else")
+
+    def test_crash_between_stages_resumes_without_a_second_proposal(self):
+        calls = []
+
+        class Counting(StaticProposer):
+            def propose(self, **kw):
+                calls.append(1)
+                return super().propose(**kw)
+
+        with mock.patch.object(engine, "_build", side_effect=RuntimeError("crash")):
+            with self.assertRaises(RuntimeError):
+                run_task(self.ws, text="fix add", scope=None, proposer=Counting(GOOD), intent="crash")
+        result = run_task(self.ws, text="fix add", scope=None, proposer=Counting(GOOD), intent="crash")
+        self.assertEqual((result["status"], len(calls)), ("PUBLISHED", 1))
+
+    def test_apply_refuses_a_moved_repository_and_a_dirty_tree(self):
+        packet = Path(self.run_patch(GOOD)["packet"])
+        (self.repo / "src/calc.py").write_text("def add(a, b):\n    return a - b\n# dirty\n")
+        with self.assertRaisesRegex(LocalError, "uncommitted"):
+            apply_packet(self.ws, packet)
+        sh("git", "commit", "-qam", "move", cwd=self.repo)
+        with self.assertRaisesRegex(LocalError, "moved"):
+            apply_packet(self.ws, packet)
+
+    def test_baseline_that_already_passes_can_be_refused(self):
+        config = json.loads(self.ws.config_path.read_text())
+        config["require_baseline_failure"] = True
+        config["commands"] = [{"id": "always", "run": "true", "timeout_s": 10}]
+        self.ws.config_path.write_text(json.dumps(config))
+        self.assertEqual(self.run_patch(GOOD)["status"], "HOLD_NO_SIGNAL")
+
+    def test_a_check_that_hangs_is_killed_and_fails(self):
+        config = json.loads(self.ws.config_path.read_text())
+        config["commands"] = [{"id": "hang", "run": "sleep 30", "timeout_s": 1}]
+        self.ws.config_path.write_text(json.dumps(config))
+        self.assertEqual(self.run_patch(GOOD)["status"], "HOLD_VERIFY")
+
+    def test_role_keys_must_be_distinct(self):
+        trust = json.loads(self.ws.trust_path.read_text())
+        trust["keys"]["verifier"] = trust["keys"]["builder"]
+        self.ws.trust_path.write_text(json.dumps(trust))
+        with self.assertRaises(LocalError):
+            self.ws.trust()
+
+    def test_patch_paths_reads_renames_and_dev_null(self):
+        patch = b"diff --git a/src/a b/src/b\nrename from src/a\nrename to src/b\n"
+        self.assertEqual(patch_paths(patch), ["src/a", "src/b"])
+
+
+if __name__ == "__main__":
+    unittest.main()
