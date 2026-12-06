@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+import tempfile
 from pathlib import Path
 
 from ..local.common import LocalError, canonical_json, sign, verify
@@ -21,7 +22,8 @@ PURPOSE = "h2_release"
 
 
 def _is_code(rel: str) -> bool:
-    return rel.startswith(("scripts/", "plugin/"))
+    """Anything that is not Markdown can run (scripts, plugins, skill helper files), so it needs code approval."""
+    return not rel.endswith(".md")
 
 
 def _digest(files: dict[str, str]) -> dict[str, str]:
@@ -58,10 +60,14 @@ def current(ws: Workspace) -> Path | None:
         verify(ws.trust()["owner"], PURPOSE, body, entry["signature"])
     except Exception as exc:  # noqa: BLE001
         raise LocalError("approved harness signature does not verify", "H2_RELEASE") from exc
-    files = _tree.read_tree(OPENCODE_SURFACE, folder / "tree")
-    if _digest(files) != body["files"]:
+    rejected: list[str] = []
+    files = _tree.read_tree(OPENCODE_SURFACE, folder / "tree", rejected=rejected)
+    if rejected or _digest(files) != body["files"]:
         raise LocalError("approved harness files changed since approval", "H2_RELEASE")
-    return folder / "tree"
+    # Render from a fresh copy of exactly the verified files, never from the folder on disk.
+    fresh = Path(tempfile.mkdtemp(prefix="fp-h2-release-")) / "tree"
+    _tree.write_tree(OPENCODE_SURFACE, files, fresh, stubs=False)
+    return fresh
 
 
 def approve(ws: Workspace, source: Path, reviewer: str, *, allow_code: bool = False) -> dict:
@@ -73,6 +79,8 @@ def approve(ws: Workspace, source: Path, reviewer: str, *, allow_code: bool = Fa
     digests = _digest(files)
     old = current(ws)
     before = _digest(_tree.read_tree(OPENCODE_SURFACE, old)) if old else {}
+    if old:
+        shutil.rmtree(old.parent, ignore_errors=True)
     code = sorted(rel for rel in digests if _is_code(rel) and before.get(rel) != digests[rel])
     if code and not allow_code:
         raise LocalError("new or changed scripts/plugins need code approval (--allow-code): " + ", ".join(code),

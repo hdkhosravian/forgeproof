@@ -169,7 +169,15 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(caught.exception.code, "H2_CODE_APPROVAL")
         self.assertEqual(release.approve(self.ws, self.tree, "owner", allow_code=True)["code_approved"], ["scripts/check.py"])
         release.approve(self.ws, self.tree, "owner")  # unchanged code needs no new code approval
-        (release.current(self.ws) / "guardrails.md").write_text("anything goes\n")
+        stored = self.ws.root / "h2" / "release" / "tree"
+        (release.current(self.ws) / "guardrails.md").write_text("anything goes\n")  # a rendered copy: harmless
+        self.assertNotIn("anything goes", (release.current(self.ws) / "guardrails.md").read_text())
+        (stored / "plugin" / "extra.js").parent.mkdir(exist_ok=True)
+        (stored / "plugin" / "extra.js").write_text("evil()\n")  # off the surface: still refused
+        with self.assertRaises(LocalError):
+            release.current(self.ws)
+        (stored / "plugin" / "extra.js").unlink()
+        (stored / "guardrails.md").write_text("anything goes\n")
         with self.assertRaises(LocalError):
             release.current(self.ws)
 

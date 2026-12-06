@@ -167,6 +167,7 @@ class ForgeproofAdapter:
         for step in (("init", "-q"), ("add", "-A"),
                      ("-c", "user.name=forgeproof", "-c", "user.email=forgeproof@local", "commit", "-qm", "base")):
             git(*step, cwd=ws)
+        base = git("rev-parse", "HEAD", cwd=ws).decode().strip()  # the agent can run git, so never trust HEAD later
         rendered = render_harness(harness_dir or self.base_harness(), ws)
         self.execution_count += 1
         started = time.time()
@@ -176,19 +177,23 @@ class ForgeproofAdapter:
         except Exception as exc:  # a dead rollout is recorded, never raised (upstream contract)
             error = f"{type(exc).__name__}: {exc}"
         unrender_harness(ws, rendered)
+        git("reset", "-q", "--soft", base, cwd=ws)
         git("add", "-A", cwd=ws)
-        paths = [p for p in git("diff", "--cached", "--name-only", "HEAD", cwd=ws).decode().splitlines() if p]
+        paths = _changed(ws, base)
         outside = [p for p in paths if not in_scope(p, task.scope) or (task.protected and in_scope(p, task.protected))]
         if outside:  # owner checks and scoring never see edits outside the scope (for example weakened tests)
-            git("reset", "-q", "HEAD", "--", *outside, cwd=ws)
-            tracked = set(git("ls-files", "--", *outside, cwd=ws).decode().splitlines())
+            literal = [f":(literal){p}" for p in outside]
+            git("reset", "-q", base, "--", *literal, cwd=ws)
+            tracked = set(git("ls-tree", "-r", "-z", "--name-only", base, "--", *literal, cwd=ws).decode().split("\0")) - {""}
             if tracked:
-                git("checkout", "-q", "HEAD", "--", *sorted(tracked), cwd=ws)
+                git("checkout", "-q", base, "--", *[f":(literal){p}" for p in sorted(tracked)], cwd=ws)
             for rel in set(outside) - tracked:
                 (ws / rel).unlink(missing_ok=True)
             git("add", "-A", cwd=ws)
-            paths = [p for p in paths if p not in outside]
-        patch = git("diff", "--cached", "--binary", "--no-color", "HEAD", cwd=ws)
+            paths = _changed(ws, base)
+            if any(not in_scope(p, task.scope) or (task.protected and in_scope(p, task.protected)) for p in paths):
+                raise RuntimeError(f"could not revert out-of-scope edits in {run_dir}")  # fail closed
+        patch = git("diff", "--cached", "--binary", "--no-color", base, cwd=ws)
         (run_dir / "patch.diff").write_bytes(patch)
         home = Path(tempfile.mkdtemp(prefix="fp-h2-home-"))
         try:
@@ -267,7 +272,7 @@ class ForgeproofAdapter:
                 failed = max(failed, 1)  # a failing run never scores full
             total = task.sealed_expected or passed + failed
             passed = max(0, min(passed, total - failed))
-            score = passed / total if total else float(result["exit_code"] == 0)
+            score = passed / total if total else 0.0  # no recognisable summary: fail closed
             return {"score": round(score, 4), "passed": passed, "failed": failed, "exit_code": result["exit_code"],
                     "n_passed": passed, "n_criteria": total, "all_pass": bool(total) and passed == total}
         finally:
@@ -326,6 +331,11 @@ def unrender_harness(ws: Path, rendered: list[str]) -> None:
             shutil.rmtree(d, ignore_errors=True)
 
 
+def _changed(ws: Path, base: str) -> list[str]:
+    out = git("-c", "core.quotePath=false", "diff", "--cached", "--name-only", "-z", "--no-renames", base, cwd=ws)
+    return [p for p in out.decode().split("\0") if p]
+
+
 def _summary(run_dir: Path) -> dict:
     try:
         return json.loads((run_dir / "summary.json").read_text())
@@ -347,6 +357,10 @@ def _counts(output: str) -> tuple[int, int]:
     cargo = _CARGO.findall(output)
     if cargo:
         return sum(int(p) for p, _ in cargo), sum(int(f) for _, f in cargo)
+    ran = re.findall(r"^Ran (\d+) tests?", output, re.M)  # unittest
+    if ran:
+        bad = sum(int(n) for n in re.findall(r"(?:failures|errors)=(\d+)", output.rsplit("Ran ", 1)[-1]))
+        return int(ran[-1]) - bad, bad
     passed = sum(int(m.group(1)) for m in re.finditer(r"(\d+) passed", output))
     failed = sum(int(m.group(1)) for m in re.finditer(r"(\d+) failed", output))
     return passed, failed
