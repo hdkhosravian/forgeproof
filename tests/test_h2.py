@@ -247,6 +247,8 @@ class LiveTest(unittest.TestCase):
         a.validate_tree(dict(files, **{"systemprompt.md": files["systemprompt.md"] + "- more prose\n"}))
         with self.assertRaisesRegex(ValueError, "skills/x/SKILL.md"):  # new frontmatter can declare tools: code
             a.validate_tree(dict(files, **{"skills/x/SKILL.md": "---\nname: x\ndescription: y\n---\nz\n"}))
+        with self.assertRaisesRegex(ValueError, "guardrails.md"):  # CRLF or BOM frontmatter still counts
+            a.validate_tree(dict(files, **{"guardrails.md": "\ufeff---\r\ntools: all\r\n---\r\n"}))
         with self.assertRaisesRegex(ValueError, "sub_agents/r/AGENT.md"):
             a.validate_tree(dict(files, **{"sub_agents/r/AGENT.md": "Review.\n"}))
         with self.assertRaisesRegex(ValueError, "scripts/check.py"):

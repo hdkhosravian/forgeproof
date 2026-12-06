@@ -4,7 +4,6 @@ The text is the worker and proposer guidance Forgeproof already used, moved into
 """
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
 SYSTEM_PROMPT = """\
@@ -50,19 +49,20 @@ def write_base(directory: Path, memory: str = "") -> Path:
     return directory
 
 
-def _frontmatter(text: str) -> str:
-    m = re.match(r"---\n.*?\n---\n", text or "", re.S)
-    return m.group(0) if m else ""
+def _has_frontmatter(text: str | None) -> bool:
+    """Fail closed: any text that could open a frontmatter block (BOM, blank lines or CRLF allowed) counts."""
+    return (text or "").lstrip("\ufeff \t\r\n").startswith("---")
 
 
 def code_changes(before: dict[str, str], after: dict[str, str]) -> list[str]:
     """Paths whose change can alter what runs or what is allowed: any non-Markdown file, any subagent definition, and
-    any Markdown frontmatter (skills and agents declare tools and permissions there). Prose-only edits are not code."""
+    any Markdown file with frontmatter (skills and agents declare tools and permissions there). Only edits to
+    Markdown without frontmatter are prose."""
     out = []
     for rel in sorted(set(before) | set(after)):
         old, new = before.get(rel), after.get(rel)
         if old == new:
             continue
-        if not rel.endswith(".md") or rel.startswith("sub_agents/") or _frontmatter(old or "") != _frontmatter(new or ""):
+        if not rel.endswith(".md") or rel.startswith("sub_agents/") or _has_frontmatter(old) or _has_frontmatter(new):
             out.append(rel)
     return out
