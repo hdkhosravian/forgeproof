@@ -20,7 +20,9 @@ DEFAULT_CONFIG = {
     "scope": [],
     "protected": [],
     "require_baseline_failure": False,
-    "diagnostic_command": "python3 {test}",
+    "diagnostic_command": "python3 {test}",  # {test} = fp_diag/<file>, {name} = that file name without extension, non-word characters as _
+    "diagnostic_style": None,  # how model-written tests look (None = Python scripts); see docs/local-setup.md
+    "diagnostic_timeout_s": 60,
     "proposer": {"kind": "opencode", "agent": "forgeproof-worker", "model": None, "timeout_s": 900},
 }
 
@@ -55,7 +57,8 @@ class Workspace:
             raise LocalError("not initialized: run `forgeproof init` in the repository", "NOT_INITIALIZED")
 
     # --- setup --------------------------------------------------------------------------------------------------
-    def init(self, *, commands: list[str], scope: list[str], protected: list[str], force: bool = False) -> None:
+    def init(self, *, commands: list[str], scope: list[str], protected: list[str], force: bool = False,
+             diagnostics: dict | None = None) -> None:
         if self.initialized() and not force:
             raise LocalError("already initialized (use --force to rewrite config, keys are kept)", "EXISTS")
         for sub in ("keys", "packets", "objects", "witness", "work"):
@@ -73,6 +76,7 @@ class Workspace:
         config = dict(DEFAULT_CONFIG)
         config.update(commands=[{"id": f"check-{i + 1}", "run": c, "timeout_s": 600} for i, c in enumerate(commands)],
                       scope=scope, protected=protected)
+        config.update({k: v for k, v in (diagnostics or {}).items() if v is not None})
         self.config_path.write_text(json.dumps(config, indent=2) + "\n")
 
     # --- accessors ----------------------------------------------------------------------------------------------

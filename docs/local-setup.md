@@ -68,6 +68,19 @@ Run `forgeproof setup-opencode` once. It installs the `forgeproof-worker` OpenCo
 
 **Security: model-run Python is not sandboxed.** The worker agent allows `python3 *` and `python *` and denies every other shell command, the network tools and directories outside the copy. Python itself is not contained: code a model runs has your user permissions. It can read credentials such as `~/.ssh` or tokens, write outside the throwaway copy, and open network connections. A model can be steered by text inside the repository or another agent's output. Use local mode only on repositories and tasks you trust. Run it under a separate low-privilege account or a VM if you need more. A sandboxed runner (for example macOS `sandbox-exec` around each model call) is not built yet.
 
+**Lean model context.** Every model call runs with `HOME` set to `~/.cache/forgeproof/lean-home`. That home keeps your Claude login (keychain or credentials file) but has none of your personal Claude Code plugins, skills or MCP servers, and has no global OpenCode agents except `forgeproof-worker`. Through the `claude-agent` provider those add about 150K tokens to every model step. Measured on a one-line reply: 155K prompt tokens before, about 10K after. Over 100K tokens also moves Haiku to its long-prompt price tier. Set `FORGEPROOF_INHERIT_CONFIG=1` to use your full configuration instead.
+
+**Tests in other languages.** Team roles write their own tests under `fp_diag/`; by default these are Python scripts run with `python3 {test}`. For another language, set the test format and the command at init. `{test}` is `fp_diag/<file>` and `{name}` is that file name without extension, with non-word characters replaced by `_`. Example for a Rust crate:
+
+```sh
+forgeproof init --command "cargo test --offline -q" --scope src/ --protect tests/ \
+  --diagnostic-command 'mkdir -p tests && cp {test} tests/{name}.rs && cargo test --offline -q --test {name}' \
+  --diagnostic-style 'Rust integration test files with the .rs extension; each is compiled on its own as an integration test of this crate (use the crate by name, no main) and contains #[test] functions.' \
+  --diagnostic-timeout 180
+```
+
+Owner checks run with a temporary `HOME`, so rustup may need `RUSTUP_HOME` and `CARGO_HOME` set in the command (`env RUSTUP_HOME=... CARGO_HOME=... cargo test ...`).
+
 State lives under `.git/forgeproof`. Proposers, the diagnostic author, the breakers, the test critic, the selector and the reviewer all run through `opencode run`, so the model route is whatever OpenCode has (here `claude-agent/*`). Use `--check "<command>"` to replace the configured checks for one task.
 
 `team` roles and their flags:

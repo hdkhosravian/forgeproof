@@ -10,6 +10,9 @@ permission:
     "*": deny
     "python3 *": allow
     "python *": allow
+    "cargo build*": allow
+    "cargo test*": allow
+    "cargo check*": allow
 ---
 
 You are one role in a Forgeproof run. The request tells you which role and what to produce. Do exactly that job.

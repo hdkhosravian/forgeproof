@@ -1,3 +1,4 @@
+import os
 """Local real-use mode on real temporary git repositories with real subprocess checks (ADR 0015)."""
 import json
 import subprocess
@@ -225,6 +226,31 @@ echo answer
                          model="m", retries=2, delays=(0,))
         self.assertEqual(done.returncode, 1)
         self.assertEqual(len(self.lines()), 3)
+
+
+class LeanHomeTest(unittest.TestCase):
+    def test_model_calls_get_the_login_but_not_personal_plugins_or_mcp(self):
+        from unittest import mock
+        from forgeproof.local.proposer import scrubbed_env
+        real = Path(tempfile.mkdtemp())
+        (real / ".claude").mkdir()
+        (real / ".claude" / ".credentials.json").write_text("{}")
+        (real / ".claude.json").write_text(json.dumps({"oauthAccount": {"id": 1}, "mcpServers": {"x": {}}, "projects": {}}))
+        with mock.patch.dict(os.environ, {"HOME": str(real), "XDG_CACHE_HOME": str(real / ".cache"),
+                                          "ANTHROPIC_API_KEY": "secret"}, clear=False):
+            os.environ.pop("FORGEPROOF_INHERIT_CONFIG", None)
+            env = scrubbed_env()
+            home = Path(env["HOME"])
+            self.assertNotEqual(home, real)
+            self.assertNotIn("ANTHROPIC_API_KEY", env)
+            copied = json.loads((home / ".claude.json").read_text())
+            self.assertEqual((copied["mcpServers"], "projects" in copied, copied["oauthAccount"]), ({}, False, {"id": 1}))
+            self.assertFalse((home / ".claude" / "settings.json").exists())
+            self.assertTrue((home / ".claude" / ".credentials.json").is_symlink())
+            self.assertTrue((Path(env["XDG_CONFIG_HOME"]) / "opencode" / "agents" / "forgeproof-worker.md").is_file())
+            os.environ["FORGEPROOF_INHERIT_CONFIG"] = "1"
+            self.assertEqual(scrubbed_env()["HOME"], str(real))
+            os.environ.pop("FORGEPROOF_INHERIT_CONFIG")
 
 
 class WorkerAgentTest(unittest.TestCase):

@@ -116,6 +116,9 @@ def main(argv: list[str] | None = None) -> int:
     init.add_argument("--scope", action="append", default=[], help="default allowed path/dir//glob (repeatable)")
     init.add_argument("--protect", action="append", default=[], help="paths a patch may never touch")
     init.add_argument("--force", action="store_true")
+    init.add_argument("--diagnostic-command", help="runs one model-written test; {test} = fp_diag/<file>, {name} = stem")
+    init.add_argument("--diagnostic-style", help="tells test-writing roles the test format (default: Python scripts)")
+    init.add_argument("--diagnostic-timeout", type=int, help="seconds per model-written test run (default 60)")
     run = sub.add_parser("run", help="propose, build, verify and decide one task")
     run.add_argument("--task", required=True, help="what to change")
     run.add_argument("--scope", action="append", default=[], help="override the allowed paths for this task")
@@ -175,7 +178,9 @@ def main(argv: list[str] | None = None) -> int:
         ws = _workspace()
         os.environ.setdefault("FORGEPROOF_TRACE", str(ws.root / "trace.jsonl"))
         if args.op == "init":
-            ws.init(commands=args.command, scope=args.scope, protected=args.protect, force=args.force)
+            ws.init(commands=args.command, scope=args.scope, protected=args.protect, force=args.force,
+                    diagnostics={"diagnostic_command": args.diagnostic_command, "diagnostic_style": args.diagnostic_style,
+                                 "diagnostic_timeout_s": args.diagnostic_timeout})
             _print({"initialized": str(ws.root), "next": "forgeproof run --task '...'"})
         elif args.op == "run":
             config = ws.config()

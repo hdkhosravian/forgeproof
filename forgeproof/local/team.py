@@ -10,6 +10,7 @@ it is eligible and fails strictly fewer validated tests.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -25,7 +26,7 @@ from forgeproof.search.modes import evaluate_quality_mode
 
 from .common import LocalError, apply_patch, export, head, run_command, sha256
 from .engine import PUBLISHED, run_task, task_id
-from .roles import (OpenCodeRole, author_breaker, author_diagnostics, critic_prompt, critic_verdict, review_prompt,
+from .roles import (PYTHON_STYLE, OpenCodeRole, author_breaker, author_diagnostics, critic_prompt, critic_verdict, review_prompt,
                     select_prompt, verdict_of)
 
 STRATEGIES = {
@@ -103,6 +104,8 @@ def _checks(packet: Path | None) -> list[dict]:
 
 
 def _cell_runner(ws, base: str, patches: dict[str, bytes], files: dict[str, bytes], command: str):
+    timeout_s = int(ws.config().get("diagnostic_timeout_s", 60))
+
     def run(subject: str, test: str) -> tuple[str, str]:
         with tempfile.TemporaryDirectory(prefix="forgeproof-diag-") as raw:
             tree, home = Path(raw) / "tree", Path(raw) / "home"
@@ -119,7 +122,7 @@ def _cell_runner(ws, base: str, patches: dict[str, bytes], files: dict[str, byte
             stale.mkdir()
             for name, data in files.items():
                 (tree / "fp_diag" / name).write_bytes(data)
-            result = run_command(command.format(test=f"fp_diag/{test}"), tree, 60, home)
+            result = run_command(command.format(test=f"fp_diag/{test}", name=re.sub(r"\W", "_", Path(test).stem)), tree, timeout_s, home)
         detail = f"exit {result['exit_code']}\n{result['output_tail'][-MAX_DETAIL:]}"
         return ("PASS" if result["exit_code"] == 0 else "FAIL"), detail
     return run
@@ -155,7 +158,8 @@ def _critique(ws, base: str, critic: OpenCodeRole, text: str, files: dict[str, b
         return dict(zip(tests, pool.map(judge, tests)))
 
 
-def _breakers(ws, base: str, live: list[str], rows: dict, breaker: OpenCodeRole, text: str) -> dict[str, bytes]:
+def _breakers(ws, base: str, live: list[str], rows: dict, breaker: OpenCodeRole, text: str,
+              style: str = PYTHON_STYLE) -> dict[str, bytes]:
     """One breaker run per live candidate, in parallel. Files are prefixed with the target's label."""
     def attack(lab: str) -> dict[str, bytes]:
         with tempfile.TemporaryDirectory(prefix="forgeproof-breaker-") as raw:
@@ -164,7 +168,7 @@ def _breakers(ws, base: str, live: list[str], rows: dict, breaker: OpenCodeRole,
             export(ws.repo, base, work)
             apply_patch(rows[lab]["patch"], work)
             try:
-                found = author_breaker(breaker, work, text)
+                found = author_breaker(breaker, work, text, style)
             except LocalError:
                 return {}
         return {f"{lab}.{name}"[:60]: data for name, data in found.items()}
@@ -219,6 +223,7 @@ def run_team(ws, *, text: str, scope: list[str] | None, candidates: list[Candida
         raise LocalError("bad team mode or no candidates", "TEAM")
     ws.require()
     config = ws.config()
+    style = config.get("diagnostic_style") or PYTHON_STYLE
     intent = intent or secrets.token_hex(8)
     team = task_id("team/" + intent)
     store = SearchAncestryStore(ws.root / "search.db")
@@ -251,7 +256,7 @@ def run_team(ws, *, text: str, scope: list[str] | None, candidates: list[Candida
             work.mkdir()
             export(ws.repo, at, work)
             try:
-                found = author_diagnostics(diagnostics, work, text)
+                found = author_diagnostics(diagnostics, work, text, style)
             except LocalError:  # a failed author call leaves the team without diagnostics, not without a result
                 return {}
             return {f"diag.{k}"[:60]: v for k, v in found.items()}
@@ -283,7 +288,7 @@ def run_team(ws, *, text: str, scope: list[str] | None, candidates: list[Candida
     if diagnostics is not None and live:
         files.update(early_files if early_base == base else write_diagnostics(base))
     if breaker is not None and len(live) >= 2:
-        files.update(_breakers(ws, base, live, rows, breaker, text))
+        files.update(_breakers(ws, base, live, rows, breaker, text, style))
     grid: dict[str, dict] = {}
     details: dict[str, dict] = {}
     validated: list[str] = []

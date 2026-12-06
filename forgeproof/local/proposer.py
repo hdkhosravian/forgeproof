@@ -24,8 +24,61 @@ _ENV_ALLOW = ("PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "TMPDIR", "SHELL
 
 
 def scrubbed_env() -> dict[str, str]:
-    """Only what OpenCode needs to find its config and login: no inherited API keys or tokens."""
-    return {k: v for k, v in os.environ.items() if k in _ENV_ALLOW or k.startswith(("XDG_", "OPENCODE_CONFIG"))}
+    """Only what OpenCode needs to find its config and login: no inherited API keys or tokens. Unless
+    FORGEPROOF_INHERIT_CONFIG=1, model calls also run in a lean home (see lean_home)."""
+    env = {k: v for k, v in os.environ.items() if k in _ENV_ALLOW or k.startswith(("XDG_", "OPENCODE_CONFIG"))}
+    if os.environ.get("FORGEPROOF_INHERIT_CONFIG") == "1":
+        return env
+    real = Path.home()
+    env.update(HOME=str(lean_home()), XDG_CONFIG_HOME=str(lean_home() / ".config"),
+               XDG_DATA_HOME=os.environ.get("XDG_DATA_HOME", str(real / ".local" / "share")),
+               XDG_CACHE_HOME=os.environ.get("XDG_CACHE_HOME", str(real / ".cache")),
+               RUSTUP_HOME=os.environ.get("RUSTUP_HOME", str(real / ".rustup")),
+               CARGO_HOME=os.environ.get("CARGO_HOME", str(real / ".cargo")))
+    env.pop("CLAUDE_CONFIG_DIR", None)
+    return env
+
+
+def _write_if_changed(path: Path, data: bytes) -> None:
+    if path.exists() and path.read_bytes() == data:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+def _link(path: Path, target: Path) -> None:
+    if target.exists() and not path.is_symlink():
+        try:
+            path.symlink_to(target)
+        except FileExistsError:  # another parallel call made it
+            pass
+
+
+def lean_home() -> Path:
+    """A home directory for model calls with the user's login but none of their personal Claude Code plugins, skills,
+    MCP servers or global OpenCode agents. Through the claude-agent provider those otherwise add about 150K tokens to
+    every model step (measured 155K vs 9.7K for a one-line reply), which pushes Haiku into its long-prompt price tier.
+    Login keeps working: the macOS keychain is reached through a Library link, and on Linux the credentials file is
+    linked. ~/.claude.json is copied without its MCP servers and per-project history."""
+    import json
+    real = Path.home()
+    home = Path(os.environ.get("XDG_CACHE_HOME", real / ".cache")) / "forgeproof" / "lean-home"
+    (home / ".claude").mkdir(parents=True, exist_ok=True)
+    _link(home / "Library", real / "Library")
+    _link(home / ".claude" / ".credentials.json", real / ".claude" / ".credentials.json")
+    source = real / ".claude.json"
+    if source.is_file():
+        config = json.loads(source.read_text())
+        config["mcpServers"] = {}
+        config.pop("projects", None)
+        _write_if_changed(home / ".claude.json", json.dumps(config, sort_keys=True).encode())
+    opencode = home / ".config" / "opencode"
+    _write_if_changed(opencode / "opencode.json", json.dumps(
+        {"$schema": "https://opencode.ai/config.json", "share": "disabled", "autoupdate": False}).encode())
+    _write_if_changed(opencode / "agents" / f"{WORKER_AGENT}.md", (Path(__file__).parent / "opencode_worker.md").read_bytes())
+    return home
 
 
 def _prompt(text: str, scope: list[str], protected: list[str]) -> str:

@@ -155,6 +155,25 @@ class TeamTest(unittest.TestCase):
         self.assertEqual(out["candidates"]["c"]["metrics"]["diag_fail"], 1.0)
         self.assertIsNone(out["winner"])
 
+    def test_diagnostics_follow_the_configured_test_language(self):
+        config = json.loads(self.ws.config_path.read_text())
+        config.update(diagnostic_command="sh {test} && test {name} = diag_check_1", diagnostic_style="POSIX sh scripts (.sh).")
+        self.ws.config_path.write_text(json.dumps(config))
+        shell = b"python3 -c \"import sys; sys.path.insert(0, 'src'); from calc import add; sys.exit(0 if add(-1, 1) == 0 else 1)\"\n"
+        prompts = []
+
+        class Author(FakeRole):
+            def __call__(self, prompt, cwd=None):
+                prompts.append(prompt)
+                return super().__call__(prompt, cwd)
+        author = Author("diagnostic_author", "m3", files={"check_1.sh": shell})
+        cands = [self.cand("a", "minimal", "abs(a) + abs(b)", "m1"), self.cand("b", "defensive", "a + b", "m2")]
+        out = self.team(cands, diagnostics=author, reviewer=FakeRole("reviewer", "m9"))
+        self.assertIn("POSIX sh scripts (.sh).", prompts[0])
+        self.assertNotIn(".py", prompts[0])
+        self.assertEqual(out["diagnostics"]["discriminating"]["a~b"], ["diag.check_1.sh"])
+        self.assertEqual(out["winner"], "b")
+
     def test_challenger_patches_are_scored_by_the_diagnostics_and_get_no_free_pass(self):
         cands = [self.cand("a", "minimal", "abs(a) + abs(b)", "m1"), self.cand("b", "defensive", "abs(a) + abs(b) + 0", "m2")]
         out = self.team(cands, mode="extreme", waves=1, selector=PICK_A,
