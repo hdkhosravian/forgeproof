@@ -1,0 +1,54 @@
+{
+ "kind": "implement",
+ "tasks": [
+  {
+   "id": "semver_range",
+   "what": "satisfies in src/semver_range.py",
+   "ref": [
+    "semver_range.py"
+   ],
+   "phase": "train"
+  },
+  {
+   "id": "rrule_expand",
+   "what": "expand in src/rrule_expand.py",
+   "ref": [
+    "rrule_expand.py"
+   ],
+   "phase": "train"
+  },
+  {
+   "id": "money_fmt",
+   "what": "format_money in src/money_fmt.py",
+   "ref": [
+    "money_fmt.py"
+   ],
+   "phase": "train",
+   "no_float": true
+  },
+  {
+   "id": "patch_apply",
+   "what": "apply_patch in src/patch_apply.py",
+   "ref": [
+    "patch_apply.py"
+   ],
+   "phase": "held"
+  },
+  {
+   "id": "uri_resolve",
+   "what": "resolve in src/uri_resolve.py",
+   "ref": [
+    "uri_resolve.py"
+   ],
+   "phase": "held"
+  },
+  {
+   "id": "regex_lite",
+   "what": "match in src/regex_lite.py",
+   "ref": [
+    "regex_lite.py"
+   ],
+   "phase": "held"
+  }
+ ]
+}

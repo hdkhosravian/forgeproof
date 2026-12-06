@@ -16,5 +16,8 @@ class H(unittest.TestCase):
     def test_greedy(self): self.assertEqual(wrap_text('aaa bb c dddd', 6), 'aaa bb\nc dddd')
     def test_paragraph_wrap_separately(self): self.assertEqual(wrap_text('aaa bbb\n\nccc ddd', 3), 'aaa\nbbb\n\nccc\nddd')
     def test_blank_with_spaces(self): self.assertEqual(wrap_text('a\n  \nb', 10), 'a\n\nb')
+    def test_only_space_tab_newline_separate(self):
+        self.assertEqual(wrap_text('a\xa0b c', 10), 'a\xa0b c')
+        self.assertEqual(wrap_text('a\x0cb', 10), 'a\x0cb')
 
 unittest.main()

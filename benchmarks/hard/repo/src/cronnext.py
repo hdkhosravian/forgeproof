@@ -24,8 +24,8 @@ Field ranges
 
 Names are case-insensitive ("mon", "Mon", "MON"), are allowed ONLY in the
 month and day-of-week fields (and anywhere a number may appear there: in
-lists, as range ends), and must be the three-letter forms only ("MONDAY" is
-invalid).  Name-to-number mapping is fixed: SUN is always 0, so a range such
+lists, as range ends), and must be the three-letter ASCII forms only ("MONDAY"
+and look-alikes with non-ASCII letters are invalid).  Name-to-number mapping is fixed: SUN is always 0, so a range such
 as FRI-SUN (5-0) is invalid (see ranges); write 5-7 instead.
 
 Field syntax
@@ -96,6 +96,9 @@ The search covers calendar years up to and including after.year + 8.  If no
 matching time exists with year <= after.year + 8, return None.  Only the
 calendar YEAR matters: a match on 2032-02-29 for after=2024-01-01 is returned
 (2032 <= 2024 + 8) even though it is slightly more than 8 x 365 days away.
+Years after 9999 do not exist (datetime's limit): when the window reaches past
+9999 the search simply ends at 9999-12-31 23:59, and no match means None
+(never an OverflowError).
 
 Examples
 --------

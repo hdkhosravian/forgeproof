@@ -39,16 +39,20 @@ def _team(ws: Workspace, args) -> dict:
         cands.append(Candidate(f"c{i + 1}-{family}", family, Strategy(inner, family, extra), model))
     mk = lambda role, model: OpenCodeRole(role, p["agent"], model, p["timeout_s"])  # noqa: E731
     record = lambda row: record_trajectory(ws, row)  # noqa: E731
+    opt = lambda name, default=None: getattr(args, name, None) or default  # noqa: E731
+    challenger_model = opt("challenger_model", models[-1])
     return run_team(
         ws, text=args.task, scope=args.scope or None, candidates=cands, mode=args.mode, intent=args.intent,
-        diagnostics=None if args.no_diagnostics else mk("diagnostic_author", models[-1]),
+        diagnostics=None if args.no_diagnostics else mk("diagnostic_author", opt("diagnostic_model", models[-1])),
         reviewer=None if args.no_review else mk("reviewer", args.reviewer_model),
-        selector=mk("selector", args.reviewer_model),
-        challenger=(lambda extra_text: Strategy(OpenCodeProposer(p["agent"], models[-1], p["timeout_s"]), "minimal",
+        selector=mk("selector", opt("selector_model", args.reviewer_model)),
+        challenger=(lambda extra_text: Strategy(OpenCodeProposer(p["agent"], challenger_model, p["timeout_s"]), "minimal",
                                                 extra_text)) if args.mode == "extreme" else None,
-        breaker=None if getattr(args, "no_breakers", False) else mk("breaker", getattr(args, "breaker_model", models[-1])),
+        breaker=None if getattr(args, "no_breakers", False) else mk("breaker", opt("breaker_model", models[-1])),
+        critic=None if getattr(args, "no_critic", False) else mk("test_critic", opt("critic_model", "claude-agent/sonnet")),
+        max_repairs=0 if getattr(args, "no_repair", False) else int(getattr(args, "max_repairs", 3)),
         waves=args.waves, record=record, commands=args.check or None,
-        challenger_model=models[-1] if args.mode == "extreme" else None)
+        challenger_model=challenger_model if args.mode == "extreme" else None)
 
 
 def _lab(ws: Workspace, args) -> dict:
@@ -130,6 +134,14 @@ def main(argv: list[str] | None = None) -> int:
     team.add_argument("--breaker-model", default="claude-agent/sonnet",
                       help="model for the breakers that attack each candidate")
     team.add_argument("--no-breakers", action="store_true")
+    team.add_argument("--diagnostic-model", help="model for the diagnostic test author (default: the last --models entry)")
+    team.add_argument("--critic-model", default="claude-agent/sonnet",
+                      help="model for the test critic that marks generated tests VALID or INVALID")
+    team.add_argument("--no-critic", action="store_true")
+    team.add_argument("--selector-model", help="model for the selector (default: --reviewer-model)")
+    team.add_argument("--challenger-model", help="extreme-mode challenger model (default: the last --models entry)")
+    team.add_argument("--max-repairs", type=int, default=3, help="cap on repair runs per team (one per candidate)")
+    team.add_argument("--no-repair", action="store_true", help="skip the repair round")
     team.add_argument("--no-diagnostics", action="store_true")
     team.add_argument("--no-review", action="store_true")
     team.add_argument("--intent")

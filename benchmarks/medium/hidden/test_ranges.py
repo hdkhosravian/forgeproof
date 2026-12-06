@@ -19,5 +19,7 @@ class H(unittest.TestCase):
         for bad in ('','>=1.x.0','^1','~'):
             with self.assertRaises(ValueError): satisfies('1.0.0',bad)
     def test_lt_numeric(self): self.assertTrue(satisfies('1.9.0','<1.10.0'))
+    def test_malformed_after_failing_comparator(self):
+        with self.assertRaises(ValueError): satisfies('1.2.3', '~10.5.1 >3.11')
 
 unittest.main()

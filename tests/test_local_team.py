@@ -39,6 +39,42 @@ class FakeRole(OpenCodeRole):
 
 
 PICK_A = FakeRole("selector", "m9", reply="VERDICT: a")
+BIG = (b"diff --git a/src/calc.py b/src/calc.py\n--- a/src/calc.py\n+++ b/src/calc.py\n@@ -1,2 +1,3 @@\n"
+       b" def add(a, b):\n-    return a - b\n+    c = a\n+    return c + b\n")
+
+
+class Repairable:
+    """A proposer whose repair attempt (its request carries the repair feedback) returns a different patch."""
+    kind = "fake"
+
+    def __init__(self, first: bytes, repaired: bytes | None):
+        self.first, self.repaired, self.texts = first, repaired, []
+
+    def propose(self, *, workdir, task, text, scope, protected):
+        self.texts.append(text)
+        if "Repair round" not in text:
+            return self.first
+        if self.repaired is None:
+            raise LocalError("repair proposer exploded", "PROPOSER")
+        return self.repaired
+
+
+class Critic(FakeRole):
+    """Answers with a fixed verdict and records what it was shown."""
+
+    def __init__(self, verdict):
+        super().__init__("test_critic", "m7", reply=f"REASON: checked against the docstring\nVERDICT: {verdict}")
+        self.seen = []
+
+    def __call__(self, prompt, cwd=None):
+        self.seen.append((prompt, (Path(cwd) / "src/calc.py").read_text()))
+        return self.reply
+
+
+class Recorder(FakeRole):
+    def __call__(self, prompt, cwd=None):
+        self.prompt = prompt
+        return self.reply
 
 
 class Breaker(FakeRole):
@@ -198,6 +234,104 @@ class TeamTest(unittest.TestCase):
                         challenger=lambda extra: StaticProposer(patch("a + b")))
         self.assertEqual(out["extreme"]["status"], "QUALITY_SHORTFALL")
         self.assertFalse(any(w["novel"] for w in out["extreme"]["waves"][:1]))
+
+    # --- repair round -------------------------------------------------------------------------------------------
+    def repair_team(self, repaired, **kw):
+        fixer = Repairable(patch("abs(a) + abs(b)"), repaired)
+        cands = [Candidate("a", "minimal", fixer, "m1"), self.cand("b", "defensive", "a + b", "m2")]
+        rows = []
+        out = self.team(cands, diagnostics=FakeRole("diagnostic_author", "m3", files={"check_1.py": DIAG}),
+                        selector=PICK_A, record=rows.append, **kw)
+        return out, fixer, rows
+
+    def test_a_repair_that_fails_fewer_validated_tests_replaces_the_candidate(self):
+        out, fixer, rows = self.repair_team(patch("a + b + 0"))
+        [rep] = out["repairs"]
+        self.assertEqual((rep["label"], rep["before"], rep["after"], rep["replaced"]), ("a", 1, 0, True))
+        self.assertIn("diag.check_1.py", fixer.texts[-1])  # the failing test text reached the repair proposer
+        self.assertIn("untrusted", fixer.texts[-1])
+        self.assertEqual(out["candidates"]["a"]["metrics"]["evidence_fail"], 0.0)
+        self.assertTrue(out["candidates"]["a"]["repaired_from"])
+        self.assertIn(b"a + b + 0", Path(out["candidates"]["a"]["packet"], "patch.diff").read_bytes())
+        self.assertEqual(out["winner"], "a")  # tied at 0 failures; the selector picks
+        self.assertIn({"candidate": "a/repair", "outcome": "replaced_original"},
+                      [{k: r.get(k) for k in ("candidate", "outcome")} for r in rows])
+
+    def test_a_repair_that_is_not_strictly_better_keeps_the_original(self):
+        out, _, rows = self.repair_team(patch("abs(a) + abs(b) + 0"))
+        [rep] = out["repairs"]
+        self.assertEqual((rep["before"], rep["after"], rep["replaced"]), (1, 1, False))
+        self.assertIn(b"abs(a) + abs(b)\n", Path(out["candidates"]["a"]["packet"], "patch.diff").read_bytes())
+        self.assertEqual(out["winner"], "b")
+        self.assertIn("kept_original", [r.get("outcome") for r in rows])
+
+    def test_a_failed_repair_run_keeps_the_original(self):
+        out, _, _ = self.repair_team(None)
+        [rep] = out["repairs"]
+        self.assertFalse(rep["replaced"])
+        self.assertTrue(rep["status"].startswith(("ERROR_", "HOLD")))
+        self.assertEqual(out["candidates"]["a"]["metrics"]["evidence_fail"], 1.0)
+        self.assertEqual(out["winner"], "b")
+
+    def test_repair_can_be_disabled(self):
+        out, fixer, _ = self.repair_team(patch("a + b + 0"), max_repairs=0)
+        self.assertEqual(out["repairs"], [])
+        self.assertEqual(len(fixer.texts), 1)
+
+    # --- test critic --------------------------------------------------------------------------------------------
+    def test_a_test_the_critic_marks_invalid_is_not_counted_and_drives_no_repair(self):
+        critic = Critic("INVALID")
+        out, fixer, _ = self.repair_team(patch("a + b + 0"), critic=critic)
+        self.assertEqual(out["diagnostics"]["invalid"], ["diag.check_1.py"])
+        self.assertEqual(out["diagnostics"]["critic"]["diag.check_1.py"]["verdict"], "INVALID")
+        self.assertEqual(out["candidates"]["a"]["metrics"]["evidence_fail"], 0.0)
+        self.assertEqual(out["repairs"], [])
+        self.assertEqual(len(fixer.texts), 1)
+        # The critic saw the base tree and the test, never a candidate patch.
+        prompt, source = critic.seen[0]
+        self.assertIn("return a - b", source)
+        self.assertNotIn("abs(", prompt)
+        self.assertTrue((self.ws.root / "teams" / out["team"] / "critic.json").exists())
+
+    def test_a_valid_test_every_candidate_fails_is_a_shared_fault_and_drives_repair(self):
+        fixer = Repairable(patch("abs(a) + abs(b)"), patch("a + b"))
+        cands = [Candidate("a", "minimal", fixer, "m1"), self.cand("b", "defensive", "abs(a) + abs(b) + 0", "m2")]
+        out = self.team(cands, diagnostics=FakeRole("diagnostic_author", "m3", files={"check_1.py": DIAG}),
+                        critic=Critic("VALID"), max_repairs=1)
+        self.assertEqual(out["diagnostics"]["shared_faults"], ["diag.check_1.py"])
+        self.assertEqual(out["diagnostics"]["suspect"], [])
+        self.assertTrue(out["repairs"][0]["replaced"])
+        self.assertEqual(out["candidates"]["b"]["metrics"]["evidence_fail"], 1.0)
+        self.assertEqual((out["status"], out["winner"]), ("SELECTED", "a"))
+
+    def test_an_unreadable_critic_reply_keeps_the_default_rule(self):
+        never = b"import sys\nsys.exit(1)\n"
+        cands = [self.cand("a", "minimal", "a + b", "m1"), self.cand("b", "defensive", "a + b + 0", "m2")]
+        out = self.team(cands, diagnostics=FakeRole("diagnostic_author", "m3", files={"bad.py": never}),
+                        critic=FakeRole("test_critic", "m7", reply="no idea"), selector=PICK_A)
+        self.assertEqual(out["diagnostics"]["critic"]["diag.bad.py"]["verdict"], "UNKNOWN")
+        self.assertEqual(out["diagnostics"]["suspect"], ["diag.bad.py"])
+        self.assertEqual(out["candidates"]["a"]["metrics"]["evidence_fail"], 0.0)
+        self.assertEqual(out["repairs"], [])
+
+    # --- ranking and reviewer facts -----------------------------------------------------------------------------
+    def test_patch_size_does_not_rank_equal_evidence_goes_to_the_selector(self):
+        cands = [self.cand("a", "minimal", "a + b", "m1"), Candidate("b", "defensive", StaticProposer(BIG), "m2")]
+        out = self.team(cands)
+        self.assertEqual((out["status"], out["winner"]), ("REASONED_TIE", None))
+        self.assertGreater(out["candidates"]["b"]["metrics"]["patch_lines"], out["candidates"]["a"]["metrics"]["patch_lines"])
+        out = self.team(cands, intent="t2", selector=FakeRole("selector", "m9", reply="VERDICT: b"))
+        self.assertEqual((out["status"], out["winner"]), ("SELECTED", "b"))
+
+    def test_the_reviewer_sees_the_text_and_output_of_failing_validated_tests(self):
+        reviewer = Recorder("reviewer", "m9")
+        cands = [self.cand("a", "minimal", "abs(a) + abs(b)", "m1"), self.cand("b", "defensive", "abs(a) + abs(b) + 0", "m2")]
+        out = self.team(cands, diagnostics=FakeRole("diagnostic_author", "m3", files={"check_1.py": DIAG}),
+                        critic=Critic("VALID"), selector=PICK_A, reviewer=reviewer, max_repairs=0)
+        self.assertEqual(out["winner"], "a")
+        self.assertIn("failed validated tests: 1 of 1", reviewer.prompt)
+        self.assertIn("add(-1, 1) == 0", reviewer.prompt)  # the test source
+        self.assertIn("exit 1", reviewer.prompt)  # and its output on the winner
 
 
 if __name__ == "__main__":

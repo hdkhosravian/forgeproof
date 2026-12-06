@@ -57,13 +57,29 @@ The script starts the fixture server (with `--pipeline`) and the pinned OpenCode
 cd /path/to/your/repo
 forgeproof init --command "python3 -m unittest" --scope "src/" --protect "tests/"
 forgeproof run  --task "what to fix"                 # one proposer
-forgeproof team --task "what to fix" --mode high     # three independent candidates, cross-tested, reviewed
+forgeproof team --task "what to fix" --mode high     # three independent candidates, cross-tested, repaired, reviewed
+forgeproof team --task "..." --models claude-agent/haiku --no-repair   # all candidates on one model, no repair round
 forgeproof team --task "..." --mode extreme --waves 2
 forgeproof status; forgeproof verify <packet>; forgeproof apply <packet>
 forgeproof lab list | propose | approve <id> --reviewer <you> | eval --tasks tasks.json
 ```
 
-State lives under `.git/forgeproof`. Proposers, the diagnostic author, the selector and the reviewer all run through `opencode run`, so the model route is whatever OpenCode has (here `claude-agent/*`). `team` uses `--models` for the candidates and `--reviewer-model`, which must differ from every candidate model. Use `--check "<command>"` to replace the configured checks for one task. See [ADR 0015](adr/0015-local-real-use-mode.md) and [ADR 0016](adr/0016-local-teams-and-learning.md) for what this does and does not prove.
+State lives under `.git/forgeproof`. Proposers, the diagnostic author, the breakers, the test critic, the selector and the reviewer all run through `opencode run`, so the model route is whatever OpenCode has (here `claude-agent/*`). Use `--check "<command>"` to replace the configured checks for one task.
+
+`team` roles and their flags:
+
+| Role | Flag | Default | Sees |
+|---|---|---|---|
+| Candidates (proposers) | `--models` (cycled over `--candidates`) | haiku, sonnet, opus | the task, in a throwaway copy |
+| Diagnostic author | `--diagnostic-model`, `--no-diagnostics` | last `--models` entry | the base tree and the task |
+| Breaker (one per candidate) | `--breaker-model`, `--no-breakers` | sonnet | one candidate applied |
+| Test critic | `--critic-model`, `--no-critic` | sonnet | the base tree, the task and one test |
+| Repair round | `--max-repairs` (default 3), `--no-repair` | on | the candidate's own model and strategy, plus its earlier patch and failing tests |
+| Selector | `--selector-model` | `--reviewer-model` | the tied patches |
+| Reviewer | `--reviewer-model` (must differ from every candidate model) | fable | the winner's patch, check result and failing validated tests |
+| Extreme challenger | `--challenger-model` | last `--models` entry | the incumbent patch |
+
+Generated tests are asked to hold one assertion each. A test counts when at least one candidate passes it, unless the critic marks it `INVALID` (then it never counts) or marks a test every candidate fails `VALID` (then it counts against all of them and drives repair). A repair replaces a candidate only when it passes the owner's checks and fails strictly fewer of the same tests. Candidates are ranked on those failures only; patch size is recorded but not ranked, and a tie goes to the selector. Limits: every role uses one provider and runs as a subprocess on this host, and the critic is a model that can be wrong. See [ADR 0015](adr/0015-local-real-use-mode.md) and [ADR 0016](adr/0016-local-teams-and-learning.md) for what this does and does not prove.
 
 Live evidence (2026-12-05, small Python repository, Claude Agent through OpenCode; not a statistical result):
 
@@ -82,6 +98,18 @@ Harder runs (2026-12-06, `scripts/bench_local.py`, task sets in `benchmarks/`; h
 - Without breakers, diagnostic tests split candidates on one task (`bignum`: candidates at 17, 16 and 19 of 19 hidden tests had 1, 2 and 0 diagnostic failures, so the right one won). Two diagnostic tests failed every candidate and both were wrong, which is why such tests are now `suspect` and not counted.
 - With breakers (four teams): breakers wrote 20 tests, and 10 of them split the candidates. Read by hand, 9 of those 10 expose real violations of the docstring that the hidden tests missed: on `invoice` two of three candidates lose precision on amounts over 28 digits or crash with `InvalidOperation`, and one accepts `'1_0'` as 1000. On `cronnext`, a candidate accepts the non-ASCII name `ſun` because `'ſun'.upper() == 'SUN'`. On `wrap`, a candidate treats a no-break space as a word separator. Without breakers, `invoice` would have picked the smallest patch, which is one of the broken ones; with breakers the only correct candidate won. The tenth test was a false positive: a diagnostic source scan banned the token `compile`, so it also rejected `re.compile`, which the spec allows. It did not change that winner.
 - Probing the winners by hand outside the spec found two resource limits the specs do not set: `calc` evaluates `9^9^9` without a bound, and `bignum` multiplies 20,000-digit operands in more than 5 seconds. Neither is a spec violation.
+
+### Benchmarks and the quality score
+
+```sh
+python scripts/bench_local.py --set expert --self-check                  # references: all hidden tests, quality 100
+python scripts/bench_local.py --set expert --work /tmp/bench-expert      # full run (real model calls)
+python scripts/bench_local.py --set expert --work /tmp/bench-expert --report
+```
+
+A full run uses haiku for every proposer (three team candidates with different strategies, singles, the extreme challenger, both library arms), opus for the diagnostic author, sonnet for breakers, the critic and the lab editor, and fable for the selector and reviewer. It runs a train phase (single and high team per task), a learn phase (skill proposal, a self-approval that must be refused, owner approval), a held phase (singles with skills off and on, high teams with repair, one extreme team) and `evaluate_library`. It then prints and saves `<work>/summary.json`: the `forgeproof trace` summary, the packet count and how many pass `verify_packet`, calls per role, and any expected role that never ran (the selector only runs on ties).
+
+Each delivered patch gets a 0-100 quality score: hidden tests 25, audit rules 40, error contract 15, robustness at spec-allowed sizes 10, static checks 10. The audit suites live in `benchmarks/<set>/audit/` and no role sees them; see [benchmarks/README.md](../benchmarks/README.md). The audit suites are written by us from the docstrings and can be wrong too. `--report` prints the mean and minimum score per arm. No live run with the score has been recorded yet.
 
 ## Operator tools
 

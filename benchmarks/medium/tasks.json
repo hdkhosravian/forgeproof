@@ -64,7 +64,8 @@
     "money.py",
     "invoice.py"
    ],
-   "phase": "held"
+   "phase": "held",
+   "no_float": true
   }
  ]
 }

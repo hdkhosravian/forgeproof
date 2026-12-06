@@ -191,6 +191,17 @@ class H(unittest.TestCase):
         self.assertEqual(n('05 09 01 01 *', 2024, 1, 1, 9, 5), D(2025, 1, 1, 9, 5))
         self.assertEqual(n('00 00 * * 07', 2024, 1, 3, 0, 0), D(2024, 1, 7))
 
+    def test_non_ascii_name_lookalikes_are_invalid(self):
+        for e in ['0 0 * * \u017fun', '0 0 1 \u017fep *', '0 0 * * \u017fat']:
+            with self.assertRaises(ValueError):
+                n(e, 2024, 1, 1)
+
+    def test_end_of_datetime_range_gives_none(self):
+        self.assertIsNone(n('0 0 30 2 *', 9995, 1, 1))
+        self.assertIsNone(n('0 0 1 1 *', 9999, 6, 1))
+        self.assertIsNone(n('* * * * *', 9999, 12, 31, 23, 59))
+        self.assertEqual(n('* * * * *', 9999, 12, 31, 23, 58), D(9999, 12, 31, 23, 59))
+
 
 if __name__ == '__main__':
     unittest.main()

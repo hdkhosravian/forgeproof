@@ -10,6 +10,7 @@ def satisfies(version, rng):
     comps = rng.split()
     if not comps:
         raise ValueError("empty range")
+    checks = []  # parse every comparator first: a malformed one raises even after one that fails
     for c in comps:
         if c == "*":
             continue
@@ -21,18 +22,16 @@ def satisfies(version, rng):
                 hi = (0, lo[1] + 1, 0)
             else:
                 hi = (0, 0, lo[2] + 1)
-            ok = lo <= v < hi
+            checks.append(lo <= v < hi)
         elif c[0] == "~":
             lo = _v(c[1:])
-            ok = lo <= v < (lo[0], lo[1] + 1, 0)
+            checks.append(lo <= v < (lo[0], lo[1] + 1, 0))
         else:
             for op in (">=", "<=", ">", "<", "="):
                 if c.startswith(op):
                     x = _v(c[len(op):])
-                    ok = {">=": v >= x, "<=": v <= x, ">": v > x, "<": v < x, "=": v == x}[op]
+                    checks.append({">=": v >= x, "<=": v <= x, ">": v > x, "<": v < x, "=": v == x}[op])
                     break
             else:
-                ok = v == _v(c)
-        if not ok:
-            return False
-    return True
+                checks.append(v == _v(c))
+    return all(checks)

@@ -9,7 +9,7 @@ _DAYS = {n: i for i, n in enumerate("SUN MON TUE WED THU FRI SAT".split())}
 def _value(s, lo, hi, names):
     if re.fullmatch(r"[0-9]+", s):
         v = int(s)
-    elif s.upper() in names:
+    elif re.fullmatch(r"[A-Za-z]{3}", s) and s.upper() in names:
         v = names[s.upper()]
     else:
         raise ValueError("bad value %r" % s)
@@ -48,7 +48,7 @@ def _field(text, lo, hi, names, star_hi):
 def _parse(expr):
     if not isinstance(expr, str):
         raise ValueError("expr must be str")
-    f = expr.split()
+    f = re.split(r"[ \t]+", expr.strip(" \t"))
     if len(f) != 5:
         raise ValueError("need 5 fields")
     mi = _field(f[0], 0, 59, {}, 59)
@@ -61,6 +61,8 @@ def _parse(expr):
 
 def cron_next(expr, after):
     mi, hr, dom, mon, dow, dstar, wstar = _parse(expr)
+    if after.replace(second=0, microsecond=0) == datetime.max.replace(second=0, microsecond=0):
+        return None
     start = after.replace(second=0, microsecond=0) + timedelta(minutes=1)
     day = start.replace(hour=0, minute=0)
     while day.year <= after.year + 8:
@@ -72,5 +74,7 @@ def cron_next(expr, after):
                         t = day.replace(hour=h, minute=m)
                         if t >= start:
                             return t
+        if day.date() == datetime.max.date():
+            break
         day += timedelta(days=1)
     return None
