@@ -246,6 +246,7 @@ class LeanHomeTest(unittest.TestCase):
             copied = json.loads((home / ".claude.json").read_text())
             self.assertEqual((copied["mcpServers"], "projects" in copied, copied["oauthAccount"]), ({}, False, {"id": 1}))
             self.assertFalse((home / ".claude" / "settings.json").exists())
+            self.assertEqual(((home / ".claude.json").stat().st_mode & 0o777, home.stat().st_mode & 0o777), (0o600, 0o700))
             self.assertTrue((home / ".claude" / ".credentials.json").is_symlink())
             self.assertTrue((Path(env["XDG_CONFIG_HOME"]) / "opencode" / "agents" / "forgeproof-worker.md").is_file())
             os.environ["FORGEPROOF_INHERIT_CONFIG"] = "1"

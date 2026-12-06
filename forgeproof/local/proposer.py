@@ -44,7 +44,9 @@ def _write_if_changed(path: Path, data: bytes) -> None:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_bytes(data)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)  # the copied .claude.json holds account data
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
     os.replace(tmp, path)
 
 
@@ -66,6 +68,8 @@ def lean_home() -> Path:
     real = Path.home()
     home = Path(os.environ.get("XDG_CACHE_HOME", real / ".cache")) / "forgeproof" / "lean-home"
     (home / ".claude").mkdir(parents=True, exist_ok=True)
+    os.chmod(home, 0o700)
+    os.chmod(home / ".claude", 0o700)
     _link(home / "Library", real / "Library")
     _link(home / ".claude" / ".credentials.json", real / ".claude" / ".credentials.json")
     source = real / ".claude.json"
