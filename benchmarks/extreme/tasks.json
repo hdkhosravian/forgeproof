@@ -1,0 +1,53 @@
+{
+ "kind": "implement",
+ "tasks": [
+  {
+   "id": "md_emphasis",
+   "what": "render in src/md_emphasis.py",
+   "ref": [
+    "md_emphasis.py"
+   ],
+   "phase": "train"
+  },
+  {
+   "id": "sql_where",
+   "what": "evaluate in src/sql_where.py",
+   "ref": [
+    "sql_where.py"
+   ],
+   "phase": "train"
+  },
+  {
+   "id": "toml_lite",
+   "what": "loads in src/toml_lite.py",
+   "ref": [
+    "toml_lite.py"
+   ],
+   "phase": "train"
+  },
+  {
+   "id": "mini_lisp",
+   "what": "run in src/mini_lisp.py",
+   "ref": [
+    "mini_lisp.py"
+   ],
+   "phase": "held"
+  },
+  {
+   "id": "diff3_merge",
+   "what": "merge in src/diff3_merge.py",
+   "ref": [
+    "diff3_merge.py"
+   ],
+   "phase": "held"
+  },
+  {
+   "id": "interval_sched",
+   "what": "schedule in src/interval_sched.py",
+   "ref": [
+    "interval_sched.py"
+   ],
+   "phase": "held"
+  }
+ ]
+}
