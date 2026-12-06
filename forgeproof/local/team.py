@@ -9,6 +9,7 @@ it is eligible and fails strictly fewer validated tests.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import shutil
@@ -27,8 +28,8 @@ from forgeproof.search.modes import evaluate_quality_mode
 from .common import LocalError, apply_patch, export, head, run_command, sha256
 from .engine import PUBLISHED, run_task, task_id
 from .workspace import DEFAULT_DIAGNOSTIC_COMMAND
-from .roles import (PYTHON_STYLE, OpenCodeRole, author_breaker, author_diagnostics, critic_prompt, critic_verdict, review_prompt,
-                    select_prompt, verdict_of)
+from .roles import (PYTHON_STYLE, REVIEW_DIFF, SELECT_DIR, OpenCodeRole, author_breaker, author_diagnostics, critic_prompt,
+                    critic_verdict, review_prompt, select_prompt, verdict_of)
 
 STRATEGIES = {
     "minimal": "Fix the root cause with no unrelated changes.",
@@ -159,6 +160,38 @@ def _critique(ws, base: str, critic: OpenCodeRole, text: str, files: dict[str, b
         return dict(zip(tests, pool.map(judge, tests)))
 
 
+@contextlib.contextmanager
+def role_copy(ws, base: str, applied: bytes | None = None, diffs: dict[str, bytes] | None = None):
+    """A throwaway export of `base` for the selector or the reviewer, so they can read the specification and the full
+    change instead of a cut prompt: `applied` is applied to the tree (reviewer) and its diff is written to REVIEW_DIFF;
+    `diffs` are written under SELECT_DIR as <label>.diff (selector)."""
+    with tempfile.TemporaryDirectory(prefix="forgeproof-review-") as raw:
+        work = Path(raw) / "copy"
+        work.mkdir()
+        export(ws.repo, base, work)
+        if applied:
+            apply_patch(applied, work)
+            (work / REVIEW_DIFF).parent.mkdir(parents=True, exist_ok=True)
+            (work / REVIEW_DIFF).write_bytes(applied)
+        if diffs:
+            (work / SELECT_DIR).mkdir(parents=True, exist_ok=True)
+            for label, data in diffs.items():
+                (work / SELECT_DIR / f"{re.sub(r'[^A-Za-z0-9_.-]', '_', label)}.diff").write_bytes(data)
+        yield work
+
+
+def _review(ws, base: str, reviewer: OpenCodeRole, text: str, patch: bytes, facts: str) -> dict:
+    with role_copy(ws, base, applied=patch) as work:
+        reply = reviewer(review_prompt(text, patch.decode("utf-8", "replace"), facts), cwd=work)
+    verdict, notes = verdict_of(reply, ("ACCEPT", "CONCERNS"))
+    return {"reviewer": f"model:{reviewer.model or 'default'}", "verdict": verdict, "notes": notes}
+
+
+def _same_change(patches: list[bytes]) -> bool:
+    """True when every patch makes the same change, ignoring whitespace (shortcut: textual, not behavioural)."""
+    return len({b"".join(p.split()) for p in patches}) == 1
+
+
 def _breakers(ws, base: str, live: list[str], rows: dict, breaker: OpenCodeRole, text: str,
               style: str = PYTHON_STYLE) -> dict[str, bytes]:
     """One breaker run per live candidate, in parallel. Files are prefixed with the target's label."""
@@ -216,11 +249,14 @@ def run_team(ws, *, text: str, scope: list[str] | None, candidates: list[Candida
              selector: OpenCodeRole | None = None, challenger: Callable[[str], object] | None = None,
              waves: int = 2, record: Callable[[dict], None] | None = None,
              commands: list[str] | None = None, challenger_model: str | None = None,
-             breaker: OpenCodeRole | None = None, critic: OpenCodeRole | None = None, max_repairs: int = 3) -> dict:
+             breaker: OpenCodeRole | None = None, critic: OpenCodeRole | None = None, max_repairs: int = 3,
+             challenge: str = "auto") -> dict:
     """mode: 'standard' (first verified candidate), 'high' (independent verified alternatives, ranked),
-    'extreme' (high plus challenge waves against the incumbent). max_repairs caps the repair runs (0 disables them)."""
+    'extreme' (high plus challenge waves against the incumbent). max_repairs caps the repair runs (0 disables them).
+    challenge: 'auto' runs the extreme-mode waves only when the review or the validated tests leave doubt; 'always'
+    runs them every time."""
     import secrets
-    if mode not in ("standard", "high", "extreme") or not candidates:
+    if mode not in ("standard", "high", "extreme") or challenge not in ("auto", "always") or not candidates:
         raise LocalError("bad team mode or no candidates", "TEAM")
     ws.require()
     config = ws.config()
@@ -289,7 +325,13 @@ def run_team(ws, *, text: str, scope: list[str] | None, candidates: list[Candida
     if diagnostics is not None and live:
         files.update(early_files if early_base == base else write_diagnostics(base))
     if breaker is not None and len(live) >= 2:
-        files.update(_breakers(ws, base, live, rows, breaker, text, style))
+        diag_files = dict(files)
+        if diag_files and _same_change([rows[lab]["patch"] for lab in live]) and all(
+                st == "PASS" for t in _grid(ws, base, live, rows, diag_files, diag_command)[0].values()
+                for lab, st in t.items() if lab != "BASE"):
+            diag["breakers_skipped"] = "every candidate makes the same change and passes every diagnostic test"
+        else:
+            files.update(_breakers(ws, base, live, rows, breaker, text, style))
     grid: dict[str, dict] = {}
     details: dict[str, dict] = {}
     validated: list[str] = []
@@ -353,7 +395,9 @@ def run_team(ws, *, text: str, scope: list[str] | None, candidates: list[Candida
             key = lambda lab: rows[lab]["metrics"]["evidence_fail"]  # noqa: E731
             tied = [lab for lab in ranked if key(lab) == key(ranked[0])] if ranked else []
             if decision.status == "REASONED_TIE" and selector is not None and len(tied) > 1:
-                reply = selector(select_prompt(text, {lab: rows[lab]["patch"].decode("utf-8", "replace") for lab in tied}))
+                with role_copy(ws, base, diffs={lab: rows[lab]["patch"] for lab in tied}) as work:
+                    reply = selector(select_prompt(text, {lab: rows[lab]["patch"].decode("utf-8", "replace") for lab in tied}),
+                                     cwd=work)
                 picked, _ = verdict_of(reply, tuple(tied))
                 if picked in tied:
                     outcome.update(status="SELECTED", winner=picked, reason="selector chose among tied eligible candidates")
@@ -362,12 +406,13 @@ def run_team(ws, *, text: str, scope: list[str] | None, candidates: list[Candida
     winner = outcome["winner"]
     if winner and reviewer is not None:
         facts = _facts(rows[winner], validated, grid, details, files, diag, winner)
-        verdict, notes = verdict_of(reviewer(review_prompt(text, rows[winner]["patch"].decode("utf-8", "replace"), facts)),
-                                    ("ACCEPT", "CONCERNS"))
-        review = {"reviewer": f"model:{reviewer.model or 'default'}", "verdict": verdict, "notes": notes}
+        review = _review(ws, base, reviewer, text, rows[winner]["patch"], facts)
 
     extreme = None
-    if mode == "extreme" and winner and challenger is not None:
+    # Challenge waves are the costliest step (55% of one measured run) and only help when there is doubt: run them when
+    # no reviewer accepted the winner or it fails validated tests, unless the caller asks for them always.
+    doubt = (not review or review["verdict"] != "ACCEPT" or rows[winner]["metrics"]["evidence_fail"] > 0) if winner else True
+    if mode == "extreme" and winner and challenger is not None and not (challenge == "auto" and not doubt):
         extreme = _extreme(ws, team, text, scope, rows, winner, challenger, waves, intent, authors, review,
                            base=base, diag_files=evidence_files, diag_command=diag_command, commands=commands,
                            reviewer=reviewer, task_text=text, grid=grid, details=details, diag=diag)
@@ -376,6 +421,9 @@ def run_team(ws, *, text: str, scope: list[str] | None, candidates: list[Candida
         outcome["winner"] = winner
         if extreme["status"] == "QUALITY_SHORTFALL":
             outcome["status"] = "SELECTED_QUALITY_SHORTFALL"
+    elif mode == "extreme" and winner and challenger is not None:
+        extreme = {"status": "SKIPPED", "waves": [],
+                   "reason": "the reviewer accepted the winner and it passes every validated test; no challenge needed"}
     if winner and review and review["verdict"] != "ACCEPT" and outcome["status"] == "SELECTED":
         # Advisory only: the winner stays, but the status tells the human to read the reviewer's notes first.
         outcome["status"] = "SELECTED_REVIEW_CONCERNS"
@@ -521,9 +569,7 @@ def _extreme(ws, team, text, scope, rows, winner, challenger, waves, intent, aut
     if incumbent != winner and reviewer is not None:
         facts = _facts(rows[incumbent], sorted(diag_files), grid, details, diag_files, diag, incumbent,
                        "; this patch replaced an earlier winner")
-        verdict, notes = verdict_of(reviewer(review_prompt(task_text, rows[incumbent]["patch"].decode("utf-8", "replace"),
-                                                           facts)), ("ACCEPT", "CONCERNS"))
-        review = {"reviewer": f"model:{reviewer.model or 'default'}", "verdict": verdict, "notes": notes}
+        review = _review(ws, base, reviewer, task_text, rows[incumbent]["patch"], facts)
     approved = bool(review and review["verdict"] == "ACCEPT")
     decision = evaluate_extreme_mode(
         initial_incumbent_id=rows[winner]["task"], applicable_axes=axes, waves=records,

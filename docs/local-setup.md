@@ -92,9 +92,11 @@ State lives under `.git/forgeproof`. Proposers, the diagnostic author, the break
 | Breaker (one per candidate) | `--breaker-model`, `--no-breakers` | sonnet | one candidate applied |
 | Test critic | `--critic-model`, `--no-critic` | sonnet | the base tree, the task and one test |
 | Repair round | `--max-repairs` (default 3), `--no-repair` | on | the candidate's own model and strategy, plus its earlier patch and failing tests |
-| Selector | `--selector-model` | `--reviewer-model` | the tied patches |
-| Reviewer | `--reviewer-model` (must differ from every candidate model) | fable | the winner's patch, check result and failing validated tests |
+| Selector | `--selector-model` | `--reviewer-model` | the tied patches, in a copy of the base tree with each full diff under `.forgeproof/candidates/` |
+| Reviewer | `--reviewer-model` (must differ from every candidate model) | fable | the winner's patch applied in a copy of the tree (full diff in `.forgeproof/patch.diff`), check result and failing validated tests |
 | Extreme challenger | `--challenger-model` | last `--models` entry | the incumbent patch |
+
+In extreme mode the challenge waves run only when there is doubt: no reviewer, a reviewer verdict other than ACCEPT, or a winner that fails validated tests. Otherwise the summary records `extreme.status: SKIPPED`. Pass `--always-challenge` to run them anyway. Breakers are skipped when every candidate makes the same change (ignoring whitespace) and passes every diagnostic test. Model variants use OpenCode's `#` suffix, for example `--models claude-agent/haiku#high`. The reviewer must use a different model from every candidate, so a Haiku-only team needs `--no-review`.
 
 Generated tests are asked to hold one assertion each. A test counts when at least one candidate passes it, unless the critic marks it `INVALID` (then it never counts) or marks a test every candidate fails `VALID` (then it counts against all of them and drives repair). A repair replaces a candidate only when it passes the owner's checks and fails strictly fewer of the same tests. Candidates are ranked on those failures only; patch size is recorded but not ranked, and a tie goes to the selector. Limits: every role uses one provider and runs as a subprocess on this host, and the critic is a model that can be wrong. See [ADR 0015](adr/0015-local-real-use-mode.md) and [ADR 0016](adr/0016-local-teams-and-learning.md) for what this does and does not prove.
 

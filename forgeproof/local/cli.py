@@ -54,7 +54,8 @@ def _team(ws: Workspace, args) -> dict:
         critic=None if getattr(args, "no_critic", False) else mk("test_critic", opt("critic_model", "claude-agent/sonnet")),
         max_repairs=0 if getattr(args, "no_repair", False) else int(getattr(args, "max_repairs", 3)),
         waves=args.waves, record=record, commands=args.check or None,
-        challenger_model=challenger_model if args.mode == "extreme" else None)
+        challenger_model=challenger_model if args.mode == "extreme" else None,
+        challenge="always" if getattr(args, "always_challenge", False) else "auto")
 
 
 def _harness(ws: Workspace, args):
@@ -166,6 +167,8 @@ def main(argv: list[str] | None = None) -> int:
                       help="comma list; candidate i uses model i (cycled)")
     team.add_argument("--reviewer-model", default="claude-agent/fable", help="must differ from every candidate model")
     team.add_argument("--waves", type=int, default=2, help="extreme mode challenge waves")
+    team.add_argument("--always-challenge", action="store_true",
+                      help="extreme mode: run the waves even when the reviewer accepted and every validated test passes")
     team.add_argument("--check", action="append", default=[], help="override the configured checks for this task")
     team.add_argument("--breaker-model", default="claude-agent/sonnet",
                       help="model for the breakers that attack each candidate")

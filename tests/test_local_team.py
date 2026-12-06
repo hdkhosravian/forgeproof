@@ -91,7 +91,7 @@ class Breaker(FakeRole):
         return "DONE"
 
 
-class TeamTest(unittest.TestCase):
+class TeamBase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(dir=os.path.realpath(tempfile.gettempdir()))
         self.addCleanup(self.tmp.cleanup)
@@ -113,6 +113,8 @@ class TeamTest(unittest.TestCase):
     def team(self, cands, **kw):
         return run_team(self.ws, text="fix add", scope=None, candidates=cands, intent=kw.pop("intent", "t"), **kw)
 
+
+class TeamTest(TeamBase):
     def test_cross_testing_ranks_the_candidate_that_survives_the_diagnostics(self):
         cands = [self.cand("a", "minimal", "abs(a) + abs(b)", "m1"), self.cand("b", "defensive", "a + b", "m2"),
                  self.cand("c", "restructure", "a * 0 + 5 if (a, b) == (2, 3) else a - b", "m3")]
@@ -176,7 +178,7 @@ class TeamTest(unittest.TestCase):
 
     def test_challenger_patches_are_scored_by_the_diagnostics_and_get_no_free_pass(self):
         cands = [self.cand("a", "minimal", "abs(a) + abs(b)", "m1"), self.cand("b", "defensive", "abs(a) + abs(b) + 0", "m2")]
-        out = self.team(cands, mode="extreme", waves=1, selector=PICK_A,
+        out = self.team(cands, mode="extreme", waves=1, selector=PICK_A, challenge="always",
                         diagnostics=FakeRole("diagnostic_author", "m3", files={"d.py": DIAG}),
                         reviewer=FakeRole("reviewer", "m9"), challenger_model="m4",
                         challenger=lambda extra: StaticProposer(patch("abs(a) + abs(b) + 0 * a")))
@@ -248,7 +250,7 @@ class TeamTest(unittest.TestCase):
 
     def test_extreme_mode_gives_no_credit_to_a_wave_that_repeats_the_incumbent(self):
         cands = [self.cand("a", "minimal", "a + b", "m1"), self.cand("b", "defensive", "sum((a, b))", "m2")]
-        out = self.team(cands, mode="extreme", waves=2, diagnostics=FakeRole("diagnostic_author", "m2", files={"c.py": DIAG}),
+        out = self.team(cands, mode="extreme", waves=2, challenge="always", diagnostics=FakeRole("diagnostic_author", "m2", files={"c.py": DIAG}),
                         reviewer=FakeRole("reviewer", "m9"), selector=PICK_A,
                         challenger=lambda extra: StaticProposer(patch("a + b")))
         self.assertEqual(out["extreme"]["status"], "QUALITY_SHORTFALL")
@@ -364,6 +366,71 @@ class DiagnosticImportTest(unittest.TestCase):
         (root / "fp_diag" / "t.py").write_text("import pkg\nassert pkg.X == 1\n")
         command = DEFAULT_CONFIG["diagnostic_command"].format(test="fp_diag/t.py", name="t")
         self.assertEqual(run_command(command, root, 30, Path(tempfile.mkdtemp()))["exit_code"], 0)
+
+
+class Seeing(FakeRole):
+    """Records the files the role could read in its working directory."""
+
+    def __init__(self, role, reply):
+        super().__init__(role, "m9", reply=reply)
+        self.seen = []
+
+    def __call__(self, prompt, cwd=None):
+        root = Path(cwd)
+        self.seen.append((prompt, {str(p.relative_to(root)): p.read_text() for p in root.rglob("*") if p.is_file()}))
+        return self.reply
+
+
+class RoleContextTest(TeamBase):
+    """e2e 2026-12-06: the reviewer saw 12K of a 30K patch and no specification, so it could only say CONCERNS."""
+
+    def test_reviewer_and_selector_read_the_full_change_in_a_working_copy(self):
+        filler = "\n".join(f"    # line {i} " + "x" * 80 for i in range(200))
+        cands = [self.cand("a", "minimal", "a + b\n" + filler, "m1"), self.cand("b", "defensive", "b + a", "m2")]
+        reviewer, selector = Seeing("reviewer", "VERDICT: ACCEPT"), Seeing("selector", "VERDICT: a")
+        out = self.team(cands, reviewer=reviewer, selector=selector)
+        self.assertEqual(out["winner"], "a")
+        prompt, files = reviewer.seen[0]
+        self.assertIn("cut at", prompt)
+        self.assertIn("return a + b", files["src/calc.py"])
+        self.assertEqual(files[".forgeproof/patch.diff"], (Path(out["winner_packet"]) / "patch.diff").read_text())
+        _, files = selector.seen[0]
+        self.assertIn("return a - b", files["src/calc.py"])  # the selector sees the base
+        self.assertEqual(sorted(f for f in files if f.startswith(".forgeproof/")),
+                         [".forgeproof/candidates/a.diff", ".forgeproof/candidates/b.diff"])
+
+
+class ChallengeAndBreakerSkipTest(TeamBase):
+    def test_extreme_skips_waves_when_the_reviewer_accepts_and_no_validated_test_fails(self):
+        waves = []
+        cands = [self.cand("a", "minimal", "a + b", "m1"), self.cand("b", "defensive", "b + a", "m2")]
+        out = self.team(cands, mode="extreme", selector=PICK_A, reviewer=FakeRole("reviewer", "m9"),
+                        challenger_model="m4", challenger=lambda extra: waves.append(1) or StaticProposer(patch("a + b")))
+        self.assertEqual((out["status"], out["extreme"]["status"], waves), ("SELECTED", "SKIPPED", []))
+
+    def test_extreme_still_challenges_after_reviewer_concerns(self):
+        cands = [self.cand("a", "minimal", "a + b", "m1"), self.cand("b", "defensive", "b + a", "m2")]
+        out = self.team(cands, mode="extreme", waves=1, selector=PICK_A, challenger_model="m4",
+                        reviewer=FakeRole("reviewer", "m9", reply="VERDICT: CONCERNS"),
+                        challenger=lambda extra: StaticProposer(patch("(a + b)")))
+        self.assertEqual(len(out["extreme"]["waves"]), 1)
+
+    def test_breakers_are_skipped_when_candidates_agree_and_pass_every_diagnostic(self):
+        class Counting(FakeRole):
+            calls = 0
+
+            def __call__(self, prompt, cwd=None):
+                Counting.calls += 1
+                return super().__call__(prompt, cwd)
+        same = [self.cand("a", "minimal", "a + b", "m1"), self.cand("b", "defensive", "a  +  b", "m2")]
+        out = self.team(same, selector=PICK_A, diagnostics=FakeRole("diagnostic_author", "m3", files={"d.py": DIAG}),
+                        breaker=Counting("breaker", "m5", files={"x.py": DIAG}))
+        self.assertEqual((Counting.calls, out["diagnostics"]["breaker_tests"]), (0, []))
+        self.assertIn("same change", out["diagnostics"]["breakers_skipped"])
+        differ = [self.cand("a", "minimal", "a + b", "m1"), self.cand("b", "defensive", "b + a", "m2")]
+        self.team(differ, intent="t2", selector=PICK_A, diagnostics=FakeRole("diagnostic_author", "m3", files={"d.py": DIAG}),
+                  breaker=Counting("breaker", "m5", files={"x.py": DIAG}))
+        self.assertEqual(Counting.calls, 2)
 
 
 if __name__ == "__main__":
