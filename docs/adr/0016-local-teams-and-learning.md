@@ -25,7 +25,7 @@ Add `forgeproof team` and `forgeproof lab` on top of local mode. Both reuse the 
 **Lab (`forgeproof/local/lab.py`).**
 - Each run appends an allowlisted record (no check output, keys or signatures) to `lab/trajectories.jsonl`.
 - An editor agent reads those records and proposes one declarative skill. It is validated by `forgeproof.lab.skills` (no executable content, ReDoS-safe trigger, size cap, composition checks) and stays pending.
-- Approval is an owner-signed record. The approver may not be a proposer seen in the trajectories, nor the editor model that proposed the skill. A trigger may contain at most one unbounded repeat (CPython `re` has no match timeout). Approved skills are re-verified on every use; tampered or revoked skills are ignored.
+- Approval is an owner-signed record. The approver may not be a proposer seen in the trajectories, nor the editor model that proposed the skill. A trigger must pass a shape check (at most 6 multi-match repeats, no conditionals or back references) and finish a stress match on long adversarial inputs in a child process with a time limit, because CPython `re` has no match timeout. Skill matching at run time uses the same child process, and a timeout means the skill does not activate. A rejected proposal is shown its rejection reason and may correct once. Approved skills are re-verified on every use; tampered or revoked skills are ignored.
 - Approved skills are injected into proposer prompts when their trigger matches the task.
 - `forgeproof lab eval` runs each task with the library off and on and calls `evaluate_paired_arms` with its default thresholds. A promotion needs a measured gain across enough task families.
 
@@ -39,6 +39,8 @@ Running candidates sequentially would be simpler but loses the independence evid
 - The diagnostic author and the candidates can share a model. Candidate-blindness is enforced by what the author is shown, not by model choice.
 - `skill_misused` is always false: local mode has no misuse detector. The incumbent arm equals the library-off arm because local mode has no frozen incumbent.
 - Everything inherits ADR 0015's limits: subprocess isolation, procedural role separation.
+
+- `forgeproof trace` summarizes every model call (role, model, duration, failures, peak concurrency) from `<git-dir>/forgeproof/trace.jsonl`. It records no prompt or output text.
 
 ## Validation
 

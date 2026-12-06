@@ -12,16 +12,17 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Callable
 
 from forgeproof.evaluation.paired import REVIEW_OUTCOMES, PairedArmObservation, evaluate_paired_arms
 from forgeproof.lab.export import TraceRecord, export_allowlisted_traces
-from forgeproof.lab.skills import (DeclarativeSkill, SkillValidationError, compute_skill_digest, skill_activates,
+from forgeproof.lab.skills import (DeclarativeSkill, SkillValidationError, compute_skill_digest, skill_activates, validate_skill_schema,
                                    validate_skill_composition)
 
-from .common import LocalError, sign, verify
+from .common import LocalError, sign, traced, verify
 from .proposer import scrubbed_env
 from .workspace import Workspace
 
@@ -158,13 +159,12 @@ def skills_prompt(ws: Workspace, text: str, *, max_chars: int = 3000) -> str:
     for data in approved_skills(ws):
         if any(n.casefold() in folded for n in data["negative_examples"]):
             continue
-        if not _one_unbounded_repeat(data["trigger_pattern"]):
-            continue
         try:
-            if not skill_activates(_skill_from(data), text):  # bounded input, ReDoS-screened pattern
-                continue
+            validate_skill_schema(_skill_from(data))
         except SkillValidationError:
             continue
+        if not _trigger_shape_ok(data["trigger_pattern"]) or not _safe_search(data["trigger_pattern"], [text[:4000]]):
+            continue  # None (timeout) and False both mean: do not activate
         parts.append(f"[skill {data['skill_id']} v{data['version']}]\n{data['body_text']}")
     if not parts:
         return ""
@@ -207,15 +207,34 @@ def _trajectory_prompt(rows: list[dict], token_budget: int) -> str:
         f"Hold reasons seen: {', '.join(holds) or 'none'}\nRecent tasks:\n" + "\n".join(tasks) + "\n\n"
         "Reply with a single JSON object and nothing else, with exactly these keys:\n"
         '{"skill_id": "lowercase-id", "domain": "short area", "trigger_pattern": "simple regex for tasks that '
-        'benefit (no nested quantifiers, no backreferences, under 200 characters)", "negative_examples": ["task '
+        'benefit (simple: few repeats, no nested quantifiers, no backreferences, under 200 characters)", "negative_examples": ["task '
         'texts the trigger must NOT match"], "body_text": "the guidance"}\n'
         f"body_text must fit in about {token_budget} tokens in total with other skills. Do not include secrets.")
 
 
-def _one_unbounded_repeat(pattern: str) -> bool:
-    """True when the trigger has at most one repeat that can match more than once (bounded or not) and no
-    conditional or back reference. The library check misses sequential repeats such as `.*.*.*X` and `.{0,999}`
-    chains, which are polynomial on CPython's `re` (no match timeout). Unknown opcodes are refused."""
+_MATCH_CODE = ("import json,re,sys\nd=json.load(sys.stdin)\nprint(1 if any(re.search(d['p'], t) for t in d['t']) else 0)")
+_STRESS = ("a" * 4000, "a " * 2000, "fix x in src/a.py with tests/test_a.py " * 100, "1" * 4000)
+
+
+def _safe_search(pattern: str, texts, timeout: float = 2.0) -> bool | None:
+    """Run the regex in a child process with a hard time limit (CPython `re` cannot be interrupted in-process).
+    Returns None on timeout or error, which callers treat as 'does not match' / 'reject'."""
+    try:
+        done = subprocess.run([sys.executable, "-I", "-c", _MATCH_CODE], input=json.dumps({"p": pattern, "t": list(texts)}).encode(),
+                              capture_output=True, timeout=timeout)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    return done.stdout.strip() == b"1" if done.returncode == 0 else None
+
+
+def _trigger_ok(pattern: str) -> bool:
+    """Shape check (few repeats, no conditionals or unknown constructs) plus a stress run against long adversarial
+    inputs in a child process. Triggers that do not finish in time are refused."""
+    return _trigger_shape_ok(pattern) and _safe_search(pattern, _STRESS) is not None
+
+
+def _trigger_shape_ok(pattern: str) -> bool:
+    """At most 6 repeats that can match more than once, no conditional or back reference, no unknown construct."""
     from re import _constants as C, _parser as P
     count = 0
     repeats = (C.MAX_REPEAT, C.MIN_REPEAT, C.POSSESSIVE_REPEAT)
@@ -241,16 +260,32 @@ def _one_unbounded_repeat(pattern: str) -> bool:
         walk(P.parse(pattern))
     except Exception:  # invalid or unsupported pattern: refuse
         return False
-    return count <= 1
+    return count <= 6
 
 
 def propose_skill(ws: Workspace, editor: Callable[[str], str], *, token_budget: int = 800,
-                  editor_id: str | None = None) -> dict:
+                  editor_id: str | None = None, attempts: int = 2) -> dict:
+    """Ask the editor; when its skill is rejected, show it the reason and let it correct once."""
+    feedback = ""
+    for attempt in range(max(1, attempts)):
+        try:
+            return _propose_once(ws, editor, token_budget, editor_id, feedback)
+        except LocalError as error:
+            if error.code != "SKILL" or attempt + 1 >= max(1, attempts):
+                raise
+            feedback = (f"\n\nYour previous reply was rejected by validation: {error}. Reply again with one "
+                        "corrected JSON object. Keep the trigger_pattern simple: few repeats, no groups that repeat, no "
+                        "conditionals.")
+    raise AssertionError("unreachable")
+
+
+def _propose_once(ws: Workspace, editor: Callable[[str], str], token_budget: int, editor_id: str | None,
+                  feedback: str) -> dict:
     rows = read_trajectories(ws)
     if len(rows) < 3:
         raise LocalError(f"need at least 3 trajectories, have {len(rows)}", "NOT_ENOUGH_DATA")
     try:
-        reply = editor(_trajectory_prompt(rows, token_budget))
+        reply = editor(_trajectory_prompt(rows, token_budget) + feedback)
     except LocalError:
         raise
     except Exception as exc:  # the editor is injected; any failure is an editor failure
@@ -266,8 +301,9 @@ def propose_skill(ws: Workspace, editor: Callable[[str], str], *, token_budget: 
         raise LocalError("skill fields have the wrong types or skill_id is not [a-z0-9_-]{1,64}", "SKILL")
     if _screen(data["body_text"]) is None or _screen(data["trigger_pattern"]) is None:
         raise LocalError("skill text contains credential-like material", "SKILL")
-    if not _one_unbounded_repeat(data["trigger_pattern"]):
-        raise LocalError("trigger_pattern has more than one unbounded repeat (ReDoS risk)", "SKILL")
+    if not _trigger_ok(data["trigger_pattern"]):
+        raise LocalError("trigger_pattern is too repeat-heavy or did not finish a stress match in time (ReDoS risk)",
+                         "SKILL")
     skill = DeclarativeSkill(skill_id=data["skill_id"], version=SKILL_VERSION, source_version=f"local-{len(rows)}",
                              domain=data["domain"], trigger_pattern=data["trigger_pattern"],
                              negative_examples=tuple(neg), body_text=data["body_text"],
@@ -297,7 +333,7 @@ def approve_skill(ws: Workspace, skill_id: str, reviewer: str) -> dict:
     entry = _read_json(pending)
     if entry is None:
         raise LocalError(f"no pending skill {skill_id}", "SKILL")
-    if not _one_unbounded_repeat(entry["skill"]["trigger_pattern"]):
+    if not _trigger_ok(entry["skill"]["trigger_pattern"]):
         raise LocalError("trigger_pattern is too repeat-heavy (ReDoS risk)", "SKILL")
     if str(entry.get("proposed_by") or "").strip().casefold() == reviewer.casefold():
         raise LocalError("reviewer must not be the editor that proposed the skill", "SELF_APPROVAL")
@@ -396,8 +432,9 @@ class OpenCodeEditor:
         command = [self.binary, "run", "--agent", self.agent] + (["--model", self.model] if self.model else [])
         with tempfile.TemporaryDirectory(prefix="forgeproof-editor-") as empty:
             try:
-                done = subprocess.run(command + [prompt], cwd=empty, env=scrubbed_env(), capture_output=True,
-                                      stdin=subprocess.DEVNULL, timeout=self.timeout_s)
+                with traced("editor", self.model):
+                    done = subprocess.run(command + [prompt], cwd=empty, env=scrubbed_env(), capture_output=True,
+                                          stdin=subprocess.DEVNULL, timeout=self.timeout_s)
             except subprocess.TimeoutExpired as exc:
                 raise LocalError(f"editor timed out after {self.timeout_s}s", "EDITOR") from exc
             except OSError as exc:

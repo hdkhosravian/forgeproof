@@ -62,6 +62,18 @@ def _metrics(packet: Path) -> dict:
     return {"complexity": float(lines), "latency_ms": float(ms), "patch_lines": lines, "duration_ms": ms}
 
 
+def _touches(packet: Path | None) -> list[str]:
+    path = packet / "build.json" if packet else None
+    return list(json.loads(path.read_text())["body"].get("touches", [])) if path and path.exists() else []
+
+
+def _checks(packet: Path | None) -> list[dict]:
+    path = packet / "receipt.json" if packet else None
+    if not path or not path.exists():
+        return []
+    return [{"id": c["id"], "exit_code": c["exit_code"]} for c in json.loads(path.read_text())["body"]["after"]["results"]]
+
+
 def _cell_runner(ws, base: str, patches: dict[str, bytes], files: dict[str, bytes], command: str):
     def run(subject: str, test: str) -> tuple[str, str]:
         with tempfile.TemporaryDirectory(prefix="forgeproof-diag-") as raw:
@@ -232,8 +244,9 @@ def run_team(ws, *, text: str, scope: list[str] | None, candidates: list[Candida
             record({"task": r["task"], "text": text, "candidate": lab, "strategy": r["family"], "family": r["family"],
                     "proposer": next((c.proposer.kind + ":" + lab for c in candidates if c.label == lab), "challenger:" + lab),
                     "mode": mode,
-                    "status": r["status"], "effect": r["effect"], "touches": [], "patch_lines": r["metrics"]["patch_lines"],
-                    "duration_ms": r["metrics"]["duration_ms"], "checks": []})
+                    "status": r["status"], "effect": r["effect"], "touches": _touches(r["packet_path"]),
+                    "patch_lines": r["metrics"]["patch_lines"], "duration_ms": r["metrics"]["duration_ms"],
+                    "checks": _checks(r["packet_path"])})
     store.close()
     return summary
 

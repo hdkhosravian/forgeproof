@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import secrets
 import sys
 from pathlib import Path
@@ -81,6 +82,27 @@ def _lab(ws: Workspace, args) -> dict:
     return lab.evaluate_library(ws, tasks, run_arm)
 
 
+def _trace(ws: Workspace) -> dict:
+    """Model calls by role and model, wall time, and the highest number running at the same moment."""
+    path = ws.root / "trace.jsonl"
+    calls = [json.loads(x) for x in path.read_text().splitlines() if x.strip()] if path.exists() else []
+    by: dict[str, dict] = {}
+    for c in calls:
+        key = f"{c['role']}|{c['model']}"
+        row = by.setdefault(key, {"role": c["role"], "model": c["model"], "calls": 0, "failed": 0, "seconds": 0.0})
+        row["calls"] += 1
+        row["failed"] += 0 if c["ok"] else 1
+        row["seconds"] = round(row["seconds"] + c["end"] - c["start"], 1)
+    edges = sorted([(c["start"], 1) for c in calls] + [(c["end"], -1) for c in calls])
+    live = peak = 0
+    for _, d in edges:
+        live += d
+        peak = max(peak, live)
+    span = round(max((c["end"] for c in calls), default=0) - min((c["start"] for c in calls), default=0), 1)
+    return {"calls": len(calls), "peak_concurrent": peak, "wall_seconds": span,
+            "by_role_and_model": sorted(by.values(), key=lambda r: (r["role"], r["model"]))}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="forgeproof", description=__doc__)
     sub = parser.add_subparsers(dest="op", required=True)
@@ -120,6 +142,7 @@ def main(argv: list[str] | None = None) -> int:
     le = ls.add_parser("eval", help="run every task with the library off and on, then compare")
     le.add_argument("--tasks", required=True, help="JSON list of {task_id, family_id, text, scope, commands}")
     le.add_argument("--model", default="claude-agent/haiku")
+    sub.add_parser("trace", help="summarize every model call recorded for this repository")
     status = sub.add_parser("status", help="list tasks and decisions")
     verify = sub.add_parser("verify", help="verify a packet directory")
     verify.add_argument("packet")
@@ -129,6 +152,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         ws = _workspace()
+        os.environ.setdefault("FORGEPROOF_TRACE", str(ws.root / "trace.jsonl"))
         if args.op == "init":
             ws.init(commands=args.command, scope=args.scope, protected=args.protect, force=args.force)
             _print({"initialized": str(ws.root), "next": "forgeproof run --task '...'"})
@@ -144,6 +168,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if result["status"] == "PUBLISHED" else 3
         elif args.op == "team":
             _print(_team(ws, args))
+        elif args.op == "trace":
+            _print(_trace(ws))
         elif args.op == "lab":
             _print(_lab(ws, args))
         elif args.op == "status":

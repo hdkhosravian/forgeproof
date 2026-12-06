@@ -51,12 +51,32 @@ class LabBase(unittest.TestCase):
 class ReviewFixesTest(LabBase):
     def test_sequential_unbounded_repeats_are_rejected(self):
         self.seed()
-        with self.assertRaisesRegex(LocalError, "unbounded"):
+        with self.assertRaisesRegex(LocalError, "ReDoS"):
             lab.propose_skill(self.ws, lambda p: reply(trigger_pattern=".*.*.*.*.*ZZZ"))
+
+    def test_a_rejected_skill_gets_one_correction_with_the_reason(self):
+        self.seed()
+        prompts = []
+
+        def editor(prompt):
+            prompts.append(prompt)
+            return reply(trigger_pattern=".*.*.*ZZZ") if len(prompts) == 1 else reply()
+        entry = lab.propose_skill(self.ws, editor)
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("rejected by validation", prompts[1])
+        self.assertEqual(entry["skill"]["skill_id"], "fix-arith")
+
+    def test_a_realistic_multi_repeat_trigger_is_accepted_and_matches(self):
+        self.seed()
+        trig = r"^(Fix )?\w+ in src/\w+\.py .*(wrong|drops).*tests/test_\w+\.py"
+        lab.propose_skill(self.ws, lambda p: reply(trigger_pattern=trig))
+        lab.approve_skill(self.ws, GOOD_SKILL["skill_id"], "alice")
+        self.assertIn("fix-arith", lab.skills_prompt(self.ws, "clamp in src/m.py is wrong; tests/test_m.py fails"))
+        self.assertEqual(lab.skills_prompt(self.ws, "rename a variable somewhere"), "")
 
     def test_bounded_repeat_chains_and_conditionals_are_rejected(self):
         self.seed()
-        for pat in (".{0,999}.{0,999}.{0,999}ZZZ", r"(a)?(?(1)b|c)"):
+        for pat in (".{0,999}.{0,999}.{0,999}ZZZ", ".*.*.*.*.*ZZZ", r"(a)?(?(1)b|c)"):
             with self.assertRaises(LocalError, msg=pat):
                 lab.propose_skill(self.ws, lambda p, pat=pat: reply(trigger_pattern=pat))
 

@@ -6,7 +6,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from .common import LocalError, git, git_env
+from .common import LocalError, git, git_env, traced
 
 
 class StaticProposer:
@@ -59,8 +59,9 @@ class OpenCodeProposer:
         command = [self.binary, "run", "--agent", self.agent] + (["--model", self.model] if self.model else [])
         command.append(_prompt(text, scope, protected))
         try:
-            done = subprocess.run(command, cwd=str(workdir), env=scrubbed_env(), capture_output=True,
-                                  stdin=subprocess.DEVNULL, timeout=self.timeout_s)
+            with traced("proposer", self.model, task):
+                done = subprocess.run(command, cwd=str(workdir), env=scrubbed_env(), capture_output=True,
+                                      stdin=subprocess.DEVNULL, timeout=self.timeout_s)
         except subprocess.TimeoutExpired as exc:
             raise LocalError(f"proposer timed out after {self.timeout_s}s", "PROPOSER", "HOLD_PROPOSER") from exc
         if done.returncode != 0:

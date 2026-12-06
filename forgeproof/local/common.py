@@ -1,9 +1,13 @@
 """Git, patch, scope, hashing and signing helpers for local mode. No fixture assumptions."""
 from __future__ import annotations
 
+import contextlib
+import time
+
 import fnmatch
 import hashlib
 import io
+import json
 import os
 import re
 import signal
@@ -200,3 +204,25 @@ def verify(public: bytes, purpose: str, body: dict, signature_hex: str) -> None:
         ed25519_verify(public, bytes.fromhex(signature_hex), signing_input(purpose, body))
     except ValueError as exc:
         raise LocalError(f"invalid {purpose} signature", "SIGNATURE") from exc
+
+
+@contextlib.contextmanager
+def traced(role: str, model: str | None, label: str = ""):
+    """Append one line per model call to the file named by FORGEPROOF_TRACE (no prompt text, no output)."""
+    started, ok = time.time(), False
+    try:
+        yield
+        ok = True
+    finally:
+        path = os.environ.get("FORGEPROOF_TRACE")
+        if path:
+            line = json.dumps({"role": role, "model": model or "default", "label": label[:80], "start": round(started, 3),
+                               "end": round(time.time(), 3), "ok": ok}, sort_keys=True) + "\n"
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+                try:
+                    os.write(fd, line.encode())
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
