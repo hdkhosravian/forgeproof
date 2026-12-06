@@ -1,0 +1,70 @@
+{
+ "kind": "fix",
+ "tasks": [
+  {
+   "id": "intervals",
+   "what": "merge_intervals in src/intervals.py",
+   "ref": [
+    "intervals.py"
+   ],
+   "phase": "train"
+  },
+  {
+   "id": "csvline",
+   "what": "parse_csv_line in src/csvline.py",
+   "ref": [
+    "csvline.py"
+   ],
+   "phase": "train"
+  },
+  {
+   "id": "ttlcache",
+   "what": "the TTLCache class in src/ttlcache.py",
+   "ref": [
+    "ttlcache.py"
+   ],
+   "phase": "train"
+  },
+  {
+   "id": "toposort",
+   "what": "topo_sort in src/toposort.py",
+   "ref": [
+    "toposort.py"
+   ],
+   "phase": "train"
+  },
+  {
+   "id": "ranges",
+   "what": "satisfies in src/ranges.py",
+   "ref": [
+    "ranges.py"
+   ],
+   "phase": "held"
+  },
+  {
+   "id": "bucket",
+   "what": "the TokenBucket class in src/bucket.py",
+   "ref": [
+    "bucket.py"
+   ],
+   "phase": "held"
+  },
+  {
+   "id": "wrap",
+   "what": "wrap_text in src/wrap.py",
+   "ref": [
+    "wrap.py"
+   ],
+   "phase": "held"
+  },
+  {
+   "id": "invoice",
+   "what": "total_cents in src/invoice.py and to_cents in src/money.py (both may need changes)",
+   "ref": [
+    "money.py",
+    "invoice.py"
+   ],
+   "phase": "held"
+  }
+ ]
+}

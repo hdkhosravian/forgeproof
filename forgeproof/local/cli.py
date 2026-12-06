@@ -46,6 +46,7 @@ def _team(ws: Workspace, args) -> dict:
         selector=mk("selector", args.reviewer_model),
         challenger=(lambda extra_text: Strategy(OpenCodeProposer(p["agent"], models[-1], p["timeout_s"]), "minimal",
                                                 extra_text)) if args.mode == "extreme" else None,
+        breaker=None if getattr(args, "no_breakers", False) else mk("breaker", getattr(args, "breaker_model", models[-1])),
         waves=args.waves, record=record, commands=args.check or None,
         challenger_model=models[-1] if args.mode == "extreme" else None)
 
@@ -126,6 +127,9 @@ def main(argv: list[str] | None = None) -> int:
     team.add_argument("--reviewer-model", default="claude-agent/fable", help="must differ from every candidate model")
     team.add_argument("--waves", type=int, default=2, help="extreme mode challenge waves")
     team.add_argument("--check", action="append", default=[], help="override the configured checks for this task")
+    team.add_argument("--breaker-model", default="claude-agent/sonnet",
+                      help="model for the breakers that attack each candidate")
+    team.add_argument("--no-breakers", action="store_true")
     team.add_argument("--no-diagnostics", action="store_true")
     team.add_argument("--no-review", action="store_true")
     team.add_argument("--intent")

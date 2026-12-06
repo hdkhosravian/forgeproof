@@ -41,6 +41,20 @@ class FakeRole(OpenCodeRole):
 PICK_A = FakeRole("selector", "m9", reply="VERDICT: a")
 
 
+class Breaker(FakeRole):
+    """Writes a test only into copies whose implementation matches `marker` (it 'found' that candidate's bug)."""
+
+    def __init__(self, model, marker, test):
+        super().__init__("breaker", model)
+        self.marker, self.test = marker, test
+
+    def __call__(self, prompt, cwd=None):
+        if self.marker in (Path(cwd) / "src/calc.py").read_text():
+            (Path(cwd) / "fp_diag").mkdir(exist_ok=True)
+            (Path(cwd) / "fp_diag" / "break_1.py").write_bytes(self.test)
+        return "DONE"
+
+
 class TeamTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(dir=os.path.realpath(tempfile.gettempdir()))
@@ -71,7 +85,7 @@ class TeamTest(unittest.TestCase):
         self.assertEqual((out["status"], out["winner"]), ("SELECTED", "b"))
         self.assertEqual(out["candidates"]["a"]["metrics"]["diag_fail"], 1.0)
         self.assertEqual(out["candidates"]["b"]["metrics"]["diag_fail"], 0.0)
-        self.assertEqual(out["diagnostics"]["discriminating"]["a~b"], ["check_1.py"])
+        self.assertEqual(out["diagnostics"]["discriminating"]["a~b"], ["diag.check_1.py"])
         self.assertEqual(out["review"]["verdict"], "ACCEPT")
         applied = apply_packet(self.ws, Path(out["winner_packet"]))
         self.assertEqual(applied["files"], ["src/calc.py"])
@@ -111,7 +125,9 @@ class TeamTest(unittest.TestCase):
                         diagnostics=FakeRole("diagnostic_author", "m3", files={"d.py": DIAG}),
                         reviewer=FakeRole("reviewer", "m9"), challenger_model="m4",
                         challenger=lambda extra: StaticProposer(patch("abs(a) + abs(b) + 0 * a")))
-        self.assertEqual(out["candidates"]["a"]["metrics"]["diag_fail"], 1.0)
+        # Every candidate fails d.py, so it is suspect (wrong test or shared fault) and ranks nobody.
+        self.assertEqual(out["diagnostics"]["suspect"], ["diag.d.py"])
+        self.assertEqual(out["candidates"]["a"]["metrics"]["diag_fail"], 0.0)
         self.assertFalse(out["extreme"]["waves"][0]["improved"])
         self.assertEqual(out["winner"], "a")
 
@@ -142,6 +158,28 @@ class TeamTest(unittest.TestCase):
         out = self.team(cands, mode="standard")
         self.assertEqual(out["winner"], "a")
         self.assertTrue(out["candidates"]["b"]["status"].startswith("ERROR_") or out["candidates"]["b"]["status"].startswith("HOLD"))
+
+    def test_a_validated_breaker_test_ranks_the_broken_candidate_down(self):
+        cands = [self.cand("a", "minimal", "abs(a) + abs(b)", "m1"), self.cand("b", "defensive", "a + b + 0", "m2")]
+        out = self.team(cands, breaker=Breaker("m5", "abs(", DIAG), selector=PICK_A)
+        self.assertEqual(out["candidates"]["a"]["metrics"]["break_fail"], 1.0)
+        self.assertEqual(out["candidates"]["b"]["metrics"]["break_fail"], 0.0)
+        self.assertEqual(out["winner"], "b")
+        self.assertTrue((self.ws.root / "teams" / out["team"] / "tests" / "a.break_1.py").exists())
+        self.assertTrue((self.ws.root / "teams" / out["team"] / "matrix.json").exists())
+
+    def test_a_test_every_candidate_fails_is_suspect_and_not_counted(self):
+        never = b"import sys\nsys.exit(1)\n"
+        cands = [self.cand("a", "minimal", "a + b", "m1"), self.cand("b", "defensive", "a + b + 0", "m2")]
+        out = self.team(cands, diagnostics=FakeRole("diagnostic_author", "m3", files={"bad.py": never}), selector=PICK_A)
+        self.assertEqual(out["diagnostics"]["suspect"], ["diag.bad.py"])
+        self.assertEqual(out["candidates"]["a"]["metrics"]["evidence_fail"], 0.0)
+
+    def test_reviewer_concerns_are_visible_in_the_status(self):
+        cands = [self.cand("a", "minimal", "a + b", "m1"), self.cand("b", "defensive", "a + b + 0 * a", "m2")]
+        out = self.team(cands, reviewer=FakeRole("reviewer", "m9", reply="VERDICT: CONCERNS"),
+                        selector=PICK_A)
+        self.assertEqual(out["status"], "SELECTED_REVIEW_CONCERNS")
 
     def test_the_reviewer_cannot_share_a_model_with_a_candidate(self):
         cands = [self.cand("a", "minimal", "a + b", "m1"), self.cand("b", "defensive", "sum((a, b))", "m2")]

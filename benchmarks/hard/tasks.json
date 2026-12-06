@@ -1,0 +1,53 @@
+{
+ "kind": "implement",
+ "tasks": [
+  {
+   "id": "calc",
+   "what": "evaluate in src/calc.py",
+   "ref": [
+    "calc.py"
+   ],
+   "phase": "train"
+  },
+  {
+   "id": "globmatch",
+   "what": "glob_match in src/globmatch.py",
+   "ref": [
+    "globmatch.py"
+   ],
+   "phase": "train"
+  },
+  {
+   "id": "bignum",
+   "what": "add, sub, mul and cmp in src/bignum.py",
+   "ref": [
+    "bignum.py"
+   ],
+   "phase": "train"
+  },
+  {
+   "id": "cronnext",
+   "what": "cron_next in src/cronnext.py",
+   "ref": [
+    "cronnext.py"
+   ],
+   "phase": "held"
+  },
+  {
+   "id": "jsonparse",
+   "what": "parse_json in src/jsonparse.py",
+   "ref": [
+    "jsonparse.py"
+   ],
+   "phase": "held"
+  },
+  {
+   "id": "linediff",
+   "what": "diff_lines, apply_diff and unified in src/linediff.py",
+   "ref": [
+    "linediff.py"
+   ],
+   "phase": "held"
+  }
+ ]
+}
