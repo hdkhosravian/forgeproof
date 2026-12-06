@@ -78,6 +78,10 @@ def _h2(ws: Workspace, args) -> dict:
         tree = release.current(ws)
         return {"release": str(tree) if tree else None,
                 "files": sorted(str(f.relative_to(tree)) for f in tree.rglob("*") if f.is_file()) if tree else []}
+    if args.h2_op == "run":
+        from ..h2.live import run_live
+        return run_live(ws, text=args.task, scope=args.scope or None, k_max=args.k_max, budget_s=args.budget_s,
+                        solver_model=args.solver_model, improver_model=args.improver_model, intent=args.intent)
     from ..h2.lab import run_lab
     return run_lab(Path(args.tasks), Path(args.out), k=args.k, mode=args.mode, solver_model=args.solver_model,
                    improver_model=args.improver_model, library_off=args.library_off)
@@ -191,7 +195,7 @@ def main(argv: list[str] | None = None) -> int:
     le = ls.add_parser("eval", help="run every task with the library off and on, then compare")
     le.add_argument("--tasks", required=True, help="JSON list of {task_id, family_id, text, scope, commands}")
     le.add_argument("--model", default="claude-agent/haiku")
-    h2 = sub.add_parser("h2", help="upstream Harness² harness learning (ADR 0017): lab, approve, show, revoke")
+    h2 = sub.add_parser("h2", help="upstream Harness² harness learning (ADR 0017): lab, run, approve, show, revoke")
     hs = h2.add_subparsers(dest="h2_op", required=True)
     hl = hs.add_parser("lab", help="run Harness² task streams; adopted harnesses land in a pending library")
     hl.add_argument("--tasks", required=True, help="task-set JSON (see forgeproof/h2/adapter.py)")
@@ -201,6 +205,14 @@ def main(argv: list[str] | None = None) -> int:
     hl.add_argument("--solver-model", default="claude-agent/haiku")
     hl.add_argument("--improver-model", default="claude-agent/haiku")
     hl.add_argument("--library-off", action="store_true", help="matched arm: no library carried between tasks")
+    hr = hs.add_parser("run", help="one live Harness² step on a task here, then the signed pipeline")
+    hr.add_argument("--task", required=True)
+    hr.add_argument("--scope", action="append", default=[])
+    hr.add_argument("--k-max", type=int, default=3, help="escalate to this k once when k=1 fails the owner checks")
+    hr.add_argument("--budget-s", type=int, default=3600, help="wall-time budget; escalation needs half of it left")
+    hr.add_argument("--solver-model", default="claude-agent/haiku")
+    hr.add_argument("--improver-model", default="claude-agent/haiku")
+    hr.add_argument("--intent")
     ha = hs.add_parser("approve", help="sign a harness tree (e.g. a library entry's harness/) as the release")
     ha.add_argument("tree")
     ha.add_argument("--reviewer", required=True)

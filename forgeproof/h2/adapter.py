@@ -114,7 +114,8 @@ class ForgeproofAdapter:
     """Upstream BenchmarkAdapter. Executes the `forgeproof-worker` OpenCode agent with a rendered harness."""
 
     def __init__(self, task_set: Path, root: Path, *, solver_model: str = "claude-agent/haiku",
-                 improver_model: str = "claude-agent/haiku", timeout: int = 1800, launcher=None):
+                 improver_model: str = "claude-agent/haiku", timeout: int = 1800, launcher=None,
+                 code_policy: str = "allow", base_tree: Path | None = None):
         self.name, tasks = load_task_set(task_set)
         self.by_id = {t.id: t for t in tasks}
         self.root = Path(root).resolve()
@@ -129,8 +130,12 @@ class ForgeproofAdapter:
             channels={"proposer": channel, "selector": channel}, domain_word="codebase area",
             leak_globs=tuple(f"**/{n}" for n in sealed_names) + ("sealed/**",), allow_subagents=True)
         self.execution_count = 0
+        self.code_policy = code_policy  # "frozen": no new or changed code files (live runs on a real repository)
         if not (self.base_harness() / "systemprompt.md").is_file():
-            write_base(self.base_harness())
+            if base_tree:
+                shutil.copytree(base_tree, self.base_harness())
+            else:
+                write_base(self.base_harness())
 
     # --- tasks -------------------------------------------------------------------------------------------------
     def tasks(self, split: str = "all") -> list[str]:
@@ -153,7 +158,18 @@ class ForgeproofAdapter:
         return self.root / "base_harness"
 
     def validate_tree(self, harness: dict[str, str]) -> None:
-        return None  # upstream core validates the OpenCode surface; scripts and plugins are gated at release time
+        """Upstream validates the OpenCode surface. With the frozen policy, code (any non-Markdown file) must match the
+        base harness: new scripts and plugins need owner approval before they run on a real repository."""
+        if self.code_policy != "frozen":
+            return
+        from harness2.core import tree
+        from harness2.substrate.opencode import OPENCODE_SURFACE
+        base = tree.read_tree(OPENCODE_SURFACE, self.base_harness())
+        changed = sorted(rel for rel, text in harness.items() if not rel.endswith(".md") and base.get(rel) != text)
+        changed += sorted(rel for rel in base if not rel.endswith(".md") and rel not in harness)
+        if changed:
+            raise ValueError("This run may not add, change or remove scripts or plugins (they need owner approval "
+                             f"first): {', '.join(changed)}. Express the change in Markdown components instead.")
 
     # --- execution ---------------------------------------------------------------------------------------------
     def execute(self, task_id: str, harness_dir: Path | None, run_id: str, *, timeout: int | None = None) -> Path:
@@ -167,7 +183,8 @@ class ForgeproofAdapter:
         for step in (("init", "-q"), ("add", "-A"),
                      ("-c", "user.name=forgeproof", "-c", "user.email=forgeproof@local", "commit", "-qm", "base")):
             git(*step, cwd=ws)
-        base = git("rev-parse", "HEAD", cwd=ws).decode().strip()  # the agent can run git, so never trust HEAD later
+        base = git("rev-parse", "HEAD", cwd=ws).decode().strip()
+        shutil.copytree(ws / ".git", run_dir / "git-base")  # the agent can run git: restore .git before reading it
         rendered = render_harness(harness_dir or self.base_harness(), ws)
         self.execution_count += 1
         started = time.time()
@@ -176,34 +193,33 @@ class ForgeproofAdapter:
             self.launcher(task, ws, run_dir, int(timeout or self.timeout))
         except Exception as exc:  # a dead rollout is recorded, never raised (upstream contract)
             error = f"{type(exc).__name__}: {exc}"
+        shutil.rmtree(ws / ".git", ignore_errors=True)
+        (run_dir / "git-base").rename(ws / ".git")
         unrender_harness(ws, rendered)
-        git("reset", "-q", "--soft", base, cwd=ws)
-        git("add", "-A", cwd=ws)
+        _git(ws, "add", "-A")
         paths = _changed(ws, base)
         outside = [p for p in paths if not in_scope(p, task.scope) or (task.protected and in_scope(p, task.protected))]
-        if outside:  # owner checks and scoring never see edits outside the scope (for example weakened tests)
-            literal = [f":(literal){p}" for p in outside]
-            git("reset", "-q", base, "--", *literal, cwd=ws)
-            tracked = set(git("ls-tree", "-r", "-z", "--name-only", base, "--", *literal, cwd=ws).decode().split("\0")) - {""}
-            if tracked:
-                git("checkout", "-q", base, "--", *[f":(literal){p}" for p in sorted(tracked)], cwd=ws)
-            for rel in set(outside) - tracked:
-                (ws / rel).unlink(missing_ok=True)
-            git("add", "-A", cwd=ws)
-            paths = _changed(ws, base)
-            if any(not in_scope(p, task.scope) or (task.protected and in_scope(p, task.protected)) for p in paths):
-                raise RuntimeError(f"could not revert out-of-scope edits in {run_dir}")  # fail closed
-        patch = git("diff", "--cached", "--binary", "--no-color", base, cwd=ws)
+        paths = [p for p in paths if p not in outside]  # out-of-scope edits (for example weakened tests) are dropped
+        patch = _git(ws, "diff", "--cached", "--binary", "--no-color", base, "--",
+                     *[f":(literal){p}" for p in paths]) if paths else b""
         (run_dir / "patch.diff").write_bytes(patch)
+        # Owner checks run on a fresh export with only the in-scope patch, never in the agent's workspace.
+        clean = Path(tempfile.mkdtemp(prefix="fp-h2-check-"))
         home = Path(tempfile.mkdtemp(prefix="fp-h2-home-"))
         try:
-            checks = [{"command": c, **run_command(c, ws, task.check_timeout, home)} for c in task.checks]
+            _export(task, clean)
+            applied = not patch or subprocess.run(["git", "apply", "--whitespace=nowarn", "-"], input=patch, cwd=clean,
+                                                  capture_output=True).returncode == 0
+            if not applied:
+                error = error or "patch did not apply to a fresh export"
+            checks = [{"command": c, **run_command(c, clean, task.check_timeout, home)} for c in task.checks]
         finally:
             shutil.rmtree(home, ignore_errors=True)
+            shutil.rmtree(clean, ignore_errors=True)
         summary = {"task": task_id, "run_id": run_id, "error": error, "wall_s": round(time.time() - started, 1),
                    "paths": paths, "outside_scope": outside, "patch_bytes": len(patch),
                    "checks": [{k: c[k] for k in ("command", "exit_code", "timed_out", "duration_ms")} for c in checks],
-                   "checks_passed": bool(checks) and not outside and all(c["exit_code"] == 0 for c in checks)}
+                   "checks_passed": applied and bool(checks) and not outside and all(c["exit_code"] == 0 for c in checks)}
         (run_dir / "checks.txt").write_text(_checks_text(checks, outside))
         (run_dir / "summary.json").write_text(json.dumps(summary, indent=2))
         return run_dir
@@ -331,8 +347,13 @@ def unrender_harness(ws: Path, rendered: list[str]) -> None:
             shutil.rmtree(d, ignore_errors=True)
 
 
+def _git(ws: Path, *args: str) -> bytes:
+    """git with repository hooks and fsmonitor off (the workspace was in model hands)."""
+    return git("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false", *args, cwd=ws)
+
+
 def _changed(ws: Path, base: str) -> list[str]:
-    out = git("-c", "core.quotePath=false", "diff", "--cached", "--name-only", "-z", "--no-renames", base, cwd=ws)
+    out = _git(ws, "diff", "--cached", "--name-only", "-z", "--no-renames", base)
     return [p for p in out.decode().split("\0") if p]
 
 
@@ -359,7 +380,8 @@ def _counts(output: str) -> tuple[int, int]:
         return sum(int(p) for p, _ in cargo), sum(int(f) for _, f in cargo)
     ran = re.findall(r"^Ran (\d+) tests?", output, re.M)  # unittest
     if ran:
-        bad = sum(int(n) for n in re.findall(r"(?:failures|errors)=(\d+)", output.rsplit("Ran ", 1)[-1]))
+        bad = sum(int(n) for n in re.findall(r"(?:failures|errors|skipped|expected failures|unexpected successes)=(\d+)",
+                                             output.rsplit("Ran ", 1)[-1]))  # only plain passes count
         return int(ran[-1]) - bad, bad
     passed = sum(int(m.group(1)) for m in re.finditer(r"(\d+) passed", output))
     failed = sum(int(m.group(1)) for m in re.finditer(r"(\d+) failed", output))

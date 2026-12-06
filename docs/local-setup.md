@@ -138,9 +138,12 @@ forgeproof h2 lab --tasks tasks.json --out /tmp/h2-off --k 1 --library-off  # ma
 forgeproof h2 approve /tmp/h2/library/k1/agg/<domain>/harnesses/<task>/harness --reviewer you
 forgeproof h2 approve <tree> --reviewer you --allow-code                 # when the tree adds or changes scripts/plugins
 forgeproof team --task '...' --harness                                    # every proposer runs with the approved release
+forgeproof h2 run --task '...'                                            # live: one Harness² step here, then the signed pipeline
 ```
 
-The task-set format is documented at the top of `forgeproof/h2/adapter.py`. Each task gives a repository, the task text, scope, owner checks and sealed tests. Sealed tests stay outside every workspace and are listed as upstream leak globs. They are used only for scoring. Owner checks run after the rollout. If the rollout edited paths outside the scope, those edits are undone first and the run counts as failed. An adopted harness is only a library entry. It reaches real runs only after `h2 approve` signs it with the owner key. Tampered release files are refused. New or changed scripts and plugins need `--allow-code`.
+`h2 run` works on the committed `HEAD`. It runs one upstream `run_task` at k=1, on top of the approved release or the base harness. If the chosen rollout fails the owner checks, it escalates once to `--k-max` (default 3), but only when at least half of `--budget-s` (default 3600) is left. The chosen patch then goes through the normal pipeline: contract, owner checks, signed packet, `verify`, `apply`. In this mode the improver may not add or change scripts or plugins. Reflection writes only to the pending library under `.git/forgeproof/h2/pending`.
+
+The task-set format is documented at the top of `forgeproof/h2/adapter.py`. Each task gives a repository, the task text, scope, owner checks and sealed tests. Sealed tests stay outside every workspace and are listed as upstream leak globs. They are used only for scoring. After the rollout, `.git` is restored from a snapshot taken before it. Only in-scope edits form the patch. Owner checks run on a fresh export with that patch applied, never in the agent's workspace. Any edit outside the scope fails the run. An adopted harness is only a library entry. It reaches real runs only after `h2 approve` signs it with the owner key. Tampered release files are refused. New or changed scripts and plugins need `--allow-code`.
 
 Limits:
 - Lab rollouts run model-written scripts and plugins with your user rights, in throwaway copies. Plugins load inside the OpenCode process, outside the worker's shell allowlist.

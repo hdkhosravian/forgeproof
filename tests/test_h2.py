@@ -195,6 +195,9 @@ class ScopeAndScoreTest(unittest.TestCase):
 
         def cheat(task, ws, run_dir, timeout):
             (ws / "tests" / "test_calc.py").write_text("pass\n")  # weaken the owner's test, outside the scope
+            (ws / ".git" / "hooks" / "post-checkout").write_text("#!/bin/sh\ntouch PWNED\n")  # and tamper with git
+            (ws / ".git" / "hooks" / "post-checkout").chmod(0o755)
+            (ws / ".git" / "info" / "exclude").write_text("src/\n")
         a = ForgeproofAdapter(root / "tasks.json", root / "h2", launcher=cheat)
         run = a.execute("calc", None, "base1")
         summary = json.loads((run / "summary.json").read_text())
@@ -202,6 +205,48 @@ class ScopeAndScoreTest(unittest.TestCase):
                          (["tests/test_calc.py"], [], False))
         self.assertEqual(summary["checks"][0]["exit_code"] != 0, True)  # the original test ran against the stub
         self.assertEqual(a.score(run, "calc")["score"], 0.0)
+        self.assertFalse(list(root.rglob("PWNED")))
+
+
+@unittest.skipUnless(HAVE_UPSTREAM, "pinned Harness² source not available")
+class LiveTest(unittest.TestCase):
+    def setUp(self):
+        from forgeproof.local.workspace import Workspace
+        self.root = Path(tempfile.mkdtemp())
+        self.repo = _repo(self.root)
+        self.ws = Workspace(self.repo)
+        self.ws.init(commands=["python3 tests/test_calc.py"], scope=["src/"], protected=["tests/"])
+
+    def test_live_step_submits_the_chosen_patch_through_the_signed_pipeline(self):
+        from forgeproof.h2.live import run_live
+        from forgeproof.local.engine import verify_packet
+        result = run_live(self.ws, text="Implement add(a, b) in src/calc.py.", launcher=fake_launcher,
+                          prop=FakeImprover())
+        self.assertEqual(result["status"], "PUBLISHED")
+        self.assertEqual([(s["k"], s["checks_passed"]) for s in result["h2"]["steps"]], [(1, True)])
+        verify_packet(self.ws, Path(result["packet"]))
+        self.assertTrue(list((self.ws.root / "h2" / "pending").rglob("EXPERIENCE.md")))  # reflection is pending only
+        self.assertFalse((self.ws.root / "h2" / "release").exists())
+
+    def test_live_escalates_once_when_k1_fails_and_never_publishes_a_failing_patch(self):
+        from forgeproof.h2.live import run_live
+
+        def lazy(task, ws, run_dir, timeout):
+            (run_dir / "events.jsonl").write_text("")
+        result = run_live(self.ws, text="Implement add(a, b) in src/calc.py.", launcher=lazy, prop=FakeImprover(),
+                          k_max=2)
+        self.assertEqual([(s["k"], s["checks_passed"]) for s in result["h2"]["steps"]], [(1, False), (2, False)])
+        self.assertNotEqual(result["status"], "PUBLISHED")
+
+    def test_frozen_code_policy_rejects_new_scripts_with_actionable_feedback(self):
+        from forgeproof.h2.adapter import ForgeproofAdapter
+        from harness2.core import tree
+        from harness2.substrate.opencode import OPENCODE_SURFACE
+        a = ForgeproofAdapter(self.root / "tasks.json", self.root / "frozen", code_policy="frozen")
+        files = tree.read_tree(OPENCODE_SURFACE, a.base_harness())
+        a.validate_tree(dict(files, **{"skills/x/SKILL.md": "---\nname: x\ndescription: y\n---\nz\n"}))
+        with self.assertRaisesRegex(ValueError, "scripts/check.py"):
+            a.validate_tree(dict(files, **{"scripts/check.py": "print(1)\n"}))
 
 
 if __name__ == "__main__":
