@@ -80,6 +80,7 @@ class Task:
     sealed_files: dict[str, Path] = field(default_factory=dict)
     sealed_command: str = ""
     sealed_timeout: int = 900
+    sealed_expected: int = 0  # number of sealed tests; caps a forged "N passed" line
 
 
 def load_task_set(path: Path) -> tuple[str, list[Task]]:
@@ -95,7 +96,8 @@ def load_task_set(path: Path) -> tuple[str, list[Task]]:
             protected=list(t.get("protected", [])), checks=list(t.get("checks", [])),
             check_timeout=int(t.get("check_timeout", 600)),
             sealed_files={rel: (base / src).resolve() for rel, src in (sealed.get("files") or {}).items()},
-            sealed_command=sealed.get("command", ""), sealed_timeout=int(sealed.get("timeout", 900))))
+            sealed_command=sealed.get("command", ""), sealed_timeout=int(sealed.get("timeout", 900)),
+            sealed_expected=int(sealed.get("expected", 0))))
     ids = [t.id for t in tasks]
     if len(set(ids)) != len(ids) or not all(re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", i) for i in ids):
         raise ValueError("task ids must be unique, lower-case and path-safe")
@@ -165,7 +167,7 @@ class ForgeproofAdapter:
         for step in (("init", "-q"), ("add", "-A"),
                      ("-c", "user.name=forgeproof", "-c", "user.email=forgeproof@local", "commit", "-qm", "base")):
             git(*step, cwd=ws)
-        rendered = self._render(harness_dir or self.base_harness(), ws)
+        rendered = render_harness(harness_dir or self.base_harness(), ws)
         self.execution_count += 1
         started = time.time()
         error = ""
@@ -173,12 +175,21 @@ class ForgeproofAdapter:
             self.launcher(task, ws, run_dir, int(timeout or self.timeout))
         except Exception as exc:  # a dead rollout is recorded, never raised (upstream contract)
             error = f"{type(exc).__name__}: {exc}"
-        _unrender(ws, rendered)
+        unrender_harness(ws, rendered)
         git("add", "-A", cwd=ws)
-        patch = git("diff", "--cached", "--binary", "--no-color", "HEAD", cwd=ws)
-        (run_dir / "patch.diff").write_bytes(patch)
         paths = [p for p in git("diff", "--cached", "--name-only", "HEAD", cwd=ws).decode().splitlines() if p]
         outside = [p for p in paths if not in_scope(p, task.scope) or (task.protected and in_scope(p, task.protected))]
+        if outside:  # owner checks and scoring never see edits outside the scope (for example weakened tests)
+            git("reset", "-q", "HEAD", "--", *outside, cwd=ws)
+            tracked = set(git("ls-files", "--", *outside, cwd=ws).decode().splitlines())
+            if tracked:
+                git("checkout", "-q", "HEAD", "--", *sorted(tracked), cwd=ws)
+            for rel in set(outside) - tracked:
+                (ws / rel).unlink(missing_ok=True)
+            git("add", "-A", cwd=ws)
+            paths = [p for p in paths if p not in outside]
+        patch = git("diff", "--cached", "--binary", "--no-color", "HEAD", cwd=ws)
+        (run_dir / "patch.diff").write_bytes(patch)
         home = Path(tempfile.mkdtemp(prefix="fp-h2-home-"))
         try:
             checks = [{"command": c, **run_command(c, ws, task.check_timeout, home)} for c in task.checks]
@@ -187,33 +198,10 @@ class ForgeproofAdapter:
         summary = {"task": task_id, "run_id": run_id, "error": error, "wall_s": round(time.time() - started, 1),
                    "paths": paths, "outside_scope": outside, "patch_bytes": len(patch),
                    "checks": [{k: c[k] for k in ("command", "exit_code", "timed_out", "duration_ms")} for c in checks],
-                   "checks_passed": bool(checks) and all(c["exit_code"] == 0 for c in checks)}
+                   "checks_passed": bool(checks) and not outside and all(c["exit_code"] == 0 for c in checks)}
         (run_dir / "checks.txt").write_text(_checks_text(checks, outside))
         (run_dir / "summary.json").write_text(json.dumps(summary, indent=2))
         return run_dir
-
-    def _render(self, harness_dir: Path, ws: Path) -> list[str]:
-        """Render with the upstream JobBench OpenCode renderer and copy it into the workspace. The repository's own
-        AGENTS.md is kept by appending it. Returns the workspace paths written, so they can be removed again."""
-        render = Path(tempfile.mkdtemp(prefix="fp-h2-render-"))
-        try:
-            render_opencode_tree(Path(harness_dir), render / "out", {})
-            out = render / "out"
-            written = []
-            for item in sorted(out.rglob("*")):
-                if item.is_dir():
-                    continue
-                rel = item.relative_to(out).as_posix()
-                target = ws / rel
-                target.parent.mkdir(parents=True, exist_ok=True)
-                body = item.read_bytes()
-                if rel == "AGENTS.md" and target.is_file():
-                    body = body + b"\n\n# Repository instructions (from the repository's AGENTS.md)\n\n" + target.read_bytes()
-                target.write_bytes(body)
-                written.append(rel)
-            return written
-        finally:
-            shutil.rmtree(render, ignore_errors=True)
 
     def _opencode_launch(self, task: Task, ws: Path, run_dir: Path, timeout: int) -> None:
         binary = shutil.which("opencode") or str(Path.home() / ".opencode/bin/opencode")
@@ -272,13 +260,43 @@ class ForgeproofAdapter:
                 (work / rel).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(src, work / rel)
             result = run_command(task.sealed_command, work, task.sealed_timeout, home)
+            # shortcut: counts come from the output of code under test, so a patch can still forge them in-process;
+            # the expected count and the exit code bound that. Use a runner-written report if this score gates releases.
             passed, failed = _counts(result["output_tail"])
-            total = passed + failed
+            if result["exit_code"] != 0:
+                failed = max(failed, 1)  # a failing run never scores full
+            total = task.sealed_expected or passed + failed
+            passed = max(0, min(passed, total - failed))
             score = passed / total if total else float(result["exit_code"] == 0)
-            return {"score": round(score, 4), "passed": passed, "failed": failed, "exit_code": result["exit_code"]}
+            return {"score": round(score, 4), "passed": passed, "failed": failed, "exit_code": result["exit_code"],
+                    "n_passed": passed, "n_criteria": total, "all_pass": bool(total) and passed == total}
         finally:
             shutil.rmtree(work, ignore_errors=True)
             shutil.rmtree(home, ignore_errors=True)
+
+
+def render_harness(harness_dir: Path, ws: Path) -> list[str]:
+    """Render with the upstream JobBench OpenCode renderer and copy it into the workspace. The repository's own
+    AGENTS.md is kept by appending it. Returns the workspace paths written, so they can be removed again."""
+    render = Path(tempfile.mkdtemp(prefix="fp-h2-render-"))
+    try:
+        render_opencode_tree(Path(harness_dir), render / "out", {})
+        out = render / "out"
+        written = []
+        for item in sorted(out.rglob("*")):
+            if item.is_dir():
+                continue
+            rel = item.relative_to(out).as_posix()
+            target = ws / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            body = item.read_bytes()
+            if rel == "AGENTS.md" and target.is_file():
+                body = body + b"\n\n# Repository instructions (from the repository's AGENTS.md)\n\n" + target.read_bytes()
+            target.write_bytes(body)
+            written.append(rel)
+        return written
+    finally:
+        shutil.rmtree(render, ignore_errors=True)
 
 
 def _export(task: Task, target: Path) -> None:
@@ -289,7 +307,7 @@ def _export(task: Task, target: Path) -> None:
         tar.extractall(target, filter="data")
 
 
-def _unrender(ws: Path, rendered: list[str]) -> None:
+def unrender_harness(ws: Path, rendered: list[str]) -> None:
     """Undo the harness render: restore tracked files, delete the rest (including dirs the render created)."""
     tracked = set(git("ls-files", cwd=ws).decode().splitlines())
     for rel in rendered:

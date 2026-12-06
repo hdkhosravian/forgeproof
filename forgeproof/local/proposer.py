@@ -112,8 +112,8 @@ class OpenCodeProposer:
     kind = "opencode"
 
     def __init__(self, agent: str = "forgeproof-worker", model: str | None = None, timeout_s: int = 900,
-                 binary: str | None = None):
-        self.agent, self.model, self.timeout_s = agent, model, timeout_s
+                 binary: str | None = None, harness: Path | None = None):
+        self.agent, self.model, self.timeout_s, self.harness = agent, model, timeout_s, harness
         self.binary = binary or shutil.which("opencode") or str(Path.home() / ".opencode/bin/opencode")
 
     def propose(self, *, workdir: Path, task: str, text: str, scope: list[str], protected: list[str]) -> bytes:
@@ -122,18 +122,28 @@ class OpenCodeProposer:
         for step in (("init", "-q"), ("add", "-A"),
                      ("-c", "user.name=forgeproof", "-c", "user.email=forgeproof@local", "commit", "-qm", "base")):
             git(*step, cwd=workdir)
+        rendered: list[str] = []
+
+        def fresh() -> None:  # an approved Harness² release (ADR 0017): rendered after the base commit, removed before the diff
+            if self.harness:
+                from ..h2.adapter import render_harness
+                rendered[:] = render_harness(self.harness, workdir)
+        fresh()
         command = [self.binary, "run", "--archived", "--agent", self.agent] + (["--model", self.model] if self.model else [])
         command.append(_prompt(text, scope, protected))
         try:
             done = run_model(command, cwd=workdir, env=scrubbed_env(), timeout_s=self.timeout_s, role="proposer",
                              model=self.model, label=task,
                              before_retry=lambda: (git("reset", "-q", "--hard", cwd=workdir),
-                                                   git("clean", "-qfdx", cwd=workdir)))
+                                                   git("clean", "-qfdx", cwd=workdir), fresh()))
         except subprocess.TimeoutExpired as exc:
             raise LocalError(f"proposer timed out after {self.timeout_s}s", "PROPOSER", "HOLD_PROPOSER") from exc
         if done.returncode != 0:
             raise LocalError(f"proposer failed (exit {done.returncode}): "
                              f"{done.stderr.decode('utf-8', 'replace').strip()[-300:]}", "PROPOSER", "HOLD_PROPOSER")
+        if self.harness:
+            from ..h2.adapter import unrender_harness
+            unrender_harness(workdir, rendered)
         git("add", "-A", cwd=workdir)
         return git("diff", "--cached", "--binary", "--no-color", "HEAD", cwd=workdir)
 

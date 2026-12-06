@@ -128,6 +128,32 @@ A full run uses haiku for every proposer (three team candidates with different s
 
 Each delivered patch gets a 0-100 quality score: hidden tests 25, audit rules 40, error contract 15, robustness at spec-allowed sizes 10, static checks 10. The audit suites live in `benchmarks/<set>/audit/` and no role sees them; see [benchmarks/README.md](../benchmarks/README.md). The audit suites are written by us from the docstrings and can be wrong too. `--report` prints the mean and minimum score per arm. No live run with the score has been recorded yet.
 
+### Harness² harness learning (ADR 0017)
+
+`forgeproof h2` runs the pinned upstream Harness² code unchanged ([ADR 0017](adr/0017-harness2-integration.md)). Harness² edits the eight-part OpenCode harness around the model, not the model itself. The eight parts are system prompt, guardrails, memory, tool guidance, subagents, skills, scripts and plugins. The upstream source must be extracted at `.local/harness2/src/harness2-<revision>`, or `FORGEPROOF_HARNESS2` must point to it (see [the reproduction notes](reproductions/harness2.md)). By default the improver and the solver both run on `claude-agent/haiku` in the lean home.
+
+```sh
+forgeproof h2 lab --tasks tasks.json --out /tmp/h2 --k 1                 # library on: task streams per domain
+forgeproof h2 lab --tasks tasks.json --out /tmp/h2-off --k 1 --library-off  # matched arm
+forgeproof h2 approve /tmp/h2/library/k1/agg/<domain>/harnesses/<task>/harness --reviewer you
+forgeproof h2 approve <tree> --reviewer you --allow-code                 # when the tree adds or changes scripts/plugins
+forgeproof team --task '...' --harness                                    # every proposer runs with the approved release
+```
+
+The task-set format is documented at the top of `forgeproof/h2/adapter.py`. Each task gives a repository, the task text, scope, owner checks and sealed tests. Sealed tests stay outside every workspace and are listed as upstream leak globs. They are used only for scoring. Owner checks run after the rollout. If the rollout edited paths outside the scope, those edits are undone first and the run counts as failed. An adopted harness is only a library entry. It reaches real runs only after `h2 approve` signs it with the owner key. Tampered release files are refused. New or changed scripts and plugins need `--allow-code`.
+
+Limits:
+- Lab rollouts run model-written scripts and plugins with your user rights, in throwaway copies. Plugins load inside the OpenCode process, outside the worker's shell allowlist.
+- Sealed-test counts are read from the output of the code under test. The expected count and the exit code bound them, but a patch could still forge a pass inside the test process.
+
+Live evidence (2026-12-06, upstream two-task demo, Haiku as the improver):
+- Both tasks completed.
+- The editor found the planted script bug from the trajectory and fixed it.
+- Reflection wrote one library entry per task. Each entry has a per-edit verdict table (helped / no observed effect) and a transferable lesson.
+- About $0.11 at Haiku list prices. The largest prompt was 77K tokens.
+
+The first run of this demo produced no lessons. The cause: upstream builds its own Vertex channel for selection and reflection unless `selector_prop` is passed. `h2 lab` now always passes it.
+
 ## Operator tools
 
 `scripts/forgeproof_ops.py` has `keygen`, `install-trust-manifest`, `enroll-key`, `revoke-key`, `signoff`, `qualify-http` and `verify-packaging`. Custodian authentication is on by default: install the independently supplied trust manifest first, then every enroll and revoke needs a signed custodian request. Human gate sign-offs (`T040_ADR_REVIEW`, `T060_ASSISTED_PILOT`, `T102_A4_EXPERT`, `T106_RELEASE_MATRIX`) need the reviewer's own key, which this setup does not create.

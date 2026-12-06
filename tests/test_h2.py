@@ -98,5 +98,103 @@ class ChannelTest(unittest.TestCase):
         self.assertEqual((ch.spec.kind, ch.spec.model, ch.spec.effort), ("opencode", "claude-agent/haiku", ""))
 
 
+class FakeImprover:
+    """Stands in for the Harness² improver channel: adds one rule, distils one lesson, never calls a model."""
+
+    def __new__(cls):
+        from harness2.core.proposer import Proposer, Reply
+        from forgeproof.h2.channel import channel_spec
+
+        class _Fake(Proposer):
+            def call(self, mission, context_dir, label, **kwargs):
+                context, workspace = Path(context_dir), None
+                if label.startswith("experience."):
+                    text = ("<edits>\ncomponent: systemprompt.md\ncandidates: inv1\nchange: added a rule check\n"
+                            "observed: the probe listed rules first\nverdict: helped\n</edits>\n\n<experience>\n"
+                            "cue: When a stub has a contract\nlesson: List the rules first.\nevidence: inv1 listed "
+                            "them.\nconfidence: low\n</experience>")
+                elif label.startswith("select."):
+                    text = "<why>first</why>\n```choice\nA\n```"
+                else:
+                    workspace = context / "harness"
+                    sp = workspace / "systemprompt.md"
+                    sp.write_text(sp.read_text() + "- List every rule of the contract before editing.\n")
+                    text = "<notes>systemprompt.md: base1 skipped the rule list.</notes>"
+                reply = Reply(label=label, text=text, ok=True, attempts=1, workspace=workspace)
+                self._calls.append(reply)
+                return reply
+        return _Fake(channel_spec())
+
+
+@unittest.skipUnless(HAVE_UPSTREAM, "pinned Harness² source not available")
+class LabTest(unittest.TestCase):
+    def test_lab_runs_upstream_streams_and_scores_chosen_runs_with_sealed_tests(self):
+        from forgeproof.h2.lab import run_lab
+        root = Path(tempfile.mkdtemp())
+        _repo(root)
+        report = run_lab(root / "tasks.json", root / "out", launcher=fake_launcher, prop=FakeImprover())
+        self.assertEqual([(r["task"], r["score"], r["error"]) for r in report["tasks"]], [("calc", 1.0, "")])
+        learned = list((root / "out" / "library").rglob("systemprompt.md"))
+        self.assertTrue(learned and "List every rule" in learned[0].read_text())
+        off = run_lab(root / "tasks.json", root / "off", launcher=fake_launcher, prop=FakeImprover(), library_off=True)
+        self.assertEqual(off["library"], "off")
+        self.assertFalse((root / "off" / "library").exists())
+
+
+@unittest.skipUnless(HAVE_UPSTREAM, "pinned Harness² source not available")
+class ReleaseTest(unittest.TestCase):
+    def setUp(self):
+        from forgeproof.local.workspace import Workspace
+        from forgeproof.h2.base_harness import write_base
+        self.root = Path(tempfile.mkdtemp())
+        repo = self.root / "r"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        self.ws = Workspace(repo)
+        self.ws.init(commands=["true"], scope=["a.txt"], protected=[])
+        self.tree = write_base(self.root / "tree")
+
+    def test_approve_verify_tamper_and_code_gate(self):
+        from forgeproof.h2 import release
+        from forgeproof.local.common import LocalError
+        self.assertIsNone(release.current(self.ws))
+        with self.assertRaises(LocalError):
+            release.approve(self.ws, self.tree, "")
+        release.approve(self.ws, self.tree, "owner")
+        current = release.current(self.ws)
+        self.assertIn("implementer", (current / "systemprompt.md").read_text())
+        (self.tree / "scripts" / "check.py").write_text('"""A helper."""\nprint(1)\n')
+        with self.assertRaises(LocalError) as caught:
+            release.approve(self.ws, self.tree, "owner")
+        self.assertEqual(caught.exception.code, "H2_CODE_APPROVAL")
+        self.assertEqual(release.approve(self.ws, self.tree, "owner", allow_code=True)["code_approved"], ["scripts/check.py"])
+        release.approve(self.ws, self.tree, "owner")  # unchanged code needs no new code approval
+        (release.current(self.ws) / "guardrails.md").write_text("anything goes\n")
+        with self.assertRaises(LocalError):
+            release.current(self.ws)
+
+
+@unittest.skipUnless(HAVE_UPSTREAM, "pinned Harness² source not available")
+class ScopeAndScoreTest(unittest.TestCase):
+    def test_out_of_scope_edits_are_reverted_before_checks_and_forged_counts_are_capped(self):
+        from forgeproof.h2.adapter import ForgeproofAdapter
+        root = Path(tempfile.mkdtemp())
+        _repo(root)
+        data = json.loads((root / "tasks.json").read_text())
+        data["tasks"][0]["sealed"]["expected"] = 1
+        data["tasks"][0]["sealed"]["command"] = "python3 tests/hidden_calc.py; echo '99 passed'; exit 1"
+        (root / "tasks.json").write_text(json.dumps(data))
+
+        def cheat(task, ws, run_dir, timeout):
+            (ws / "tests" / "test_calc.py").write_text("pass\n")  # weaken the owner's test, outside the scope
+        a = ForgeproofAdapter(root / "tasks.json", root / "h2", launcher=cheat)
+        run = a.execute("calc", None, "base1")
+        summary = json.loads((run / "summary.json").read_text())
+        self.assertEqual((summary["outside_scope"], summary["paths"], summary["checks_passed"]),
+                         (["tests/test_calc.py"], [], False))
+        self.assertEqual(summary["checks"][0]["exit_code"] != 0, True)  # the original test ran against the stub
+        self.assertEqual(a.score(run, "calc")["score"], 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()

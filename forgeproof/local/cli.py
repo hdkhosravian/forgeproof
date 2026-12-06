@@ -32,10 +32,11 @@ def _team(ws: Workspace, args) -> dict:
     from .lab import record_trajectory, skills_prompt
     guidance = skills_prompt(ws, args.task)
     extra = f"\n\nLearned guidance (approved skills):\n{guidance}" if guidance else ""
+    harness = _harness(ws, args)
     cands = []
     for i in range(max(1, args.candidates)):
         model, family = models[i % len(models)], families[i % len(families)]
-        inner = OpenCodeProposer(p["agent"], model, p["timeout_s"])
+        inner = OpenCodeProposer(p["agent"], model, p["timeout_s"], harness=harness)
         cands.append(Candidate(f"c{i + 1}-{family}", family, Strategy(inner, family, extra), model))
     mk = lambda role, model: OpenCodeRole(role, p["agent"], model, p["timeout_s"])  # noqa: E731
     record = lambda row: record_trajectory(ws, row)  # noqa: E731
@@ -46,13 +47,40 @@ def _team(ws: Workspace, args) -> dict:
         diagnostics=None if args.no_diagnostics else mk("diagnostic_author", opt("diagnostic_model", models[-1])),
         reviewer=None if args.no_review else mk("reviewer", args.reviewer_model),
         selector=mk("selector", opt("selector_model", args.reviewer_model)),
-        challenger=(lambda extra_text: Strategy(OpenCodeProposer(p["agent"], challenger_model, p["timeout_s"]), "minimal",
+        challenger=(lambda extra_text: Strategy(OpenCodeProposer(p["agent"], challenger_model, p["timeout_s"],
+                                                                 harness=harness), "minimal",
                                                 extra_text)) if args.mode == "extreme" else None,
         breaker=None if getattr(args, "no_breakers", False) else mk("breaker", opt("breaker_model", models[-1])),
         critic=None if getattr(args, "no_critic", False) else mk("test_critic", opt("critic_model", "claude-agent/sonnet")),
         max_repairs=0 if getattr(args, "no_repair", False) else int(getattr(args, "max_repairs", 3)),
         waves=args.waves, record=record, commands=args.check or None,
         challenger_model=challenger_model if args.mode == "extreme" else None)
+
+
+def _harness(ws: Workspace, args):
+    """The approved Harness² release when --harness is given (ADR 0017); refuses to run without one."""
+    if not getattr(args, "harness", False):
+        return None
+    from ..h2 import release
+    tree = release.current(ws)
+    if tree is None:
+        raise LocalError("no approved harness; run `forgeproof h2 approve` first", "H2_RELEASE")
+    return tree
+
+
+def _h2(ws: Workspace, args) -> dict:
+    from ..h2 import release
+    if args.h2_op == "approve":
+        return release.approve(ws, Path(args.tree), args.reviewer, allow_code=args.allow_code)
+    if args.h2_op == "revoke":
+        return {"revoked": release.revoke(ws)}
+    if args.h2_op == "show":
+        tree = release.current(ws)
+        return {"release": str(tree) if tree else None,
+                "files": sorted(str(f.relative_to(tree)) for f in tree.rglob("*") if f.is_file()) if tree else []}
+    from ..h2.lab import run_lab
+    return run_lab(Path(args.tasks), Path(args.out), k=args.k, mode=args.mode, solver_model=args.solver_model,
+                   improver_model=args.improver_model, library_off=args.library_off)
 
 
 def _lab(ws: Workspace, args) -> dict:
@@ -124,6 +152,7 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--scope", action="append", default=[], help="override the allowed paths for this task")
     run.add_argument("--patch", help="use this patch file instead of a model proposer")
     run.add_argument("--intent", help="repeat the same intent to resume or replay")
+    run.add_argument("--harness", action="store_true", help="run with the approved Harness² release")
     team = sub.add_parser("team", help="several independent proposers, cross-testing, selection and review")
     team.add_argument("--task", required=True)
     team.add_argument("--scope", action="append", default=[])
@@ -148,6 +177,7 @@ def main(argv: list[str] | None = None) -> int:
     team.add_argument("--no-diagnostics", action="store_true")
     team.add_argument("--no-review", action="store_true")
     team.add_argument("--intent")
+    team.add_argument("--harness", action="store_true", help="every proposer runs with the approved Harness² release")
     lab = sub.add_parser("lab", help="Harness2-style learning: trajectories, skills, library on/off evaluation")
     ls = lab.add_subparsers(dest="lab_op", required=True)
     lp = ls.add_parser("propose", help="the editor agent proposes a skill from recorded trajectories")
@@ -161,6 +191,22 @@ def main(argv: list[str] | None = None) -> int:
     le = ls.add_parser("eval", help="run every task with the library off and on, then compare")
     le.add_argument("--tasks", required=True, help="JSON list of {task_id, family_id, text, scope, commands}")
     le.add_argument("--model", default="claude-agent/haiku")
+    h2 = sub.add_parser("h2", help="upstream Harness² harness learning (ADR 0017): lab, approve, show, revoke")
+    hs = h2.add_subparsers(dest="h2_op", required=True)
+    hl = hs.add_parser("lab", help="run Harness² task streams; adopted harnesses land in a pending library")
+    hl.add_argument("--tasks", required=True, help="task-set JSON (see forgeproof/h2/adapter.py)")
+    hl.add_argument("--out", required=True, help="output directory (library, runs, audit)")
+    hl.add_argument("--k", type=int, default=1, help="Harness² improvement budget per task")
+    hl.add_argument("--mode", choices=("parallel", "sequential"), default="parallel")
+    hl.add_argument("--solver-model", default="claude-agent/haiku")
+    hl.add_argument("--improver-model", default="claude-agent/haiku")
+    hl.add_argument("--library-off", action="store_true", help="matched arm: no library carried between tasks")
+    ha = hs.add_parser("approve", help="sign a harness tree (e.g. a library entry's harness/) as the release")
+    ha.add_argument("tree")
+    ha.add_argument("--reviewer", required=True)
+    ha.add_argument("--allow-code", action="store_true", help="also approve new or changed scripts and plugins")
+    hs.add_parser("show", help="the approved release")
+    hs.add_parser("revoke", help="remove the approved release")
     sub.add_parser("trace", help="summarize every model call recorded for this repository")
     sub.add_parser("setup-opencode", help="install the forgeproof-worker OpenCode agent that every role runs as")
     status = sub.add_parser("status", help="list tasks and decisions")
@@ -173,6 +219,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.op == "setup-opencode":  # needs no repository
         from .proposer import install_worker_agent
         print(install_worker_agent())
+        return 0
+    if args.op == "h2" and args.h2_op == "lab":  # works on task sets, not on this repository
+        _print(_h2(None, args))
         return 0
     try:
         ws = _workspace()
@@ -188,12 +237,14 @@ def main(argv: list[str] | None = None) -> int:
                 proposer = StaticProposer(Path(args.patch).read_bytes())
             else:
                 p = config["proposer"]
-                proposer = OpenCodeProposer(p["agent"], p["model"], p["timeout_s"])
+                proposer = OpenCodeProposer(p["agent"], p["model"], p["timeout_s"], harness=_harness(ws, args))
             result = run_task(ws, text=args.task, scope=args.scope or None, proposer=proposer, intent=args.intent)
             _print(result)
             return 0 if result["status"] == "PUBLISHED" else 3
         elif args.op == "team":
             _print(_team(ws, args))
+        elif args.op == "h2":
+            _print(_h2(ws, args))
         elif args.op == "trace":
             _print(_trace(ws))
         elif args.op == "lab":
