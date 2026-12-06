@@ -159,9 +159,22 @@ class OpenCodeProposer:
         if self.harness:
             from ..h2.adapter import unrender_harness
             unrender_harness(workdir, rendered)
+        drop_scratch(workdir, scope, protected)
         git(*_SAFE, "add", "-A", cwd=workdir)
         return git(*_SAFE, "diff", "--cached", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", "HEAD",
                    cwd=workdir)
+
+
+def drop_scratch(workdir: Path, scope: list[str], protected: list[str]) -> list[str]:
+    """Delete new untracked files outside the scope (or inside protected paths): scratch checks a worker forgot to
+    remove. They could never be part of the patch, and holding a whole candidate for them wastes good work. Edits to
+    tracked files outside the scope are left alone, so the scope gate still catches them. Returns what was removed."""
+    from .common import in_scope
+    out = git(*_SAFE, "ls-files", "--others", "--exclude-standard", "-z", cwd=workdir).decode("utf-8", "replace")
+    dropped = [p for p in out.split("\0") if p and (not in_scope(p, scope) or (protected and in_scope(p, protected)))]
+    for rel in dropped:
+        (workdir / rel).unlink(missing_ok=True)
+    return dropped
 
 
 WORKER_AGENT = "forgeproof-worker"

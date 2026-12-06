@@ -207,6 +207,21 @@ class ScopeAndScoreTest(unittest.TestCase):
         self.assertEqual(a.score(run, "calc")["score"], 0.0)
         self.assertFalse(list(root.rglob("PWNED")))
 
+    def test_forgotten_scratch_files_outside_the_scope_are_dropped_not_fatal(self):
+        from forgeproof.h2.adapter import ForgeproofAdapter
+        root = Path(tempfile.mkdtemp())
+        _repo(root)
+
+        def messy(task, ws, run_dir, timeout, snapshot=None):
+            fake_launcher(task, ws, run_dir, timeout, snapshot)
+            (ws / "_probe.py").write_text("print(1)\n")  # e2e 2026-12-06: two good team candidates held for this
+            (ws / "tests" / "scratch_check.py").write_text("print(2)\n")
+        run = ForgeproofAdapter(root / "tasks.json", root / "h2", launcher=messy).execute("calc", None, "base1")
+        summary = json.loads((run / "summary.json").read_text())
+        self.assertEqual((summary["paths"], summary["outside_scope"], summary["checks_passed"]),
+                         (["src/calc.py"], [], True))
+        self.assertEqual(sorted(summary["scratch_dropped"]), ["_probe.py", "tests/scratch_check.py"])
+
 
 @unittest.skipUnless(HAVE_UPSTREAM, "pinned Harness² source not available")
 class LiveTest(unittest.TestCase):

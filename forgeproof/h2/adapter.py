@@ -34,7 +34,7 @@ from harness2.core.spec import BenchPrompts, BenchSpec  # noqa: E402
 from harness2.substrate.opencode import OpencodeSubstrate, render_events  # noqa: E402
 
 from ..local.common import git, in_scope, run_command, run_model  # noqa: E402
-from ..local.proposer import WORKER_AGENT, scrubbed_env  # noqa: E402
+from ..local.proposer import WORKER_AGENT, drop_scratch, scrubbed_env  # noqa: E402
 from .base_harness import write_base  # noqa: E402
 from .channel import channel_spec  # noqa: E402
 
@@ -204,6 +204,7 @@ class ForgeproofAdapter:
         shutil.copytree(snapshot, ws / ".git")
         shutil.rmtree(snapshot.parent, ignore_errors=True)
         unrender_harness(ws, rendered)
+        scratch = drop_scratch(ws, task.scope, task.protected)
         _git(ws, "add", "-A")
         paths = _changed(ws, base)
         outside = [p for p in paths if not in_scope(p, task.scope) or (task.protected and in_scope(p, task.protected))]
@@ -225,7 +226,7 @@ class ForgeproofAdapter:
             shutil.rmtree(home, ignore_errors=True)
             shutil.rmtree(clean, ignore_errors=True)
         summary = {"task": task_id, "run_id": run_id, "error": error, "wall_s": round(time.time() - started, 1),
-                   "paths": paths, "outside_scope": outside, "patch_bytes": len(patch),
+                   "paths": paths, "outside_scope": outside, "scratch_dropped": scratch, "patch_bytes": len(patch),
                    "checks": [{k: c[k] for k in ("command", "exit_code", "timed_out", "duration_ms")} for c in checks],
                    "checks_passed": applied and bool(checks) and not outside and all(c["exit_code"] == 0 for c in checks)}
         (run_dir / "checks.txt").write_text(_checks_text(checks, outside))
