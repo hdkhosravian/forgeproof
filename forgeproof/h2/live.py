@@ -33,7 +33,11 @@ def run_live(ws: Workspace, *, text: str, scope: list[str] | None = None, k_max:
     ws.require()
     config = ws.config()
     head = git("rev-parse", "HEAD", cwd=ws.repo).decode().strip()
-    key = hashlib.sha256(f"{head}\0{text}\0{scope}\0{intent}".encode()).hexdigest()[:16]
+    tree = release.current(ws)
+    from harness2.core import tree as _tree
+    stamp = json.dumps(_tree.read_tree(OPENCODE_SURFACE, tree), sort_keys=True) if tree else ""
+    # The release is part of the key, so a changed or revoked release never reuses an older base harness.
+    key = hashlib.sha256(f"{head}\0{text}\0{scope}\0{intent}\0{stamp}".encode()).hexdigest()[:16]
     out = ws.root / "h2" / "live" / key
     out.mkdir(parents=True, exist_ok=True)
     commands = config["commands"]
@@ -45,7 +49,7 @@ def run_live(ws: Workspace, *, text: str, scope: list[str] | None = None, k_max:
     started = time.time()
     adapter = ForgeproofAdapter(taskset, out, solver_model=solver_model, improver_model=improver_model,
                                 timeout=min(1800, budget_s), launcher=launcher, code_policy="frozen",
-                                base_tree=release.current(ws))
+                                base_tree=tree)
     prop = prop or make_channel(improver_model, audit_dir=out / "audit", timeout=min(1800, budget_s))
     pending = {"agg": library_store.Library(root=ws.root / "h2" / "pending", domain="live", surface=OPENCODE_SURFACE)}
     steps = []

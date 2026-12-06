@@ -4,6 +4,7 @@ The text is the worker and proposer guidance Forgeproof already used, moved into
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 SYSTEM_PROMPT = """\
@@ -47,3 +48,21 @@ def write_base(directory: Path, memory: str = "") -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     tree.write_tree(OPENCODE_SURFACE, files, directory, stubs=True)
     return directory
+
+
+def _frontmatter(text: str) -> str:
+    m = re.match(r"---\n.*?\n---\n", text or "", re.S)
+    return m.group(0) if m else ""
+
+
+def code_changes(before: dict[str, str], after: dict[str, str]) -> list[str]:
+    """Paths whose change can alter what runs or what is allowed: any non-Markdown file, any subagent definition, and
+    any Markdown frontmatter (skills and agents declare tools and permissions there). Prose-only edits are not code."""
+    out = []
+    for rel in sorted(set(before) | set(after)):
+        old, new = before.get(rel), after.get(rel)
+        if old == new:
+            continue
+        if not rel.endswith(".md") or rel.startswith("sub_agents/") or _frontmatter(old or "") != _frontmatter(new or ""):
+            out.append(rel)
+    return out

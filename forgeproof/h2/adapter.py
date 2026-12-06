@@ -164,12 +164,12 @@ class ForgeproofAdapter:
             return
         from harness2.core import tree
         from harness2.substrate.opencode import OPENCODE_SURFACE
-        base = tree.read_tree(OPENCODE_SURFACE, self.base_harness())
-        changed = sorted(rel for rel, text in harness.items() if not rel.endswith(".md") and base.get(rel) != text)
-        changed += sorted(rel for rel in base if not rel.endswith(".md") and rel not in harness)
+        from .base_harness import code_changes
+        changed = code_changes(tree.read_tree(OPENCODE_SURFACE, self.base_harness()), harness)
         if changed:
-            raise ValueError("This run may not add, change or remove scripts or plugins (they need owner approval "
-                             f"first): {', '.join(changed)}. Express the change in Markdown components instead.")
+            raise ValueError("This run may not add, change or remove scripts, plugins, subagents or Markdown "
+                             f"frontmatter (they need owner approval first): {', '.join(changed)}. Express the change "
+                             "in the prose of Markdown components instead.")
 
     # --- execution ---------------------------------------------------------------------------------------------
     def execute(self, task_id: str, harness_dir: Path | None, run_id: str, *, timeout: int | None = None) -> Path:
@@ -184,23 +184,25 @@ class ForgeproofAdapter:
                      ("-c", "user.name=forgeproof", "-c", "user.email=forgeproof@local", "commit", "-qm", "base")):
             git(*step, cwd=ws)
         base = git("rev-parse", "HEAD", cwd=ws).decode().strip()
-        shutil.copytree(ws / ".git", run_dir / "git-base")  # the agent can run git: restore .git before reading it
+        snapshot = Path(tempfile.mkdtemp(prefix="fp-h2-git-")) / "git"  # outside run_dir: restored before any read
+        shutil.copytree(ws / ".git", snapshot)
         rendered = render_harness(harness_dir or self.base_harness(), ws)
         self.execution_count += 1
         started = time.time()
         error = ""
         try:
-            self.launcher(task, ws, run_dir, int(timeout or self.timeout))
+            self.launcher(task, ws, run_dir, int(timeout or self.timeout), snapshot)
         except Exception as exc:  # a dead rollout is recorded, never raised (upstream contract)
             error = f"{type(exc).__name__}: {exc}"
         shutil.rmtree(ws / ".git", ignore_errors=True)
-        (run_dir / "git-base").rename(ws / ".git")
+        shutil.copytree(snapshot, ws / ".git")
+        shutil.rmtree(snapshot.parent, ignore_errors=True)
         unrender_harness(ws, rendered)
         _git(ws, "add", "-A")
         paths = _changed(ws, base)
         outside = [p for p in paths if not in_scope(p, task.scope) or (task.protected and in_scope(p, task.protected))]
         paths = [p for p in paths if p not in outside]  # out-of-scope edits (for example weakened tests) are dropped
-        patch = _git(ws, "diff", "--cached", "--binary", "--no-color", base, "--",
+        patch = _git(ws, "diff", "--cached", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", base, "--",
                      *[f":(literal){p}" for p in paths]) if paths else b""
         (run_dir / "patch.diff").write_bytes(patch)
         # Owner checks run on a fresh export with only the in-scope patch, never in the agent's workspace.
@@ -224,7 +226,7 @@ class ForgeproofAdapter:
         (run_dir / "summary.json").write_text(json.dumps(summary, indent=2))
         return run_dir
 
-    def _opencode_launch(self, task: Task, ws: Path, run_dir: Path, timeout: int) -> None:
+    def _opencode_launch(self, task: Task, ws: Path, run_dir: Path, timeout: int, snapshot: Path) -> None:
         binary = shutil.which("opencode") or str(Path.home() / ".opencode/bin/opencode")
         env = scrubbed_env()
         env["OPENCODE_PERMISSION"] = json.dumps({"external_directory": {"*": "deny", str(ws): "allow", f"{ws}/**": "allow"}})
@@ -232,7 +234,7 @@ class ForgeproofAdapter:
                    "--model", self.solver_model, worker_prompt(task)]
         done = run_model(command, cwd=ws, env=env, timeout_s=timeout, role="h2-executor", model=self.solver_model,
                          label=task.id, retries=1,
-                         before_retry=lambda: _reset(ws, run_dir))
+                         before_retry=lambda: _reset(ws, snapshot))
         (run_dir / "events.jsonl").write_bytes(done.stdout)
         (run_dir / "stderr.txt").write_bytes(done.stderr[-20000:])
         if done.returncode != 0:
@@ -329,17 +331,17 @@ def _export(task: Task, target: Path) -> None:
 
 def unrender_harness(ws: Path, rendered: list[str]) -> None:
     """Undo the harness render: restore tracked files, delete the rest (including dirs the render created)."""
-    tracked = set(git("ls-files", cwd=ws).decode().splitlines())
+    tracked = set(_git(ws, "ls-files").decode().splitlines())
     for rel in rendered:
         if rel in tracked:
-            git("checkout", "-q", "HEAD", "--", rel, cwd=ws)
+            _git(ws, "checkout", "-q", "HEAD", "--", f":(literal){rel}")
         else:
             (ws / rel).unlink(missing_ok=True)
     # AGENTS.md and .opencode/ belong to the harness: worker edits there are never part of the patch.
     owned = [p for p in tracked if p == "AGENTS.md" or p.startswith(".opencode/")]
     if owned:
-        git("checkout", "-q", "HEAD", "--", *owned, cwd=ws)
-    git("clean", "-qfdx", "--", "AGENTS.md", ".opencode", cwd=ws)
+        _git(ws, "checkout", "-q", "HEAD", "--", *[f":(literal){p}" for p in owned])
+    _git(ws, "clean", "-qfdx", "--", "AGENTS.md", ".opencode")
     for top in HARNESS_PATHS:  # drop directories the render created and left empty
         d = ws / top
         if d.is_dir() and not any(f.is_file() for f in d.rglob("*")):
@@ -351,16 +353,16 @@ def _git(ws: Path, *args: str) -> bytes:
     return git("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false", *args, cwd=ws)
 
 
-def _reset(ws: Path, run_dir: Path) -> None:
+def _reset(ws: Path, snapshot: Path) -> None:
     """Before a retry: trusted .git from the pre-rollout snapshot, then drop the failed attempt (harness kept)."""
     shutil.rmtree(ws / ".git", ignore_errors=True)
-    shutil.copytree(run_dir / "git-base", ws / ".git")
+    shutil.copytree(snapshot, ws / ".git")
     _git(ws, "checkout", "-q", "--", ".")
     _git(ws, "clean", "-qfd", "-e", "AGENTS.md", "-e", ".opencode", "-e", "scripts")
 
 
 def _changed(ws: Path, base: str) -> list[str]:
-    out = _git(ws, "diff", "--cached", "--name-only", "-z", "--no-renames", base)
+    out = _git(ws, "diff", "--cached", "--name-only", "-z", "--no-renames", "--no-ext-diff", base)
     return [p for p in out.decode().split("\0") if p]
 
 

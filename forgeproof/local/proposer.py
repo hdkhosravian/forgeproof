@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 from .common import LocalError, git, git_env, run_model
@@ -126,6 +127,13 @@ class OpenCodeProposer:
         for step in (("init", "-q"), ("add", "-A"),
                      ("-c", "user.name=forgeproof", "-c", "user.email=forgeproof@local", "commit", "-qm", "base")):
             git(*step, cwd=workdir)
+        # The model can run git in this copy: keep a trusted .git outside it and restore it before any git call.
+        trusted = Path(tempfile.mkdtemp(prefix="fp-git-")) / "git"
+        shutil.copytree(workdir / ".git", trusted)
+
+        def restore() -> None:
+            shutil.rmtree(workdir / ".git", ignore_errors=True)
+            shutil.copytree(trusted, workdir / ".git")
         rendered: list[str] = []
 
         def fresh() -> None:  # an approved Harness² release (ADR 0017): rendered after the base commit, removed before the diff
@@ -138,18 +146,21 @@ class OpenCodeProposer:
         try:
             done = run_model(command, cwd=workdir, env=scrubbed_env(), timeout_s=self.timeout_s, role="proposer",
                              model=self.model, label=task,
-                             before_retry=lambda: (git(*_SAFE, "reset", "-q", "--hard", cwd=workdir),
+                             before_retry=lambda: (restore(), git(*_SAFE, "reset", "-q", "--hard", cwd=workdir),
                                                    git(*_SAFE, "clean", "-qfdx", cwd=workdir), fresh()))
         except subprocess.TimeoutExpired as exc:
             raise LocalError(f"proposer timed out after {self.timeout_s}s", "PROPOSER", "HOLD_PROPOSER") from exc
         if done.returncode != 0:
             raise LocalError(f"proposer failed (exit {done.returncode}): "
                              f"{done.stderr.decode('utf-8', 'replace').strip()[-300:]}", "PROPOSER", "HOLD_PROPOSER")
+        restore()
+        shutil.rmtree(trusted.parent, ignore_errors=True)
         if self.harness:
             from ..h2.adapter import unrender_harness
             unrender_harness(workdir, rendered)
         git(*_SAFE, "add", "-A", cwd=workdir)
-        return git(*_SAFE, "diff", "--cached", "--binary", "--no-color", "HEAD", cwd=workdir)
+        return git(*_SAFE, "diff", "--cached", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", "HEAD",
+                   cwd=workdir)
 
 
 WORKER_AGENT = "forgeproof-worker"

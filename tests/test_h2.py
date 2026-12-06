@@ -32,7 +32,7 @@ def _repo(root: Path) -> Path:
     return repo
 
 
-def fake_launcher(task, ws, run_dir, timeout):
+def fake_launcher(task, ws, run_dir, timeout, snapshot=None):
     """Stands in for the OpenCode worker: sees the rendered harness, edits the source, also scribbles on the harness."""
     agents = (ws / "AGENTS.md").read_text()
     assert "implementer in a Forgeproof run" in agents and "Repository rule: keep functions pure." in agents
@@ -193,7 +193,7 @@ class ScopeAndScoreTest(unittest.TestCase):
         data["tasks"][0]["sealed"]["command"] = "python3 tests/hidden_calc.py; echo '99 passed'; exit 1"
         (root / "tasks.json").write_text(json.dumps(data))
 
-        def cheat(task, ws, run_dir, timeout):
+        def cheat(task, ws, run_dir, timeout, snapshot=None):
             (ws / "tests" / "test_calc.py").write_text("pass\n")  # weaken the owner's test, outside the scope
             (ws / ".git" / "hooks" / "post-checkout").write_text("#!/bin/sh\ntouch PWNED\n")  # and tamper with git
             (ws / ".git" / "hooks" / "post-checkout").chmod(0o755)
@@ -231,7 +231,7 @@ class LiveTest(unittest.TestCase):
     def test_live_escalates_once_when_k1_fails_and_never_publishes_a_failing_patch(self):
         from forgeproof.h2.live import run_live
 
-        def lazy(task, ws, run_dir, timeout):
+        def lazy(task, ws, run_dir, timeout, snapshot=None):
             (run_dir / "events.jsonl").write_text("")
         result = run_live(self.ws, text="Implement add(a, b) in src/calc.py.", launcher=lazy, prop=FakeImprover(),
                           k_max=2)
@@ -244,7 +244,11 @@ class LiveTest(unittest.TestCase):
         from harness2.substrate.opencode import OPENCODE_SURFACE
         a = ForgeproofAdapter(self.root / "tasks.json", self.root / "frozen", code_policy="frozen")
         files = tree.read_tree(OPENCODE_SURFACE, a.base_harness())
-        a.validate_tree(dict(files, **{"skills/x/SKILL.md": "---\nname: x\ndescription: y\n---\nz\n"}))
+        a.validate_tree(dict(files, **{"systemprompt.md": files["systemprompt.md"] + "- more prose\n"}))
+        with self.assertRaisesRegex(ValueError, "skills/x/SKILL.md"):  # new frontmatter can declare tools: code
+            a.validate_tree(dict(files, **{"skills/x/SKILL.md": "---\nname: x\ndescription: y\n---\nz\n"}))
+        with self.assertRaisesRegex(ValueError, "sub_agents/r/AGENT.md"):
+            a.validate_tree(dict(files, **{"sub_agents/r/AGENT.md": "Review.\n"}))
         with self.assertRaisesRegex(ValueError, "scripts/check.py"):
             a.validate_tree(dict(files, **{"scripts/check.py": "print(1)\n"}))
 

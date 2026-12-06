@@ -12,6 +12,7 @@ from pathlib import Path
 from ..local.common import LocalError, canonical_json, sign, verify
 from ..local.workspace import Workspace
 from . import load_upstream
+from .base_harness import code_changes
 
 load_upstream()
 
@@ -19,11 +20,6 @@ from harness2.core import tree as _tree  # noqa: E402
 from harness2.substrate.opencode import OPENCODE_SURFACE  # noqa: E402
 
 PURPOSE = "h2_release"
-
-
-def _is_code(rel: str) -> bool:
-    """Anything that is not Markdown can run (scripts, plugins, skill helper files), so it needs code approval."""
-    return not rel.endswith(".md")
 
 
 def _digest(files: dict[str, str]) -> dict[str, str]:
@@ -78,10 +74,11 @@ def approve(ws: Workspace, source: Path, reviewer: str, *, allow_code: bool = Fa
     files = _read(Path(source))
     digests = _digest(files)
     old = current(ws)
-    before = _digest(_tree.read_tree(OPENCODE_SURFACE, old)) if old else {}
+    before_files = _tree.read_tree(OPENCODE_SURFACE, old) if old else {}
+    before = _digest(before_files)
     if old:
         shutil.rmtree(old.parent, ignore_errors=True)
-    code = sorted(rel for rel in digests if _is_code(rel) and before.get(rel) != digests[rel])
+    code = code_changes(before_files, files)
     if code and not allow_code:
         raise LocalError("new or changed scripts/plugins need code approval (--allow-code): " + ", ".join(code),
                          "H2_CODE_APPROVAL")
