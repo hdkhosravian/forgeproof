@@ -14,13 +14,16 @@ from forgeproof.storage.blobs import BlobStore
 from .common import LocalError, git
 
 ROLES = ("owner", "controller", "builder", "verifier")
+# The repository root on the import path: run as a file, a test under fp_diag/ could not import the package itself.
+DEFAULT_DIAGNOSTIC_COMMAND = "env PYTHONPATH=. python3 {test}"
+
 DEFAULT_CONFIG = {
     "schema": "forgeproof.local.v1",
     "commands": [],
     "scope": [],
     "protected": [],
     "require_baseline_failure": False,
-    "diagnostic_command": "python3 {test}",  # {test} = fp_diag/<file>, {name} = that file name without extension, non-word characters as _
+    "diagnostic_command": DEFAULT_DIAGNOSTIC_COMMAND,  # {test} = fp_diag/<file>, {name} = that file name without extension, non-word characters as _
     "diagnostic_style": None,  # how model-written tests look (None = Python scripts); see docs/local-setup.md
     "diagnostic_timeout_s": 60,
     "proposer": {"kind": "opencode", "agent": "forgeproof-worker", "model": None, "timeout_s": 900},

@@ -70,7 +70,7 @@ Run `forgeproof setup-opencode` once. It installs the `forgeproof-worker` OpenCo
 
 **Lean model context.** Every model call runs with `HOME` set to `~/.cache/forgeproof/lean-home`. That home keeps your Claude login (keychain or credentials file) but has none of your personal Claude Code plugins, skills or MCP servers, and has no global OpenCode agents except `forgeproof-worker`. Through the `claude-agent` provider those add about 150K tokens to every model step. Measured on a one-line reply: 155K prompt tokens before, about 10K after. Over 100K tokens also moves Haiku to its long-prompt price tier. Set `FORGEPROOF_INHERIT_CONFIG=1` to use your full configuration instead.
 
-**Tests in other languages.** Team roles write their own tests under `fp_diag/`; by default these are Python scripts run with `python3 {test}`. For another language, set the test format and the command at init. `{test}` is `fp_diag/<file>` and `{name}` is that file name without extension, with non-word characters replaced by `_`. Example for a Rust crate:
+**Tests in other languages.** Team roles write their own tests under `fp_diag/`; by default these are Python scripts run with `env PYTHONPATH=. python3 {test}` from the repository root, so they can import the repository's own package. Workspaces initialised before 2026-12-06 keep the old `python3 {test}`, which cannot import a package that is not installed; re-run `init --force` or set `--diagnostic-command`. For another language, set the test format and the command at init. `{test}` is `fp_diag/<file>` and `{name}` is that file name without extension, with non-word characters replaced by `_`. Example for a Rust crate:
 
 ```sh
 forgeproof init --command "cargo test --offline -q" --scope src/ --protect tests/ \

@@ -353,5 +353,18 @@ class TeamTest(unittest.TestCase):
         self.assertIn("exit 1", reviewer.prompt)  # and its output on the winner
 
 
+class DiagnosticImportTest(unittest.TestCase):
+    def test_default_diagnostic_command_can_import_the_repository_package(self):  # e2e 2026-12-06: all model tests hit ModuleNotFoundError
+        from forgeproof.local.common import run_command
+        from forgeproof.local.workspace import DEFAULT_CONFIG
+        root = Path(tempfile.mkdtemp())
+        (root / "pkg").mkdir()
+        (root / "pkg" / "__init__.py").write_text("X = 1\n")
+        (root / "fp_diag").mkdir()
+        (root / "fp_diag" / "t.py").write_text("import pkg\nassert pkg.X == 1\n")
+        command = DEFAULT_CONFIG["diagnostic_command"].format(test="fp_diag/t.py", name="t")
+        self.assertEqual(run_command(command, root, 30, Path(tempfile.mkdtemp()))["exit_code"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

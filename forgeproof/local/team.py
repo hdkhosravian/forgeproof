@@ -26,6 +26,7 @@ from forgeproof.search.modes import evaluate_quality_mode
 
 from .common import LocalError, apply_patch, export, head, run_command, sha256
 from .engine import PUBLISHED, run_task, task_id
+from .workspace import DEFAULT_DIAGNOSTIC_COMMAND
 from .roles import (PYTHON_STYLE, OpenCodeRole, author_breaker, author_diagnostics, critic_prompt, critic_verdict, review_prompt,
                     select_prompt, verdict_of)
 
@@ -282,7 +283,7 @@ def run_team(ws, *, text: str, scope: list[str] | None, candidates: list[Candida
     # rejects.
     diag = {"tests": [], "breaker_tests": [], "discriminating": {}, "fail_on_all": [], "suspect": [], "invalid": [],
             "shared_faults": [], "validated": [], "critic": {}}
-    diag_command = config.get("diagnostic_command", "python3 {test}")
+    diag_command = config.get("diagnostic_command", DEFAULT_DIAGNOSTIC_COMMAND)
     live = [lab for lab, row in rows.items() if row["eligible"]]
     files: dict[str, bytes] = {}
     if diagnostics is not None and live:
