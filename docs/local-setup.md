@@ -157,6 +157,15 @@ Live evidence (2026-12-06, upstream two-task demo, Haiku as the improver):
 
 The first run of this demo produced no lessons. The cause: upstream builds its own Vertex channel for selection and reflection unless `selector_prop` is passed. `h2 lab` now always passes it.
 
+Lab evidence (2026-12-06, `hard` and `expert` Python sets, 6 tasks each, k=1, library on and off, Haiku for every role):
+- Every adopted harness scored 1.0 on the sealed tests in all four arms (240 of 240 sealed tests).
+- The unchanged base harness also scored 1.0 on every task. These sets are too easy for Haiku, so they cannot show whether the library helps.
+- Reflection kept a lesson for 3 of 12 tasks. For the other 9 it returned `NO_ENTRY`, because the edits made no observable difference when the base already passed. This is the intended upstream behaviour.
+- The four arms took 35 to 93 minutes each and ran in parallel. They cost about $1.62 in total at Haiku list prices. The largest prompt was 126K tokens, which is over the long-prompt tier.
+- 16 probe rollouts never started because parallel threads raced on the lean home's temporary file. This is now fixed.
+
+A task set that measures the library needs tasks where the base harness fails the sealed tests.
+
 ## Operator tools
 
 `scripts/forgeproof_ops.py` has `keygen`, `install-trust-manifest`, `enroll-key`, `revoke-key`, `signoff`, `qualify-http` and `verify-packaging`. Custodian authentication is on by default: install the independently supplied trust manifest first, then every enroll and revoke needs a signed custodian request. Human gate sign-offs (`T040_ADR_REVIEW`, `T060_ASSISTED_PILOT`, `T102_A4_EXPERT`, `T106_RELEASE_MATRIX`) need the reviewer's own key, which this setup does not create.

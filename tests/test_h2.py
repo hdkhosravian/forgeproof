@@ -255,5 +255,25 @@ class LiveTest(unittest.TestCase):
             a.validate_tree(dict(files, **{"scripts/check.py": "print(1)\n"}))
 
 
+
+
+class LeanHomeRaceTest(unittest.TestCase):
+    def test_parallel_writes_in_one_process(self):  # P6: same-pid tmp names made parallel rollouts fail to start
+        import threading
+        from forgeproof.local.proposer import _write_if_changed
+        path, errors = Path(tempfile.mkdtemp()) / "c.json", []
+
+        def write(i):
+            try:
+                for j in range(100):
+                    _write_if_changed(path, f"{i}-{j}".encode())
+            except OSError as exc:
+                errors.append(exc)
+        threads = [threading.Thread(target=write, args=(i,)) for i in range(6)]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        self.assertEqual(errors, [])
+
+
 if __name__ == "__main__":
     unittest.main()
