@@ -8,23 +8,22 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from .common import LocalError, traced
+from .common import LocalError, run_model
 from .proposer import scrubbed_env
 
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 MAX_DIAG_FILES, MAX_DIAG_BYTES = 6, 20_000
 
 
-def ask(prompt: str, *, role: str = "role", agent: str = "forgeproof", model: str | None = None, cwd: Path | None = None,
+def ask(prompt: str, *, role: str = "role", agent: str = "forgeproof-worker", model: str | None = None, cwd: Path | None = None,
         timeout_s: int = 600, binary: str | None = None) -> str:
     """One `opencode run` call. Defaults to an empty scratch directory so the role sees only what the prompt carries."""
     binary = binary or shutil.which("opencode") or str(Path.home() / ".opencode/bin/opencode")
-    command = [binary, "run", "--agent", agent] + (["--model", model] if model else []) + [prompt]
+    command = [binary, "run", "--archived", "--agent", agent] + (["--model", model] if model else []) + [prompt]
     with tempfile.TemporaryDirectory(prefix="forgeproof-role-") as scratch:
         try:
-            with traced(role, model):
-                done = subprocess.run(command, cwd=str(cwd or scratch), env=scrubbed_env(), capture_output=True,
-                                      stdin=subprocess.DEVNULL, timeout=timeout_s)
+            done = run_model(command, cwd=cwd or scratch, env=scrubbed_env(), timeout_s=timeout_s, role=role,
+                             model=model)
         except (subprocess.TimeoutExpired, OSError) as error:
             raise LocalError(f"role call failed: {error}", "ROLE") from error
     if done.returncode != 0:
@@ -33,7 +32,7 @@ def ask(prompt: str, *, role: str = "role", agent: str = "forgeproof", model: st
 
 
 class OpenCodeRole:
-    def __init__(self, role: str, agent: str = "forgeproof", model: str | None = None, timeout_s: int = 600):
+    def __init__(self, role: str, agent: str = "forgeproof-worker", model: str | None = None, timeout_s: int = 600):
         self.role, self.agent, self.model, self.timeout_s = role, agent, model, timeout_s
 
     @property

@@ -23,7 +23,7 @@ from forgeproof.search.extreme import ChallengeWave, evaluate_extreme_mode
 from forgeproof.search.matrix import run_diagnostic_matrix
 from forgeproof.search.modes import evaluate_quality_mode
 
-from .common import LocalError, apply_patch, export, run_command, sha256
+from .common import LocalError, apply_patch, export, head, run_command, sha256
 from .engine import PUBLISHED, run_task, task_id
 from .roles import (OpenCodeRole, author_breaker, author_diagnostics, critic_prompt, critic_verdict, review_prompt,
                     select_prompt, verdict_of)
@@ -245,8 +245,23 @@ def run_team(ws, *, text: str, scope: list[str] | None, candidates: list[Candida
                 "patch": (packet / "patch.diff").read_bytes() if packet and (packet / "patch.diff").exists() else b"",
                 "eligible": r["status"] == PUBLISHED}
 
-    with ThreadPoolExecutor(max_workers=len(candidates)) as pool:
+    def write_diagnostics(at: str) -> dict[str, bytes]:
+        with tempfile.TemporaryDirectory(prefix="forgeproof-author-") as raw:
+            work = Path(raw) / "copy"
+            work.mkdir()
+            export(ws.repo, at, work)
+            try:
+                found = author_diagnostics(diagnostics, work, text)
+            except LocalError:  # a failed author call leaves the team without diagnostics, not without a result
+                return {}
+            return {f"diag.{k}"[:60]: v for k, v in found.items()}
+
+    # The diagnostic author needs only the base tree and the task, so it runs alongside the candidates.
+    early_base = head(ws.repo)
+    with ThreadPoolExecutor(max_workers=len(candidates) + 1) as pool:
+        early = pool.submit(write_diagnostics, early_base) if diagnostics is not None else None
         results = list(pool.map(one, candidates))
+        early_files = early.result() if early is not None else {}
     rows = {c.label: row_of(c.family, r) for c, r in zip(candidates, results)}
     first = next((r["packet"] for r in results if r["packet"]), None)
     if first is None:
@@ -266,11 +281,7 @@ def run_team(ws, *, text: str, scope: list[str] | None, candidates: list[Candida
     live = [lab for lab, row in rows.items() if row["eligible"]]
     files: dict[str, bytes] = {}
     if diagnostics is not None and live:
-        with tempfile.TemporaryDirectory(prefix="forgeproof-author-") as raw:
-            work = Path(raw) / "copy"
-            work.mkdir()
-            export(ws.repo, base, work)
-            files.update({f"diag.{k}"[:60]: v for k, v in author_diagnostics(diagnostics, work, text).items()})
+        files.update(early_files if early_base == base else write_diagnostics(base))
     if breaker is not None and len(live) >= 2:
         files.update(_breakers(ws, base, live, rows, breaker, text))
     grid: dict[str, dict] = {}

@@ -177,5 +177,65 @@ class LocalModeTest(unittest.TestCase):
         self.assertEqual(patch_paths(patch), ["src/a", "src/b"])
 
 
+class RunModelTest(unittest.TestCase):
+    """Model CLI calls: transient provider errors are retried, other failures are not, and the trace is honest."""
+
+    def setUp(self):
+        import os
+        self.dir = Path(tempfile.mkdtemp())
+        self.count = self.dir / "count"
+        self.trace = self.dir / "trace.jsonl"
+        self.env = {"PATH": os.environ["PATH"]}
+        patcher = mock.patch.dict(os.environ, {"FORGEPROOF_TRACE": str(self.trace)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def fake(self, failures: int, message: str) -> list[str]:
+        script = self.dir / "fake.sh"
+        script.write_text(f"""#!/bin/sh
+n=$(cat {self.count} 2>/dev/null || echo 0); n=$((n+1)); echo $n > {self.count}
+if [ $n -le {failures} ]; then echo "{message}" >&2; exit 1; fi
+echo answer
+""")
+        script.chmod(0o755)
+        return [str(script)]
+
+    def lines(self):
+        return [json.loads(x) for x in self.trace.read_text().splitlines()]
+
+    def test_a_transient_error_is_retried_and_each_attempt_traced(self):
+        from forgeproof.local.common import run_model
+        resets = []
+        done = run_model(self.fake(1, "Error: Transport: ECONNRESET"), cwd=self.dir, env=self.env, timeout_s=10,
+                         role="proposer", model="m", before_retry=lambda: resets.append(1), delays=(0,))
+        self.assertEqual(done.returncode, 0)
+        self.assertEqual(resets, [1])
+        self.assertEqual([(x["ok"], x["attempt"]) for x in self.lines()], [(False, 1), (True, 2)])
+
+    def test_other_failures_are_not_retried_and_are_traced_as_failed(self):
+        from forgeproof.local.common import run_model
+        done = run_model(self.fake(5, "Error: invalid model"), cwd=self.dir, env=self.env, timeout_s=10,
+                         role="reviewer", model="m", delays=(0,))
+        self.assertEqual(done.returncode, 1)
+        self.assertEqual([x["ok"] for x in self.lines()], [False])
+
+    def test_retries_stop_at_the_cap(self):
+        from forgeproof.local.common import run_model
+        done = run_model(self.fake(9, "ECONNRESET"), cwd=self.dir, env=self.env, timeout_s=10, role="breaker",
+                         model="m", retries=2, delays=(0,))
+        self.assertEqual(done.returncode, 1)
+        self.assertEqual(len(self.lines()), 3)
+
+
+class WorkerAgentTest(unittest.TestCase):
+    def test_the_worker_agent_allows_python_and_denies_other_shell_and_network(self):
+        from forgeproof.local.proposer import install_worker_agent
+        target = install_worker_agent(Path(tempfile.mkdtemp()))
+        text = target.read_text()
+        for line in ('"*": deny', '"python3 *": allow', "webfetch: deny", "external_directory: deny"):
+            self.assertIn(line, text)
+        self.assertEqual(install_worker_agent(target.parent.parent), target)  # idempotent
+
+
 if __name__ == "__main__":
     unittest.main()

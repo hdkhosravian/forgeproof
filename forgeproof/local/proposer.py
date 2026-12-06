@@ -6,7 +6,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from .common import LocalError, git, git_env, traced
+from .common import LocalError, git, git_env, run_model
 
 
 class StaticProposer:
@@ -53,7 +53,7 @@ class OpenCodeProposer:
     """Runs `opencode run` (any OpenCode provider, such as Claude Agent) in a throwaway copy and captures a diff."""
     kind = "opencode"
 
-    def __init__(self, agent: str = "forgeproof", model: str | None = None, timeout_s: int = 900,
+    def __init__(self, agent: str = "forgeproof-worker", model: str | None = None, timeout_s: int = 900,
                  binary: str | None = None):
         self.agent, self.model, self.timeout_s = agent, model, timeout_s
         self.binary = binary or shutil.which("opencode") or str(Path.home() / ".opencode/bin/opencode")
@@ -64,12 +64,13 @@ class OpenCodeProposer:
         for step in (("init", "-q"), ("add", "-A"),
                      ("-c", "user.name=forgeproof", "-c", "user.email=forgeproof@local", "commit", "-qm", "base")):
             git(*step, cwd=workdir)
-        command = [self.binary, "run", "--agent", self.agent] + (["--model", self.model] if self.model else [])
+        command = [self.binary, "run", "--archived", "--agent", self.agent] + (["--model", self.model] if self.model else [])
         command.append(_prompt(text, scope, protected))
         try:
-            with traced("proposer", self.model, task):
-                done = subprocess.run(command, cwd=str(workdir), env=scrubbed_env(), capture_output=True,
-                                      stdin=subprocess.DEVNULL, timeout=self.timeout_s)
+            done = run_model(command, cwd=workdir, env=scrubbed_env(), timeout_s=self.timeout_s, role="proposer",
+                             model=self.model, label=task,
+                             before_retry=lambda: (git("reset", "-q", "--hard", cwd=workdir),
+                                                   git("clean", "-qfdx", cwd=workdir)))
         except subprocess.TimeoutExpired as exc:
             raise LocalError(f"proposer timed out after {self.timeout_s}s", "PROPOSER", "HOLD_PROPOSER") from exc
         if done.returncode != 0:
@@ -77,3 +78,19 @@ class OpenCodeProposer:
                              f"{done.stderr.decode('utf-8', 'replace').strip()[-300:]}", "PROPOSER", "HOLD_PROPOSER")
         git("add", "-A", cwd=workdir)
         return git("diff", "--cached", "--binary", "--no-color", "HEAD", cwd=workdir)
+
+
+WORKER_AGENT = "forgeproof-worker"
+
+
+def install_worker_agent(config_dir: Path | None = None) -> Path:
+    """Write the forgeproof-worker OpenCode agent (shipped next to this module) into the user's OpenCode agents
+    directory. It lets every role run Python in its throwaway copy and denies other shell commands and the network;
+    without it a non-interactive `opencode run` rejects every shell call."""
+    target = (config_dir or Path.home() / ".config" / "opencode") / "agents" / f"{WORKER_AGENT}.md"
+    source = (Path(__file__).parent / "opencode_worker.md").read_bytes()
+    if not target.exists() or target.read_bytes() != source:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(source)
+    return target
+

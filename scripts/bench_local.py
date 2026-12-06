@@ -28,7 +28,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -38,11 +40,20 @@ from forgeproof.local import lab  # noqa: E402
 from forgeproof.local.cli import _team, _trace  # noqa: E402
 from forgeproof.local.common import LocalError, apply_patch, export  # noqa: E402
 from forgeproof.local.engine import run_task, verify_packet  # noqa: E402
-from forgeproof.local.proposer import OpenCodeProposer  # noqa: E402
+from forgeproof.local.proposer import OpenCodeProposer, install_worker_agent  # noqa: E402
 from forgeproof.local.team import Strategy  # noqa: E402
 from forgeproof.local.workspace import Workspace  # noqa: E402
 
 PROPOSER = "claude-agent/haiku"
+AGENT = "forgeproof-worker"
+SAVE_LOCK = threading.Lock()
+
+
+def fan(jobs, width: int) -> None:
+    """Run zero-argument jobs with at most `width` at once; re-raise the first error after all finish."""
+    with ThreadPoolExecutor(max_workers=max(1, width)) as pool:
+        for future in [pool.submit(job) for job in jobs]:
+            future.result()
 ROLES = {"diagnostic_model": "claude-agent/opus", "breaker_model": "claude-agent/sonnet",
          "critic_model": "claude-agent/sonnet", "selector_model": "claude-agent/fable",
          "reviewer_model": "claude-agent/fable", "challenger_model": PROPOSER}
@@ -175,6 +186,7 @@ class Bench:
         self.tasks = {t["id"]: t for t in self.spec["tasks"]}
         self.work, self.repo = work, work / "repo"
         self.out = work / "results.json"
+        self.parallel = 1
 
     def setup(self) -> None:
         if not self.repo.exists():
@@ -187,6 +199,7 @@ class Bench:
                            env={**os.environ, "PYTHONPATH": str(ROOT)})
             config = self.repo / ".git" / "forgeproof" / "config.json"
             config.write_text(json.dumps({**json.loads(config.read_text()), "require_baseline_failure": True}, indent=2))
+        install_worker_agent()
         self.ws = Workspace(self.repo)
         os.environ["FORGEPROOF_TRACE"] = str(self.ws.root / "trace.jsonl")
         self.base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.repo, capture_output=True, text=True,
@@ -194,7 +207,8 @@ class Bench:
         self.results = json.loads(self.out.read_text()) if self.out.exists() else {"singles": [], "teams": [], "events": []}
 
     def save(self) -> None:
-        self.out.write_text(json.dumps(self.results, indent=1))
+        with SAVE_LOCK:  # tasks run in parallel threads
+            self.out.write_text(json.dumps(self.results, indent=1))
 
     def patch(self, packet) -> bytes:
         path = Path(packet) / "patch.diff" if packet else None
@@ -204,7 +218,7 @@ class Bench:
         text = request(self.spec["kind"], self.tasks[tid])
         guidance = lab.skills_prompt(self.ws, text) if library else ""
         extra = f"\n\nLearned guidance (approved skills):\n{guidance}" if guidance else ""
-        proposer = Strategy(OpenCodeProposer("forgeproof", model, 900), "minimal", extra)
+        proposer = Strategy(OpenCodeProposer(AGENT, model, 900), "minimal", extra)
         try:
             r = run_task(self.ws, text=text, scope=["src/"], proposer=proposer,
                          commands=[f"python3 tests/test_{tid}.py"], intent=f"bench/{tag}/{tid}/{label}")
@@ -262,7 +276,7 @@ class Bench:
 
     def learn(self) -> None:
         try:
-            e = lab.propose_skill(self.ws, lab.OpenCodeEditor("forgeproof", EDITOR), editor_id=EDITOR)
+            e = lab.propose_skill(self.ws, lab.OpenCodeEditor(AGENT, EDITOR), editor_id=EDITOR)
         except LocalError as error:
             self.results["events"].append({"learn_error": str(error)})
             log(f"LEARN ERROR {error}")
@@ -297,7 +311,12 @@ class Bench:
             return {"tests_passed": passed, "review_outcome": "ACCEPTED" if passed else "REJECTED",
                     "skill_used": row["library"], "cost": 1.0}
         tasks = [{"task_id": t, "family_id": t} for t in tids]
-        out = lab.evaluate_library(self.ws, tasks, run_arm)
+        done: dict = {}
+
+        def fill(task: dict, library_on: bool) -> None:
+            done[(task["task_id"], library_on)] = run_arm(task, library_on)
+        fan([lambda t=t, on=on: fill(t, on) for t in tasks for on in (False, True)], self.parallel)
+        out = lab.evaluate_library(self.ws, tasks, lambda task, library_on: done[(task["task_id"], library_on)])
         self.results["events"].append({"evaluate_library": {k: out.get(k) for k in ("promote", "reason", "rows")}})
         self.save()
         log(f"evaluate_library: promote {out.get('promote')} ({out.get('reason')})")
@@ -369,6 +388,8 @@ def main() -> int:
     ap.add_argument("--phase", default="all", choices=("all", "train", "learn", "held", "eval", "team", "single"))
     ap.add_argument("--tasks", default="", help="comma-separated task ids for --phase team or single, or to limit --self-check")
     ap.add_argument("--no-breakers", action="store_true")
+    ap.add_argument("--parallel", type=int, default=3,
+                    help="benchmark jobs (singles and teams) run at once; each team runs 3 candidates in parallel itself")
     args = ap.parse_args()
     if args.self_check:
         return self_check(args.set, [t for t in args.tasks.split(",") if t])
@@ -387,24 +408,24 @@ def main() -> int:
     train = [t["id"] for t in b.spec["tasks"] if t["phase"] == "train"]
     held = [t["id"] for t in b.spec["tasks"] if t["phase"] == "held"]
     picked = [t for t in args.tasks.split(",") if t]
+    w = b.parallel = args.parallel
+    nb = not args.no_breakers
     if phase("train"):
-        for tid in train:
-            b.single(tid, "single-haiku", PROPOSER, False, "train")
-            b.team(tid, "high", "train", not args.no_breakers)
+        fan([job for tid in train for job in (lambda t=tid: b.single(t, "single-haiku", PROPOSER, False, "train"),
+                                              lambda t=tid: b.team(t, "high", "train", nb))], w)
     if phase("learn"):
         b.learn()
     if phase("held"):
-        for tid in held:
-            b.single(tid, "single-haiku-off", PROPOSER, False, "held")
-            b.single(tid, "single-haiku-on", PROPOSER, True, "held")
-            b.team(tid, "high", "held", not args.no_breakers)
-        b.team(held[0], "extreme", "held", not args.no_breakers)
+        fan([job for tid in held for job in (lambda t=tid: b.single(t, "single-haiku-off", PROPOSER, False, "held"),
+                                             lambda t=tid: b.single(t, "single-haiku-on", PROPOSER, True, "held"),
+                                             lambda t=tid: b.team(t, "high", "held", nb))]
+            + [lambda: b.team(held[0], "extreme", "held", nb)], w)
     if phase("eval"):
         b.evaluate(held)
-    for tid in picked if args.phase == "team" else []:
-        b.team(tid, "high", "pick", not args.no_breakers)
-    for tid in picked if args.phase == "single" else []:
-        b.single(tid, "single-haiku", PROPOSER, False, "pick")
+    if args.phase == "team":
+        fan([lambda t=tid: b.team(t, "high", "pick", nb) for tid in picked], w)
+    if args.phase == "single":
+        fan([lambda t=tid: b.single(t, "single-haiku", PROPOSER, False, "pick") for tid in picked], w)
     out = b.summary()
     print(json.dumps({k: out[k] for k in ("packets", "packets_verified", "calls_per_role", "roles_not_seen", "report")},
                      indent=1))

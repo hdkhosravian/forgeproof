@@ -206,6 +206,22 @@ def verify(public: bytes, purpose: str, body: dict, signature_hex: str) -> None:
         raise LocalError(f"invalid {purpose} signature", "SIGNATURE") from exc
 
 
+def _trace(role: str, model: str | None, label: str, started: float, ok: bool, attempt: int) -> None:
+    path = os.environ.get("FORGEPROOF_TRACE")
+    if not path:
+        return
+    line = json.dumps({"role": role, "model": model or "default", "label": label[:80], "start": round(started, 3),
+                       "end": round(time.time(), 3), "ok": ok, "attempt": attempt}, sort_keys=True) + "\n"
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, line.encode())
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
 @contextlib.contextmanager
 def traced(role: str, model: str | None, label: str = ""):
     """Append one line per model call to the file named by FORGEPROOF_TRACE (no prompt text, no output)."""
@@ -214,15 +230,31 @@ def traced(role: str, model: str | None, label: str = ""):
         yield
         ok = True
     finally:
-        path = os.environ.get("FORGEPROOF_TRACE")
-        if path:
-            line = json.dumps({"role": role, "model": model or "default", "label": label[:80], "start": round(started, 3),
-                               "end": round(time.time(), 3), "ok": ok}, sort_keys=True) + "\n"
-            try:
-                fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-                try:
-                    os.write(fd, line.encode())
-                finally:
-                    os.close(fd)
-            except OSError:
-                pass
+        _trace(role, model, label, started, ok, 1)
+
+
+# Provider or network blips, not model answers. Only these are retried.
+TRANSIENT = re.compile(r"ECONNRESET|ETIMEDOUT|ECONNREFUSED|socket connection was closed|overloaded|rate.?limit|"
+                       r"\b(429|502|503|529)\b", re.IGNORECASE)
+
+
+def run_model(command: list[str], *, cwd: Path | str, env: dict, timeout_s: int, role: str, model: str | None,
+              label: str = "", retries: int = 2, before_retry=None, delays=(5, 20)) -> subprocess.CompletedProcess:
+    """Run one model CLI call. A nonzero exit is traced as a failure. A transient provider error is retried up to
+    `retries` times; `before_retry` resets any partial work first. Timeouts are not retried."""
+    for attempt in range(1, retries + 2):
+        started = time.time()
+        try:
+            done = subprocess.run(command, cwd=str(cwd), env=env, capture_output=True, stdin=subprocess.DEVNULL,
+                                  timeout=timeout_s)
+        except (subprocess.TimeoutExpired, OSError):
+            _trace(role, model, label, started, False, attempt)
+            raise
+        _trace(role, model, label, started, done.returncode == 0, attempt)
+        transient = done.returncode != 0 and TRANSIENT.search(done.stderr.decode("utf-8", "replace")[-2000:])
+        if not transient or attempt > retries:
+            return done
+        if before_retry is not None:
+            before_retry()
+        time.sleep(delays[min(attempt - 1, len(delays) - 1)])
+    return done

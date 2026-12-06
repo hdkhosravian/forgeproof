@@ -21,7 +21,7 @@ DEFAULT_CONFIG = {
     "protected": [],
     "require_baseline_failure": False,
     "diagnostic_command": "python3 {test}",
-    "proposer": {"kind": "opencode", "agent": "forgeproof", "model": None, "timeout_s": 900},
+    "proposer": {"kind": "opencode", "agent": "forgeproof-worker", "model": None, "timeout_s": 900},
 }
 
 

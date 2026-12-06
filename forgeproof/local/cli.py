@@ -159,6 +159,7 @@ def main(argv: list[str] | None = None) -> int:
     le.add_argument("--tasks", required=True, help="JSON list of {task_id, family_id, text, scope, commands}")
     le.add_argument("--model", default="claude-agent/haiku")
     sub.add_parser("trace", help="summarize every model call recorded for this repository")
+    sub.add_parser("setup-opencode", help="install the forgeproof-worker OpenCode agent that every role runs as")
     status = sub.add_parser("status", help="list tasks and decisions")
     verify = sub.add_parser("verify", help="verify a packet directory")
     verify.add_argument("packet")
@@ -166,6 +167,10 @@ def main(argv: list[str] | None = None) -> int:
     apply = sub.add_parser("apply", help="apply a verified, published packet to the working tree")
     apply.add_argument("packet")
     args = parser.parse_args(argv)
+    if args.op == "setup-opencode":  # needs no repository
+        from .proposer import install_worker_agent
+        print(install_worker_agent())
+        return 0
     try:
         ws = _workspace()
         os.environ.setdefault("FORGEPROOF_TRACE", str(ws.root / "trace.jsonl"))

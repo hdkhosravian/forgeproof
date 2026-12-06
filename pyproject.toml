@@ -17,3 +17,4 @@ include = ["forgeproof*"]
 
 [tool.setuptools.package-data]
 "forgeproof.fixtures_data" = ["*.patch", "*.bundle"]
+"forgeproof.local" = ["opencode_worker.md"]

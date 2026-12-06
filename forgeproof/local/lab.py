@@ -22,7 +22,7 @@ from forgeproof.lab.export import TraceRecord, export_allowlisted_traces
 from forgeproof.lab.skills import (DeclarativeSkill, SkillValidationError, compute_skill_digest, skill_activates, validate_skill_schema,
                                    validate_skill_composition)
 
-from .common import LocalError, sign, traced, verify
+from .common import LocalError, run_model, sign, verify
 from .proposer import scrubbed_env
 from .workspace import Workspace
 
@@ -423,7 +423,7 @@ def evaluate_library(ws: Workspace, tasks: list[dict], run_arm: Callable[[dict, 
 class OpenCodeEditor:
     """Runs `opencode run` in an empty temp directory with a scrubbed environment and returns its text output."""
 
-    def __init__(self, agent: str = "forgeproof", model: str | None = None, timeout_s: int = 600,
+    def __init__(self, agent: str = "forgeproof-worker", model: str | None = None, timeout_s: int = 600,
                  binary: str | None = None):
         self.agent, self.model, self.timeout_s = agent, model, timeout_s
         self.binary = binary or shutil.which("opencode") or str(Path.home() / ".opencode/bin/opencode")
@@ -431,12 +431,11 @@ class OpenCodeEditor:
     def __call__(self, prompt: str) -> str:
         if not Path(self.binary).exists():
             raise LocalError("opencode not found (install it or set the editor binary)", "EDITOR")
-        command = [self.binary, "run", "--agent", self.agent] + (["--model", self.model] if self.model else [])
+        command = [self.binary, "run", "--archived", "--agent", self.agent] + (["--model", self.model] if self.model else [])
         with tempfile.TemporaryDirectory(prefix="forgeproof-editor-") as empty:
             try:
-                with traced("editor", self.model):
-                    done = subprocess.run(command + [prompt], cwd=empty, env=scrubbed_env(), capture_output=True,
-                                          stdin=subprocess.DEVNULL, timeout=self.timeout_s)
+                done = run_model(command + [prompt], cwd=empty, env=scrubbed_env(), timeout_s=self.timeout_s,
+                                 role="editor", model=self.model)
             except subprocess.TimeoutExpired as exc:
                 raise LocalError(f"editor timed out after {self.timeout_s}s", "EDITOR") from exc
             except OSError as exc:
