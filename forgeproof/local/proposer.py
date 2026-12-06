@@ -81,7 +81,8 @@ def lean_home() -> Path:
     opencode = home / ".config" / "opencode"
     _write_if_changed(opencode / "opencode.json", json.dumps(
         {"$schema": "https://opencode.ai/config.json", "share": "disabled", "autoupdate": False}).encode())
-    _write_if_changed(opencode / "agents" / f"{WORKER_AGENT}.md", (Path(__file__).parent / "opencode_worker.md").read_bytes())
+    for name, source in LEAN_AGENTS.items():
+        _write_if_changed(opencode / "agents" / f"{name}.md", source.read_bytes())
     return home
 
 
@@ -138,6 +139,9 @@ class OpenCodeProposer:
 
 
 WORKER_AGENT = "forgeproof-worker"
+# OpenCode agents available in the lean home: the worker, and the Harness² editor (forgeproof/h2).
+LEAN_AGENTS = {WORKER_AGENT: Path(__file__).parent / "opencode_worker.md",
+               "forgeproof-h2-editor": Path(__file__).parent.parent / "h2" / "opencode_editor.md"}
 
 
 def install_worker_agent(config_dir: Path | None = None) -> Path:

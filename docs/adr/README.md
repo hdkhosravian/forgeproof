@@ -20,6 +20,7 @@ ADRs capture consequential choices and tradeoffs. These entries translate the sp
 | [0014](0014-journal-witness-custody.md) | Journal, witness, and key custody | Proposed |
 | [0015](0015-local-real-use-mode.md) | Local real-use mode | Proposed |
 | [0016](0016-local-teams-and-learning.md) | Local teams and learning loop | Proposed |
+| [0017](0017-harness2-integration.md) | Upstream Harness² integration | Proposed |
 
 To add a decision, copy [the template](template.md), choose the next unused number, and describe context, decision, alternatives, consequences, and evidence. Link affected tasks and superseded records. Keep the index current.
 
