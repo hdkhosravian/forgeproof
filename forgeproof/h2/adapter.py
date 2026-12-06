@@ -158,13 +158,19 @@ class ForgeproofAdapter:
         return self.root / "base_harness"
 
     def validate_tree(self, harness: dict[str, str]) -> None:
-        """Upstream validates the OpenCode surface. With the frozen policy, code (any non-Markdown file) must match the
-        base harness: new scripts and plugins need owner approval before they run on a real repository."""
+        """Upstream validates the OpenCode surface. Plugins must use the OpenCode 2.x module form, or OpenCode skips them
+        silently. With the frozen policy, code (any non-Markdown file) must match the base harness: new scripts and
+        plugins need owner approval before they run on a real repository."""
+        from .base_harness import code_changes, plugin_errors
+        bad = plugin_errors(harness)
+        if bad:
+            raise ValueError(f"OpenCode 2.x would not load these plugins: {', '.join(bad)}. A plugin must be "
+                             "`export default { id: \"<name>\", setup: async (api) => { api.tool.hook(\"execute.before\", "
+                             "(t) => {...}) } }`; see plugin/README.md.")
         if self.code_policy != "frozen":
             return
         from harness2.core import tree
         from harness2.substrate.opencode import OPENCODE_SURFACE
-        from .base_harness import code_changes
         changed = code_changes(tree.read_tree(OPENCODE_SURFACE, self.base_harness()), harness)
         if changed:
             raise ValueError("This run may not add, change or remove scripts, plugins, subagents or Markdown "

@@ -12,7 +12,7 @@ from pathlib import Path
 from ..local.common import LocalError, canonical_json, sign, verify
 from ..local.workspace import Workspace
 from . import load_upstream
-from .base_harness import code_changes
+from .base_harness import code_changes, plugin_errors
 
 load_upstream()
 
@@ -37,6 +37,8 @@ def _read(source: Path) -> dict[str, str]:
         _tree.validate(OPENCODE_SURFACE, files)
     except ValueError as exc:
         raise LocalError(f"harness invalid: {exc}", "H2_RELEASE") from exc
+    if plugin_errors(files):
+        raise LocalError(f"OpenCode 2.x would not load plugins: {', '.join(plugin_errors(files))}", "H2_RELEASE")
     return files
 
 

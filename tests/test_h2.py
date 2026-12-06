@@ -254,6 +254,18 @@ class LiveTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "scripts/check.py"):
             a.validate_tree(dict(files, **{"scripts/check.py": "print(1)\n"}))
 
+    def test_plugins_must_use_the_opencode_2_module_form(self):  # legacy form is skipped silently by OpenCode 2.x
+        from forgeproof.h2.adapter import ForgeproofAdapter
+        from harness2.core import tree
+        from harness2.substrate.opencode import OPENCODE_SURFACE
+        a = ForgeproofAdapter(self.root / "tasks.json", self.root / "plugins")
+        files = tree.read_tree(OPENCODE_SURFACE, a.base_harness())
+        with self.assertRaisesRegex(ValueError, "plugin/old.ts.*export default"):
+            a.validate_tree(dict(files, **{"plugin/old.ts": "export const P = async (ctx) => ({})\n"}))
+        a.validate_tree(dict(files, **{"plugin/new.ts": 'export default { id: "n", setup: async (api) => {} }\n'}))
+        self.assertIn("export default", (a.base_harness() / "plugin" / "README.md").read_text())
+        self.assertIn("`subagent` tool", (a.base_harness() / "sub_agents" / "README.md").read_text())
+
 
 
 

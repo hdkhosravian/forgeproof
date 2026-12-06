@@ -4,6 +4,7 @@ The text is the worker and proposer guidance Forgeproof already used, moved into
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 SYSTEM_PROMPT = """\
@@ -33,6 +34,41 @@ TOOL_GUIDANCE = """\
   directory with relative paths. Every other shell command is refused.
 """
 
+# Upstream's c5/c8 stubs predate OpenCode 2.x: the delegation tool is now `subagent`, and a plugin must default-export
+# {id, setup}; a legacy `export const X = async (ctx) => hooks` module fails to load without any sign in the run.
+SUBAGENT_README = """\
+<!-- c5: delegated subagents, run in their OWN context with the `subagent` tool. Add one as
+sub_agents/<name>/AGENT.md with frontmatter `mode: subagent` and `description:`, and name it in the always-on text so
+the agent knows when to delegate. -->
+"""
+
+PLUGIN_README = """\
+<!-- c8: OpenCode plugins. They act INSIDE the tool loop: the only lever that can enforce something the model cannot
+skip. Add one as plugin/<name>.ts. OpenCode 2.x loads only this form (anything else is silently skipped):
+
+    export default {
+      id: "<name>",
+      setup: async (api) => {
+        api.tool.hook("execute.before", (t) => {   // t.tool, t.input (may be changed in place)
+          if (t.tool === "edit" && String(t.input?.path).startsWith("tests/")) throw new Error("tests are read-only");
+        });
+        api.tool.hook("execute.after", (t) => { /* t.tool, t.status, t.result, t.error */ });
+      },
+    };
+
+Throwing in execute.before blocks that call; the agent sees the error message. The working directory is
+process.cwd(). -->
+"""
+
+PLUGIN_FORM = re.compile(r"export\s+default\b[\s\S]*\b(setup|effect)\b")
+
+
+def plugin_errors(files: dict[str, str]) -> list[str]:
+    """Plugins OpenCode 2.x would skip without a trace: the module must default-export {id, setup|effect}."""
+    return [rel for rel, text in sorted(files.items())
+            if rel.startswith("plugin/") and rel.endswith(".ts") and not rel.split("/")[-1].startswith("_")
+            and not PLUGIN_FORM.search(text or "")]
+
 
 def write_base(directory: Path, memory: str = "") -> Path:
     """Write the base tree with the upstream OpenCode surface rules (README stubs included)."""
@@ -46,6 +82,8 @@ def write_base(directory: Path, memory: str = "") -> Path:
                   "tool_descriptions/tool_guidance.md": TOOL_GUIDANCE, "LongTermMEMORY.md": memory})
     directory.mkdir(parents=True, exist_ok=True)
     tree.write_tree(OPENCODE_SURFACE, files, directory, stubs=True)
+    (directory / "sub_agents" / "README.md").write_text(SUBAGENT_README)
+    (directory / "plugin" / "README.md").write_text(PLUGIN_README)
     return directory
 
 
