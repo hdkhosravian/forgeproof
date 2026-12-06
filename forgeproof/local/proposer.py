@@ -107,6 +107,10 @@ def _prompt(text: str, scope: list[str], protected: list[str]) -> str:
         f"Task:\n{text}\n")
 
 
+# The copy was in model hands: never run its git hooks or fsmonitor.
+_SAFE = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false")
+
+
 class OpenCodeProposer:
     """Runs `opencode run` (any OpenCode provider, such as Claude Agent) in a throwaway copy and captures a diff."""
     kind = "opencode"
@@ -134,8 +138,8 @@ class OpenCodeProposer:
         try:
             done = run_model(command, cwd=workdir, env=scrubbed_env(), timeout_s=self.timeout_s, role="proposer",
                              model=self.model, label=task,
-                             before_retry=lambda: (git("reset", "-q", "--hard", cwd=workdir),
-                                                   git("clean", "-qfdx", cwd=workdir), fresh()))
+                             before_retry=lambda: (git(*_SAFE, "reset", "-q", "--hard", cwd=workdir),
+                                                   git(*_SAFE, "clean", "-qfdx", cwd=workdir), fresh()))
         except subprocess.TimeoutExpired as exc:
             raise LocalError(f"proposer timed out after {self.timeout_s}s", "PROPOSER", "HOLD_PROPOSER") from exc
         if done.returncode != 0:
@@ -144,8 +148,8 @@ class OpenCodeProposer:
         if self.harness:
             from ..h2.adapter import unrender_harness
             unrender_harness(workdir, rendered)
-        git("add", "-A", cwd=workdir)
-        return git("diff", "--cached", "--binary", "--no-color", "HEAD", cwd=workdir)
+        git(*_SAFE, "add", "-A", cwd=workdir)
+        return git(*_SAFE, "diff", "--cached", "--binary", "--no-color", "HEAD", cwd=workdir)
 
 
 WORKER_AGENT = "forgeproof-worker"

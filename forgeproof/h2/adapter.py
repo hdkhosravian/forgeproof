@@ -232,8 +232,7 @@ class ForgeproofAdapter:
                    "--model", self.solver_model, worker_prompt(task)]
         done = run_model(command, cwd=ws, env=env, timeout_s=timeout, role="h2-executor", model=self.solver_model,
                          label=task.id, retries=1,
-                         before_retry=lambda: (git("checkout", "-q", "--", ".", cwd=ws), git("clean", "-qfd", "-e",
-                                               "AGENTS.md", "-e", ".opencode", "-e", "scripts", cwd=ws)))
+                         before_retry=lambda: _reset(ws, run_dir))
         (run_dir / "events.jsonl").write_bytes(done.stdout)
         (run_dir / "stderr.txt").write_bytes(done.stderr[-20000:])
         if done.returncode != 0:
@@ -350,6 +349,14 @@ def unrender_harness(ws: Path, rendered: list[str]) -> None:
 def _git(ws: Path, *args: str) -> bytes:
     """git with repository hooks and fsmonitor off (the workspace was in model hands)."""
     return git("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false", *args, cwd=ws)
+
+
+def _reset(ws: Path, run_dir: Path) -> None:
+    """Before a retry: trusted .git from the pre-rollout snapshot, then drop the failed attempt (harness kept)."""
+    shutil.rmtree(ws / ".git", ignore_errors=True)
+    shutil.copytree(run_dir / "git-base", ws / ".git")
+    _git(ws, "checkout", "-q", "--", ".")
+    _git(ws, "clean", "-qfd", "-e", "AGENTS.md", "-e", ".opencode", "-e", "scripts")
 
 
 def _changed(ws: Path, base: str) -> list[str]:
