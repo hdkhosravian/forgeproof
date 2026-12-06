@@ -64,6 +64,10 @@ forgeproof status; forgeproof verify <packet>; forgeproof apply <packet>
 forgeproof lab list | propose | approve <id> --reviewer <you> | eval --tasks tasks.json
 ```
 
+Run `forgeproof setup-opencode` once. It installs the `forgeproof-worker` OpenCode agent (`forgeproof/local/opencode_worker.md`) that every role runs as. A non-interactive `opencode run` rejects any permission set to "ask", so without this agent a global `bash "*": "ask"` rule blocks every shell call and models cannot run tests.
+
+**Security: model-run Python is not sandboxed.** The worker agent allows `python3 *` and `python *` and denies every other shell command, the network tools and directories outside the copy. Python itself is not contained: code a model runs has your user permissions. It can read credentials such as `~/.ssh` or tokens, write outside the throwaway copy, and open network connections. A model can be steered by text inside the repository or another agent's output. Use local mode only on repositories and tasks you trust. Run it under a separate low-privilege account or a VM if you need more. A sandboxed runner (for example macOS `sandbox-exec` around each model call) is not built yet.
+
 State lives under `.git/forgeproof`. Proposers, the diagnostic author, the breakers, the test critic, the selector and the reviewer all run through `opencode run`, so the model route is whatever OpenCode has (here `claude-agent/*`). Use `--check "<command>"` to replace the configured checks for one task.
 
 `team` roles and their flags:
