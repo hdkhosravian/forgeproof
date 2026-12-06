@@ -25,7 +25,7 @@ from forgeproof.search.extreme import ChallengeWave, evaluate_extreme_mode
 from forgeproof.search.matrix import run_diagnostic_matrix
 from forgeproof.search.modes import evaluate_quality_mode
 
-from .common import LocalError, apply_patch, export, head, run_command, sha256
+from .common import LocalError, apply_patch, export, head, patch_paths, run_command, sha256
 from .engine import PUBLISHED, run_task, task_id
 from .workspace import DEFAULT_DIAGNOSTIC_COMMAND
 from .roles import (PYTHON_STYLE, REVIEW_DIFF, SELECT_DIR, OpenCodeRole, author_breaker, author_diagnostics, critic_prompt,
@@ -160,6 +160,10 @@ def _critique(ws, base: str, critic: OpenCodeRole, text: str, files: dict[str, b
         return dict(zip(tests, pool.map(judge, tests)))
 
 
+# Files OpenCode or Claude read as instructions or configuration. The full diff still shows such changes to the reviewer.
+AGENT_CONFIG = {"AGENTS.md", "CLAUDE.md", "opencode.json", "opencode.jsonc", ".opencode", ".claude"}
+
+
 @contextlib.contextmanager
 def role_copy(ws, base: str, applied: bytes | None = None, diffs: dict[str, bytes] | None = None):
     """A throwaway export of `base` for the selector or the reviewer, so they can read the specification and the full
@@ -171,6 +175,10 @@ def role_copy(ws, base: str, applied: bytes | None = None, diffs: dict[str, byte
         export(ws.repo, base, work)
         if applied:
             apply_patch(applied, work)
+            for rel in patch_paths(applied):  # a candidate must not plant agent instructions for the role that judges it
+                if Path(rel).name in AGENT_CONFIG or rel.split("/")[0] in AGENT_CONFIG:
+                    target = work / rel
+                    shutil.rmtree(target) if target.is_dir() else target.unlink(missing_ok=True)
             (work / REVIEW_DIFF).parent.mkdir(parents=True, exist_ok=True)
             (work / REVIEW_DIFF).write_bytes(applied)
         if diffs:
@@ -411,7 +419,10 @@ def run_team(ws, *, text: str, scope: list[str] | None, candidates: list[Candida
     extreme = None
     # Challenge waves are the costliest step (55% of one measured run) and only help when there is doubt: run them when
     # no reviewer accepted the winner or it fails validated tests, unless the caller asks for them always.
-    doubt = (not review or review["verdict"] != "ACCEPT" or rows[winner]["metrics"]["evidence_fail"] > 0) if winner else True
+    # The verdict comes from a model that read the patch, so it never skips the waves alone: validated tests must
+    # also exist and all pass.
+    doubt = (not review or review["verdict"] != "ACCEPT" or not validated
+             or rows[winner]["metrics"]["evidence_fail"] > 0) if winner else True
     if mode == "extreme" and winner and challenger is not None and not (challenge == "auto" and not doubt):
         extreme = _extreme(ws, team, text, scope, rows, winner, challenger, waves, intent, authors, review,
                            base=base, diag_files=evidence_files, diag_command=diag_command, commands=commands,
@@ -423,7 +434,8 @@ def run_team(ws, *, text: str, scope: list[str] | None, candidates: list[Candida
             outcome["status"] = "SELECTED_QUALITY_SHORTFALL"
     elif mode == "extreme" and winner and challenger is not None:
         extreme = {"status": "SKIPPED", "waves": [],
-                   "reason": "the reviewer accepted the winner and it passes every validated test; no challenge needed"}
+                   "reason": "the reviewer accepted the winner and it passes every validated test (at least one); no challenge "
+                             "needed"}
     if winner and review and review["verdict"] != "ACCEPT" and outcome["status"] == "SELECTED":
         # Advisory only: the winner stays, but the status tells the human to read the reviewer's notes first.
         outcome["status"] = "SELECTED_REVIEW_CONCERNS"
