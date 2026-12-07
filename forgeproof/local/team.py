@@ -160,8 +160,14 @@ def _critique(ws, base: str, critic: OpenCodeRole, text: str, files: dict[str, b
         return dict(zip(tests, pool.map(judge, tests)))
 
 
-# Files OpenCode or Claude read as instructions or configuration. The full diff still shows such changes to the reviewer.
-AGENT_CONFIG = {"AGENTS.md", "CLAUDE.md", "opencode.json", "opencode.jsonc", ".opencode", ".claude"}
+# Names OpenCode or Claude read as instructions or configuration, compared case-insensitively (macOS file systems
+# are). Any dot-path the patch adds is also dropped. The full diff still shows such changes to the reviewer.
+AGENT_CONFIG = {"agents.md", "claude.md", "context.md"}
+
+
+def agent_config(rel: str) -> bool:
+    parts = [part.casefold() for part in rel.split("/") if part]
+    return any(part.startswith(".") or part in AGENT_CONFIG or part.startswith("opencode.") for part in parts)
 
 
 @contextlib.contextmanager
@@ -176,7 +182,7 @@ def role_copy(ws, base: str, applied: bytes | None = None, diffs: dict[str, byte
         if applied:
             apply_patch(applied, work)
             for rel in patch_paths(applied):  # a candidate must not plant agent instructions for the role that judges it
-                if Path(rel).name in AGENT_CONFIG or rel.split("/")[0] in AGENT_CONFIG:
+                if agent_config(rel):
                     target = work / rel
                     shutil.rmtree(target) if target.is_dir() else target.unlink(missing_ok=True)
             (work / REVIEW_DIFF).parent.mkdir(parents=True, exist_ok=True)

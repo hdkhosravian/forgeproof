@@ -423,6 +423,14 @@ class ChallengeAndBreakerSkipTest(TeamBase):
             self.assertIn("return a + b", (work / "src/calc.py").read_text())
             self.assertIn(b"VERDICT: ACCEPT", (work / ".forgeproof/patch.diff").read_bytes())
 
+    def test_agent_config_match_ignores_case_and_covers_dot_paths(self):
+        from forgeproof.local.team import agent_config
+        for rel in ("src/agents.md", "src/Claude.MD", "src/CONTEXT.md", "src/.opencode/x.ts", "src/.agents/a.md",
+                    "src/OpenCode.jsonc", "src/.env"):
+            self.assertTrue(agent_config(rel), rel)
+        for rel in ("src/calc.py", "src/agents_util.py", "src/readme.md"):
+            self.assertFalse(agent_config(rel), rel)
+
     def test_extreme_still_challenges_after_reviewer_concerns(self):
         cands = [self.cand("a", "minimal", "a + b", "m1"), self.cand("b", "defensive", "b + a", "m2")]
         out = self.team(cands, mode="extreme", waves=1, selector=PICK_A, challenger_model="m4",
