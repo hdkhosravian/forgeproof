@@ -78,3 +78,14 @@ Re-implementing Propose–Probe–Compose inside Forgeproof would give tighter c
   - A lean-home race stopped 16 probe rollouts from starting. It is now fixed.
 
   The paired comparison is still open: it needs a task set where the base harness fails the sealed tests. No release has been promoted.
+- **Fair-grader lab (run 2026-12-06, leans positive, not significant).** On a `sqlparse` task set where the base harness fails (4 of 8 hard rollouts pass), the final harness passed 7 of 8. Library on against off: 12 of 16 hard rollouts against 9 of 16, and 2 of 2 streams all-pass against 1 of 2. One run per arm.
+- **Regex engine comparison (run 2026-12-07, one run each).** A sealed Rust task: a Pike VM regex engine with captures, leftmost-first, `find_iter` rules and linear time, scored on 393 capture cases, 133 `find_iter` cases and 17 test functions, plus robustness extras (50 000-deep nesting, `((a{1000}){1000}){1000}`). Costs are list prices from OpenCode token counts, with Haiku's long-prompt tier applied per step.
+
+  | Run | Hidden tests | Robustness | Cost | Wall | Code-read score |
+  |---|---|---|---|---|---|
+  | `team --mode extreme`, Haiku 5.5 high in every role (`--no-review`) | all pass | deep nesting safe; size blow-up hangs | $2.39 | 60 min | 92 |
+  | `team --mode extreme`, default mixed models | all pass | deep nesting overflows | $4.25 | 19 min | 90 |
+  | `h2 run`, Haiku 5.5 high | 1 of 17 functions fails (`[a-\d]` accepted) | deep nesting overflows | $0.47 | 32 min | 84 |
+  | one Sonnet 5.5 high agent | 386/394, 129/133, 14 of 17 functions | deep nesting overflows | $0.52 | 2 min | 74 |
+
+  In the Haiku-only team run, all three candidates already passed the hidden tests. Haiku breakers found the deep-nesting stack overflow, the Haiku critic judged those tests valid and one unclear test invalid, and repair fixed all three candidates. The two challenge waves found nothing better, as in the mixed run. Repair also made one candidate worse on a hand test (`[a-\d]`), but the selector chose another. The Haiku-only status is `SELECTED_QUALITY_SHORTFALL` by design, because no independent reviewer exists. The runs used code from before commit 27ff10c; neither change applies to a run without a reviewer.
