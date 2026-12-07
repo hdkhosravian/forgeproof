@@ -162,12 +162,13 @@ def _critique(ws, base: str, critic: OpenCodeRole, text: str, files: dict[str, b
 
 # Names OpenCode or Claude read as instructions or configuration, compared case-insensitively (macOS file systems
 # are). Any dot-path the patch adds is also dropped. The full diff still shows such changes to the reviewer.
-AGENT_CONFIG = {"agents.md", "claude.md", "context.md"}
+AGENT_CONFIG = ("agents", "claude", "context", "opencode")
 
 
 def agent_config(rel: str) -> bool:
+    """Any dot-path, or any name such as AGENTS.md, CLAUDE.local.md or opencode.jsonc (name before the first dot)."""
     parts = [part.casefold() for part in rel.split("/") if part]
-    return any(part.startswith(".") or part in AGENT_CONFIG or part.startswith("opencode.") for part in parts)
+    return any(part.startswith(".") or part.split(".")[0] in AGENT_CONFIG for part in parts)
 
 
 @contextlib.contextmanager
