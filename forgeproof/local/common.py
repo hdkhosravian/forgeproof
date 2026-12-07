@@ -19,6 +19,8 @@ from forgeproof.authority.crypto import ed25519_sign, ed25519_verify
 from forgeproof.core.canonical import canonical_json
 
 MAX_OUTPUT = 1_000_000
+MAX_TEST_OUTPUT = 64 << 20     # a test run printing more is killed
+MAX_MODEL_OUTPUT = 256 << 20   # the same for one model CLI call (its JSON event stream included)
 
 
 class LocalError(Exception):
@@ -80,35 +82,79 @@ def tree_memory(root: int) -> list[tuple[int, int]]:
     return found
 
 
-class MemoryGuard:
-    """While the block runs, kill the largest process of the tree under `pid` whenever the tree holds more than
-    `limit_mb`. The root itself is killed only when it is the largest. `killed` records what was killed."""
+class Capture:
+    """Read a pipe to its end in a thread while holding at most `keep` bytes (the last ones). A command that prints
+    without end would otherwise grow Forgeproof's own memory by gigabytes per second. The hash covers every byte.
+    After `limit` bytes the process group `pgid` is killed: no test or model call needs that much output."""
 
-    def __init__(self, pid: int, limit_mb: int | None = None, interval: float = 0.5):
+    def __init__(self, pipe, keep: int, limit: int, pgid: int):
+        import threading
+        self.pipe, self.keep, self.limit, self.pgid = pipe, keep, limit, pgid
+        self.digest, self.data, self.total, self.flooded = hashlib.sha256(), bytearray(), 0, False
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        fd = self.pipe.fileno()
+        while chunk := os.read(fd, 1 << 16):
+            self.digest.update(chunk)
+            self.total += len(chunk)
+            self.data += chunk
+            if len(self.data) > 2 * self.keep:
+                del self.data[:-self.keep]
+            if self.total > self.limit and not self.flooded:
+                self.flooded = True
+                kill_group(self.pgid)
+
+    def result(self) -> bytes:
+        self._thread.join(timeout=10)
+        return bytes(self.data[-self.keep:])
+
+
+# All guarded trees together may hold this much (default: half of physical memory). When they go over, the
+# guard whose tree is the largest kills that tree's largest process.
+TOTAL_MEMORY_LIMIT_MB = int(os.environ.get("FORGEPROOF_TOTAL_MEMORY_LIMIT_MB", "0")) or (
+    os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // 2 >> 20)
+
+
+class MemoryGuard:
+    """While the block runs, measure the tree under `pid` and kill its largest process when the tree holds more than
+    `limit_mb`, or when all running guards together hold more than TOTAL_MEMORY_LIMIT_MB and this tree is the
+    largest. With `count_root=False` (a model CLI) the root is neither counted nor killed: only what its tools start."""
+
+    _active: set = set()
+
+    def __init__(self, pid: int, limit_mb: int | None = None, interval: float = 0.5, count_root: bool = True):
         import threading
         self.pid, self.limit = pid, (limit_mb or MEMORY_LIMIT_MB) << 20
-        self.interval, self.killed = interval, []
+        self.interval, self.killed, self.size, self.count_root = interval, [], 0, count_root
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     def _run(self) -> None:
         while not self._stop.wait(self.interval):
-            tree = tree_memory(self.pid)
-            total = sum(size for _, size in tree)
-            if total <= self.limit:
+            tree = tree_memory(self.pid)[0 if self.count_root else 1:]
+            self.size = total = sum(size for _, size in tree)
+            if not tree:
+                continue
+            everyone = sum(guard.size for guard in list(MemoryGuard._active))
+            largest = max(list(MemoryGuard._active), key=lambda guard: guard.size, default=self) is self
+            if total <= self.limit and not (everyone > TOTAL_MEMORY_LIMIT_MB << 20 and largest):
                 continue
             pid, size = max(tree, key=lambda item: item[1])
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.kill(pid, signal.SIGKILL)
-                self.killed.append({"pid": pid, "mb": size >> 20, "tree_mb": total >> 20})
+                self.killed.append({"pid": pid, "mb": size >> 20, "tree_mb": total >> 20, "all_mb": everyone >> 20})
 
     def __enter__(self) -> "MemoryGuard":
+        MemoryGuard._active.add(self)
         self._thread.start()
         return self
 
     def __exit__(self, *exc) -> None:
         self._stop.set()
         self._thread.join()
+        MemoryGuard._active.discard(self)
 
 
 def kill_group(pid: int) -> None:
@@ -267,10 +313,7 @@ def run_command(command: str, cwd: Path, timeout_s: int, home: Path) -> dict:
            "PYTHONDONTWRITEBYTECODE": "1", "CI": "1"}
     process = subprocess.Popen(["/bin/sh", "-c", command], cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, preexec_fn=limits)
-    chunks: list[bytes] = []
-    import threading
-    reader = threading.Thread(target=lambda: chunks.append(process.stdout.read()), daemon=True)
-    reader.start()
+    capture = Capture(process.stdout, MAX_OUTPUT, MAX_TEST_OUTPUT, process.pid)
     with MemoryGuard(process.pid) as guard:
         try:
             process.wait(timeout=timeout_s)
@@ -279,14 +322,15 @@ def run_command(command: str, cwd: Path, timeout_s: int, home: Path) -> dict:
             timed_out = True
     kill_group(process.pid)  # on timeout, and background processes the command left behind
     process.wait()
-    reader.join(timeout=10)
-    output = chunks[0] if chunks else b""
+    output = capture.result()
     if guard.killed:
         output += f"\n[forgeproof] killed {guard.killed}: over the {MEMORY_LIMIT_MB} MB memory limit\n".encode()
+    if capture.flooded:
+        output += f"\n[forgeproof] killed: printed more than {MAX_TEST_OUTPUT >> 20} MB\n".encode()
     return {"exit_code": -9 if timed_out else process.returncode, "timed_out": timed_out,
-            "memory_killed": bool(guard.killed),
+            "memory_killed": bool(guard.killed), "output_flooded": capture.flooded,
             "duration_ms": int((time.monotonic() - started) * 1000),
-            "output_sha256": sha256(output), "output_tail": output[-2000:].decode("utf-8", "replace")}
+            "output_sha256": capture.digest.hexdigest(), "output_tail": output[-2000:].decode("utf-8", "replace")}
 
 
 def signing_input(purpose: str, body: dict) -> bytes:
@@ -340,26 +384,17 @@ def _run_tree(command: list[str], cwd: Path | str, env: dict, timeout_s: int) ->
     """subprocess.run in its own session, under a MemoryGuard. Whatever the model's tools started (test runs, servers)
     is killed when the CLI exits or times out. The call waits for the CLI process, not for its pipes to close: a
     leftover background child holding the pipes would otherwise keep the call open until the timeout."""
-    import threading
     process = subprocess.Popen(command, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, start_new_session=True)
-    chunks: dict[str, bytes] = {}
-
-    def drain(name: str, pipe) -> None:
-        chunks[name] = pipe.read()
-    readers = [threading.Thread(target=drain, args=(n, p), daemon=True)
-               for n, p in (("out", process.stdout), ("err", process.stderr))]
-    for reader in readers:
-        reader.start()
+    out = Capture(process.stdout, 64 << 20, MAX_MODEL_OUTPUT, process.pid)
+    err = Capture(process.stderr, MAX_OUTPUT, MAX_MODEL_OUTPUT, process.pid)
     try:
-        with MemoryGuard(process.pid):
+        with MemoryGuard(process.pid, count_root=False):
             process.wait(timeout=timeout_s)
     finally:
         kill_group(process.pid)
         process.wait()
-        for reader in readers:
-            reader.join(timeout=10)
-    return subprocess.CompletedProcess(command, process.returncode, chunks.get("out", b""), chunks.get("err", b""))
+    return subprocess.CompletedProcess(command, process.returncode, out.result(), err.result())
 
 
 def run_model(command: list[str], *, cwd: Path | str, env: dict, timeout_s: int, role: str, model: str | None,

@@ -255,6 +255,15 @@ class MemoryGuardTest(unittest.TestCase):
         self.assertNotIn("survived", result["output_tail"])
         self.assertFalse(common.run_command("echo ok", root, 30, root)["memory_killed"])
 
+    def test_endless_output_is_cut_and_not_held_in_memory(self):
+        from forgeproof.local import common
+        root = Path(tempfile.mkdtemp())
+        started = time.monotonic()
+        result = common.run_command("yes flood", root, 120, root)
+        self.assertTrue(result["output_flooded"])
+        self.assertLess(time.monotonic() - started, 60)
+        self.assertIn("printed more than", result["output_tail"])
+
 
 class LeanHomeTest(unittest.TestCase):
     def test_model_calls_get_the_login_but_not_personal_plugins_or_mcp(self):
