@@ -1,4 +1,5 @@
 import os
+import time
 """Local real-use mode on real temporary git repositories with real subprocess checks (ADR 0015)."""
 import json
 import subprocess
@@ -226,6 +227,33 @@ echo answer
                          model="m", retries=2, delays=(0,))
         self.assertEqual(done.returncode, 1)
         self.assertEqual(len(self.lines()), 3)
+
+    def test_children_of_a_model_call_die_with_it_and_do_not_hold_it_open(self):
+        from forgeproof.local.common import run_model
+        mark = f"fp-orphan-{os.getpid()}"
+        started = time.monotonic()
+        done = run_model(["/bin/sh", "-c", f"(exec -a {mark} sleep 300 &); echo hi"], cwd=self.dir, env=self.env,
+                         timeout_s=30, role="proposer", model="m")
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(done.stdout, b"hi\n")
+        time.sleep(0.5)
+        self.assertEqual(subprocess.run(["pgrep", "-f", mark], capture_output=True).stdout, b"")
+
+
+class MemoryGuardTest(unittest.TestCase):
+    def test_a_runaway_command_is_killed_at_the_limit(self):
+        from forgeproof.local import common
+        root = Path(tempfile.mkdtemp())
+        grow = ("python3 -c \"import time\nb=[]\nfor i in range(40):\n    b.append(bytearray(64<<20)); "
+                "time.sleep(0.05)\nprint('survived')\"")
+        old, common.MEMORY_LIMIT_MB = common.MEMORY_LIMIT_MB, 512
+        try:
+            result = common.run_command(grow, root, 60, root)
+        finally:
+            common.MEMORY_LIMIT_MB = old
+        self.assertTrue(result["memory_killed"])
+        self.assertNotIn("survived", result["output_tail"])
+        self.assertFalse(common.run_command("echo ok", root, 30, root)["memory_killed"])
 
 
 class LeanHomeTest(unittest.TestCase):

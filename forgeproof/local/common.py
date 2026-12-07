@@ -29,6 +29,94 @@ class LocalError(Exception):
         self.code, self.hold = code, hold
 
 
+# Memory one command tree (a test run, or a model CLI and everything its tools start) may use. macOS enforces no
+# memory rlimit, so a watcher measures the tree and kills its largest process when the total goes over.
+# The default is an eighth of physical memory (at least 1.5 GB): several trees run at once in a team.
+MEMORY_LIMIT_MB = int(os.environ.get("FORGEPROOF_MEMORY_LIMIT_MB", "0")) or max(
+    1536, os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // 8 >> 20)
+
+
+def _footprint(pid: int, rss_kb: int) -> int:
+    """Bytes a process really holds. On macOS this is the physical footprint, which also counts compressed memory
+    (RSS stays small while a runaway allocation is compressed); elsewhere it is RSS."""
+    if _LIBPROC is not None:
+        import ctypes
+        buf = ctypes.create_string_buffer(256)  # rusage_info_v0; ri_phys_footprint is at byte 72
+        if _LIBPROC.proc_pid_rusage(pid, 0, buf) == 0:
+            return int.from_bytes(buf.raw[72:80], "little")
+    return rss_kb * 1024
+
+
+def _load_libproc():
+    import sys
+    if sys.platform != "darwin":
+        return None
+    import ctypes
+    try:
+        return ctypes.CDLL("/usr/lib/libproc.dylib")
+    except OSError:
+        return None
+
+
+_LIBPROC = _load_libproc()
+
+
+def tree_memory(root: int) -> list[tuple[int, int]]:
+    """(pid, bytes) for `root` and all its descendants."""
+    out = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,rss="], capture_output=True, text=True).stdout
+    kids: dict[int, list[tuple[int, int]]] = {}
+    rss: dict[int, int] = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 3:
+            pid, ppid, kb = map(int, parts)
+            kids.setdefault(ppid, []).append((pid, kb))
+            rss[pid] = kb
+    found, todo = [], [root]
+    while todo:
+        pid = todo.pop()
+        found.append((pid, _footprint(pid, rss.get(pid, 0))))
+        todo.extend(child for child, _ in kids.get(pid, []))
+    return found
+
+
+class MemoryGuard:
+    """While the block runs, kill the largest process of the tree under `pid` whenever the tree holds more than
+    `limit_mb`. The root itself is killed only when it is the largest. `killed` records what was killed."""
+
+    def __init__(self, pid: int, limit_mb: int | None = None, interval: float = 0.5):
+        import threading
+        self.pid, self.limit = pid, (limit_mb or MEMORY_LIMIT_MB) << 20
+        self.interval, self.killed = interval, []
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.interval):
+            tree = tree_memory(self.pid)
+            total = sum(size for _, size in tree)
+            if total <= self.limit:
+                continue
+            pid, size = max(tree, key=lambda item: item[1])
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGKILL)
+                self.killed.append({"pid": pid, "mb": size >> 20, "tree_mb": total >> 20})
+
+    def __enter__(self) -> "MemoryGuard":
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._stop.set()
+        self._thread.join()
+
+
+def kill_group(pid: int) -> None:
+    """Kill a process group started with its own session, so nothing it spawned outlives it."""
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pid, signal.SIGKILL)
+
+
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -179,14 +267,24 @@ def run_command(command: str, cwd: Path, timeout_s: int, home: Path) -> dict:
            "PYTHONDONTWRITEBYTECODE": "1", "CI": "1"}
     process = subprocess.Popen(["/bin/sh", "-c", command], cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, preexec_fn=limits)
-    try:
-        output, _ = process.communicate(timeout=timeout_s)
-        timed_out = False
-    except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGKILL)
-        output, _ = process.communicate()
-        timed_out = True
+    chunks: list[bytes] = []
+    import threading
+    reader = threading.Thread(target=lambda: chunks.append(process.stdout.read()), daemon=True)
+    reader.start()
+    with MemoryGuard(process.pid) as guard:
+        try:
+            process.wait(timeout=timeout_s)
+            timed_out = False
+        except subprocess.TimeoutExpired:
+            timed_out = True
+    kill_group(process.pid)  # on timeout, and background processes the command left behind
+    process.wait()
+    reader.join(timeout=10)
+    output = chunks[0] if chunks else b""
+    if guard.killed:
+        output += f"\n[forgeproof] killed {guard.killed}: over the {MEMORY_LIMIT_MB} MB memory limit\n".encode()
     return {"exit_code": -9 if timed_out else process.returncode, "timed_out": timed_out,
+            "memory_killed": bool(guard.killed),
             "duration_ms": int((time.monotonic() - started) * 1000),
             "output_sha256": sha256(output), "output_tail": output[-2000:].decode("utf-8", "replace")}
 
@@ -238,6 +336,32 @@ TRANSIENT = re.compile(r"ECONNRESET|ETIMEDOUT|ECONNREFUSED|socket connection was
                        r"\b(429|502|503|529)\b", re.IGNORECASE)
 
 
+def _run_tree(command: list[str], cwd: Path | str, env: dict, timeout_s: int) -> subprocess.CompletedProcess:
+    """subprocess.run in its own session, under a MemoryGuard. Whatever the model's tools started (test runs, servers)
+    is killed when the CLI exits or times out. The call waits for the CLI process, not for its pipes to close: a
+    leftover background child holding the pipes would otherwise keep the call open until the timeout."""
+    import threading
+    process = subprocess.Popen(command, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, start_new_session=True)
+    chunks: dict[str, bytes] = {}
+
+    def drain(name: str, pipe) -> None:
+        chunks[name] = pipe.read()
+    readers = [threading.Thread(target=drain, args=(n, p), daemon=True)
+               for n, p in (("out", process.stdout), ("err", process.stderr))]
+    for reader in readers:
+        reader.start()
+    try:
+        with MemoryGuard(process.pid):
+            process.wait(timeout=timeout_s)
+    finally:
+        kill_group(process.pid)
+        process.wait()
+        for reader in readers:
+            reader.join(timeout=10)
+    return subprocess.CompletedProcess(command, process.returncode, chunks.get("out", b""), chunks.get("err", b""))
+
+
 def run_model(command: list[str], *, cwd: Path | str, env: dict, timeout_s: int, role: str, model: str | None,
               label: str = "", retries: int = 2, before_retry=None, delays=(5, 20)) -> subprocess.CompletedProcess:
     """Run one model CLI call. A nonzero exit is traced as a failure. A transient provider error is retried up to
@@ -245,8 +369,7 @@ def run_model(command: list[str], *, cwd: Path | str, env: dict, timeout_s: int,
     for attempt in range(1, retries + 2):
         started = time.time()
         try:
-            done = subprocess.run(command, cwd=str(cwd), env=env, capture_output=True, stdin=subprocess.DEVNULL,
-                                  timeout=timeout_s)
+            done = _run_tree(command, cwd, env, timeout_s)
         except (subprocess.TimeoutExpired, OSError):
             _trace(role, model, label, started, False, attempt)
             raise
