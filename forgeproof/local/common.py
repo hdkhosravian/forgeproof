@@ -309,8 +309,11 @@ def run_command(command: str, cwd: Path, timeout_s: int, home: Path) -> dict:
 
     import time
     started = time.monotonic()
+    real = Path.home()  # toolchains (rustup, cargo) live in the real home, not the scratch one
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(home), "LANG": "C.UTF-8",
-           "PYTHONDONTWRITEBYTECODE": "1", "CI": "1"}
+           "PYTHONDONTWRITEBYTECODE": "1", "CI": "1",
+           "RUSTUP_HOME": os.environ.get("RUSTUP_HOME", str(real / ".rustup")),
+           "CARGO_HOME": os.environ.get("CARGO_HOME", str(real / ".cargo"))}
     process = subprocess.Popen(["/bin/sh", "-c", command], cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, preexec_fn=limits)
     capture = Capture(process.stdout, MAX_OUTPUT, MAX_TEST_OUTPUT, process.pid)

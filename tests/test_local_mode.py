@@ -265,6 +265,14 @@ class MemoryGuardTest(unittest.TestCase):
         self.assertIn("printed more than", result["output_tail"])
 
 
+    def test_owner_checks_find_the_real_rust_toolchain(self):  # e2e 2026-12-10: cargo checks failed under the scratch HOME
+        from forgeproof.local import common
+        root = Path(tempfile.mkdtemp())
+        clean = {k: v for k, v in os.environ.items() if k not in ("RUSTUP_HOME", "CARGO_HOME")}
+        with mock.patch.dict(os.environ, clean, clear=True):
+            out = common.run_command('echo "$RUSTUP_HOME|$CARGO_HOME"', root, 30, root)["output_tail"]
+        self.assertEqual(out.strip(), f"{Path.home() / '.rustup'}|{Path.home() / '.cargo'}")
+
 class LeanHomeTest(unittest.TestCase):
     def test_model_calls_get_the_login_but_not_personal_plugins_or_mcp(self):
         from unittest import mock
