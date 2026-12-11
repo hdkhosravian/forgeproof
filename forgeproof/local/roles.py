@@ -79,12 +79,13 @@ def _collect(workdir: Path) -> dict[str, bytes]:
 def author_breaker(role: OpenCodeRole, workdir: Path, text: str, style: str = PYTHON_STYLE) -> dict[str, bytes]:
     """The breaker reads ONE candidate implementation (already applied in `workdir`) and tries to write tests that
     expose a violation of the task's specification. Its tests are untrusted: the team only counts a breaker test
-    against a candidate when at least one other verified candidate passes it."""
+    against a candidate when another verified candidate passes it or the test critic marks it VALID."""
     prompt = (
         "You are an adversarial tester (breaker) in a Forgeproof run. Do NOT fix or edit any existing file. This "
         "throwaway copy contains one candidate implementation of the task below. Read the specification (task text, "
-        "docstrings, existing tests) and the implementation, look for inputs where the implementation violates the "
-        "specification, and write between 1 and 4 small tests under the new directory fp_diag/ with plain "
+        "docstrings, existing tests) and the implementation. First name the kind of algorithm or component it is and list "
+        "the classic mistakes implementations of that kind make; check the code for each one, then for every other "
+        "spec rule. Keep this short and write tests as soon as you find a fault. Write between 1 and 4 small tests under the new directory fp_diag/ with plain "
         f"names like break_1. A test passes only when the behavior is spec-correct. Test format: {style} "
         "Each test checks ONE behaviour with ONE "
         "assertion, and quotes in a comment the sentence of the specification it relies on. Only assert behavior the "

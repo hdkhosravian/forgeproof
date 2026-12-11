@@ -294,6 +294,18 @@ class TeamTest(TeamBase):
         self.assertEqual(out["candidates"]["a"]["metrics"]["evidence_fail"], 1.0)
         self.assertEqual(out["winner"], "b")
 
+    def test_a_lone_candidate_is_broken_vouched_by_the_critic_and_repaired(self):  # e2e 2026-12-12: single runs had no breaker
+        fixer = Repairable(patch("abs(a) + abs(b)"), patch("a + b + 0"))
+        out = self.team([Candidate("a", "minimal", fixer, "m1")], mode="standard",
+                        breaker=Breaker("m5", "abs(", DIAG), critic=Critic("VALID"))
+        self.assertEqual(out["diagnostics"]["shared_faults"], ["a.break_1.py"])
+        [rep] = out["repairs"]
+        self.assertEqual((rep["before"], rep["after"], rep["replaced"]), (1, 0, True))
+        self.assertEqual(out["winner"], "a")
+        no_critic = self.team([self.cand("a", "minimal", "abs(a) + abs(b)", "m1")], mode="standard", intent="t2",
+                              breaker=Breaker("m5", "abs(", DIAG))
+        self.assertEqual(no_critic["diagnostics"]["breaker_tests"], [])  # no peer and no critic: nobody can vouch
+
     def test_repair_can_be_disabled(self):
         out, fixer, _ = self.repair_team(patch("a + b + 0"), max_repairs=0)
         self.assertEqual(out["repairs"], [])
