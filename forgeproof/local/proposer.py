@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -149,7 +150,7 @@ class OpenCodeProposer:
                 rendered[:] = render_harness(self.harness, workdir)
         try:
             fresh()
-            command = [self.binary, "run", "--archived", "--agent", self.agent] + (["--model", self.model] if self.model else [])
+            command = [self.binary, "run", "--standalone", "--archived", "--agent", self.agent] + (["--model", self.model] if self.model else [])
             command.append(_prompt(text, scope, protected))
             try:
                 done = run_model(command, cwd=workdir, env=scrubbed_env(), timeout_s=self.timeout_s, role="proposer",
@@ -185,10 +186,56 @@ def drop_scratch(workdir: Path, scope: list[str], protected: list[str]) -> list[
     return dropped
 
 
+# Every `opencode run` gets --standalone: OpenCode 2.x otherwise reuses a background service that caches agents and
+# config from whichever call started it, so new agent files and settings would be ignored.
 WORKER_AGENT = "forgeproof-worker"
 # OpenCode agents available in the lean home: the worker, and the Harness² editor (forgeproof/h2).
 LEAN_AGENTS = {WORKER_AGENT: Path(__file__).parent / "opencode_worker.md",
                "forgeproof-h2-editor": Path(__file__).parent.parent / "h2" / "opencode_editor.md"}
+
+
+def check_programs(commands: list[str]) -> list[str]:
+    """The programs the owner's check commands start, such as cargo, npm or pytest: the worker may run them too, so
+    it can run the repository's own tests in any language. Leading `env` and VAR=value words are skipped, and so are
+    shells, which would allow everything."""
+    import shlex
+    found: set[str] = set()
+    for command in commands:
+        try:
+            words = list(shlex.shlex(command, posix=True, punctuation_chars=True))
+        except ValueError:
+            continue
+        start = True
+        for word in words:
+            if word in ("&&", "||", ";", "|", "&", "(", ")"):
+                start = True
+            elif start and not (word == "env" or ("=" in word and not word.startswith("="))):
+                start = False
+                name = os.path.basename(word)
+                if re.fullmatch(r"[A-Za-z0-9_.+-]{1,40}", name) and name not in _SHELLS:
+                    found.add(name)
+    return sorted(found)
+
+
+_SHELLS = {"sh", "bash", "zsh", "dash", "fish", "ksh", "env", "eval", "exec", "sudo", "xargs", "nohup", "timeout"}
+
+
+def worker_agent_for(commands: list[str]) -> str:
+    """The worker agent, extended with the programs of the owner's checks (see check_programs). Each set of programs
+    gets its own agent file, named by its digest, so parallel runs on different repositories never race."""
+    import hashlib
+    programs = [name for name in check_programs(commands) if name not in ("python", "python3")]  # always allowed
+    if not programs:
+        return WORKER_AGENT
+    base = LEAN_AGENTS[WORKER_AGENT].read_text()
+    rules = "".join(f'    "{name} *": allow\n' for name in programs)
+    text = base.replace('    "*": deny\n', '    "*": deny\n' + rules, 1)
+    text = text.replace("the programs the repository's own checks use (the request names them)",
+                        "the programs the repository's own checks use (" + ", ".join(programs) + ")", 1)
+    name = f"{WORKER_AGENT}-{hashlib.sha256(text.encode()).hexdigest()[:12]}"
+    home = Path.home() if os.environ.get("FORGEPROOF_INHERIT_CONFIG") == "1" else lean_home()
+    _write_if_changed(home / ".config" / "opencode" / "agents" / f"{name}.md", text.encode())
+    return name
 
 
 def install_worker_agent(config_dir: Path | None = None) -> Path:

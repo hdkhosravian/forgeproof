@@ -21,7 +21,7 @@ def ask(prompt: str, *, role: str = "role", agent: str = "forgeproof-worker", mo
         timeout_s: int = 600, binary: str | None = None) -> str:
     """One `opencode run` call. Defaults to an empty scratch directory so the role sees only what the prompt carries."""
     binary = binary or shutil.which("opencode") or str(Path.home() / ".opencode/bin/opencode")
-    command = [binary, "run", "--archived", "--agent", agent] + (["--model", model] if model else []) + [prompt]
+    command = [binary, "run", "--standalone", "--archived", "--agent", agent] + (["--model", model] if model else []) + [prompt]
     with tempfile.TemporaryDirectory(prefix="forgeproof-role-") as scratch:
         try:
             done = run_model(command, cwd=cwd or scratch, env=scrubbed_env(), timeout_s=timeout_s, role=role,

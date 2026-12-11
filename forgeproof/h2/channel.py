@@ -52,7 +52,7 @@ class ForgeproofChannel(_up.Proposer):
         env = self.env()
         env["OPENCODE_PERMISSION"] = json.dumps(
             {"external_directory": {"*": "deny", str(cwd): "allow", f"{cwd}/**": "allow"}})
-        command = [self.binary, "run", "--archived", "--agent", EDITOR_AGENT, "--format", "json",
+        command = [self.binary, "run", "--standalone", "--archived", "--agent", EDITOR_AGENT, "--format", "json",
                    "--model", self.spec.model, _PROMPT]
         done = run_model(command, cwd=cwd, env=env, timeout_s=wall, role="h2-improver", model=self.spec.model,
                          retries=1)

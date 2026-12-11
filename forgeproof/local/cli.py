@@ -22,11 +22,22 @@ def _print(value) -> None:
     print(json.dumps(value, indent=2, sort_keys=True))
 
 
+def _agent(config: dict, extra: list[str] | None = None) -> str:
+    """The configured agent; the default worker also gets the programs of the owner's checks (worker_agent_for)."""
+    from .proposer import WORKER_AGENT, worker_agent_for
+    agent = config["proposer"]["agent"]
+    if agent != WORKER_AGENT:
+        return agent
+    return worker_agent_for([c["run"] for c in config.get("commands", [])] + list(extra or [])
+                            + [config.get("diagnostic_command") or ""])
+
+
 def _team(ws: Workspace, args) -> dict:
     from .roles import OpenCodeRole
     from .team import STRATEGIES, Candidate, Strategy, run_team
     config = ws.config()
     p = config["proposer"]
+    agent = _agent(config, args.check)
     models = [m for m in args.models.split(",") if m]
     families = list(STRATEGIES)
     from .lab import record_trajectory, skills_prompt
@@ -36,9 +47,9 @@ def _team(ws: Workspace, args) -> dict:
     cands = []
     for i in range(max(1, args.candidates)):
         model, family = models[i % len(models)], families[i % len(families)]
-        inner = OpenCodeProposer(p["agent"], model, p["timeout_s"], harness=harness)
+        inner = OpenCodeProposer(agent, model, p["timeout_s"], harness=harness)
         cands.append(Candidate(f"c{i + 1}-{family}", family, Strategy(inner, family, extra), model))
-    mk = lambda role, model: OpenCodeRole(role, p["agent"], model, p["timeout_s"])  # noqa: E731
+    mk = lambda role, model: OpenCodeRole(role, agent, model, p["timeout_s"])  # noqa: E731
     record = lambda row: record_trajectory(ws, row)  # noqa: E731
     opt = lambda name, default=None: getattr(args, name, None) or default  # noqa: E731
     challenger_model = opt("challenger_model", models[-1])
@@ -47,7 +58,7 @@ def _team(ws: Workspace, args) -> dict:
         diagnostics=None if args.no_diagnostics else mk("diagnostic_author", opt("diagnostic_model", models[-1])),
         reviewer=None if args.no_review else mk("reviewer", args.reviewer_model),
         selector=mk("selector", opt("selector_model", args.reviewer_model)),
-        challenger=(lambda extra_text: Strategy(OpenCodeProposer(p["agent"], challenger_model, p["timeout_s"],
+        challenger=(lambda extra_text: Strategy(OpenCodeProposer(agent, challenger_model, p["timeout_s"],
                                                                  harness=harness), "minimal",
                                                 extra_text)) if args.mode == "extreme" else None,
         breaker=None if getattr(args, "no_breakers", False) else mk("breaker", opt("breaker_model", models[-1])),
@@ -110,7 +121,7 @@ def _lab(ws: Workspace, args) -> dict:
         guidance = lab.skills_prompt(ws, task["text"]) if library_on else ""
         from .team import Strategy
         extra = f"\n\nLearned guidance (approved skills):\n{guidance}" if guidance else ""
-        proposer = Strategy(OpenCodeProposer(p["agent"], args.model, p["timeout_s"]), "minimal", extra)
+        proposer = Strategy(OpenCodeProposer(_agent(config), args.model, p["timeout_s"]), "minimal", extra)
         arm = "on" if library_on else "off"
         result = run_task(ws, text=task["text"], scope=task.get("scope"), proposer=proposer, commands=task.get("commands"),
                           intent=f"eval/{task['task_id']}/{arm}/{run_nonce}")
@@ -141,7 +152,20 @@ def _trace(ws: Workspace) -> dict:
             "by_role_and_model": sorted(by.values(), key=lambda r: (r["role"], r["model"]))}
 
 
+def stop_on_signals() -> None:
+    """Turn SIGTERM and SIGHUP into SystemExit and restore Ctrl-C (a shell's background job ignores SIGINT), so
+    `finally` blocks run and kill the model CLI's process group instead of leaving it running and spending tokens."""
+    import signal
+
+    def stop(signum, _frame):
+        raise SystemExit(128 + signum)
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, stop)
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+
+
 def main(argv: list[str] | None = None) -> int:
+    stop_on_signals()
     parser = argparse.ArgumentParser(prog="forgeproof", description=__doc__)
     sub = parser.add_subparsers(dest="op", required=True)
     init = sub.add_parser("init", help="create forgeproof state (keys, config) inside this repository's .git directory")
@@ -252,7 +276,7 @@ def main(argv: list[str] | None = None) -> int:
                 proposer = StaticProposer(Path(args.patch).read_bytes())
             else:
                 p = config["proposer"]
-                proposer = OpenCodeProposer(p["agent"], p["model"], p["timeout_s"], harness=_harness(ws, args))
+                proposer = OpenCodeProposer(_agent(config), p["model"], p["timeout_s"], harness=_harness(ws, args))
             result = run_task(ws, text=args.task, scope=args.scope or None, proposer=proposer, intent=args.intent)
             _print(result)
             return 0 if result["status"] == "PUBLISHED" else 3

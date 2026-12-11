@@ -237,7 +237,7 @@ class ForgeproofAdapter:
         binary = shutil.which("opencode") or str(Path.home() / ".opencode/bin/opencode")
         env = scrubbed_env()
         env["OPENCODE_PERMISSION"] = json.dumps({"external_directory": {"*": "deny", str(ws): "allow", f"{ws}/**": "allow"}})
-        command = [binary, "run", "--archived", "--agent", WORKER_AGENT, "--format", "json",
+        command = [binary, "run", "--standalone", "--archived", "--agent", WORKER_AGENT, "--format", "json",
                    "--model", self.solver_model, worker_prompt(task)]
         done = run_model(command, cwd=ws, env=env, timeout_s=timeout, role="h2-executor", model=self.solver_model,
                          label=task.id, retries=1,

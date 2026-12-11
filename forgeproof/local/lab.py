@@ -431,7 +431,7 @@ class OpenCodeEditor:
     def __call__(self, prompt: str) -> str:
         if not Path(self.binary).exists():
             raise LocalError("opencode not found (install it or set the editor binary)", "EDITOR")
-        command = [self.binary, "run", "--archived", "--agent", self.agent] + (["--model", self.model] if self.model else [])
+        command = [self.binary, "run", "--standalone", "--archived", "--agent", self.agent] + (["--model", self.model] if self.model else [])
         with tempfile.TemporaryDirectory(prefix="forgeproof-editor-") as empty:
             try:
                 done = run_model(command + [prompt], cwd=empty, env=scrubbed_env(), timeout_s=self.timeout_s,

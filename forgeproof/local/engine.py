@@ -165,6 +165,11 @@ def run_task(ws: Workspace, *, text: str, scope: list[str] | None, proposer, int
             events = _events(journal, task)
         receipt = events["verify"].body["receipt"]["body"]
         if not receipt["after"]["passed"]:
+            before = {r["id"]: r.get("output_sha256") for r in receipt["baseline"]["results"]}
+            failed = [r for r in receipt["after"]["results"] if r["exit_code"] != 0 or r["timed_out"]]
+            if failed and all(before.get(r["id"]) == r.get("output_sha256") for r in failed):
+                return decide("HOLD_VERIFY", "the owner's checks failed on the patched tree with the same output as "
+                                             "before the patch: the check command or its environment may be broken")
             return decide("HOLD_VERIFY", "the owner's checks failed on the patched tree")
         if contract["require_baseline_failure"] and receipt["baseline"]["passed"]:
             return decide("HOLD_NO_SIGNAL", "the checks already passed before the patch, so they cannot show a fix")

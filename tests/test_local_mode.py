@@ -1,4 +1,5 @@
 import os
+import sys
 import time
 """Local real-use mode on real temporary git repositories with real subprocess checks (ADR 0015)."""
 import json
@@ -75,8 +76,15 @@ class LocalModeTest(unittest.TestCase):
     def test_failing_patch_holds_on_the_owners_checks(self):
         result = self.run_patch(STILL_WRONG)
         self.assertEqual((result["status"], result["effect"]), ("HOLD_VERIFY", "FAILED"))
+        self.assertNotIn("environment", result["reason"])  # a different failure is a real one
         with self.assertRaises(LocalError):
             apply_packet(self.ws, Path(result["packet"]))
+
+    def test_a_check_that_fails_identically_before_and_after_points_at_the_environment(self):  # e2e 2026-12-10: rustup
+        self.ws.init(commands=["echo 'no toolchain' && exit 1"], scope=["src/"], protected=["tests/"], force=True)
+        result = self.run_patch(GOOD, "env1")
+        self.assertEqual(result["status"], "HOLD_VERIFY")
+        self.assertIn("environment may be broken", result["reason"])
 
     def test_unsafe_patches_never_reach_the_tree(self):
         for name, patch in {"traversal": GOOD.replace(b"src/calc.py", b"src/../../x"),
@@ -273,6 +281,26 @@ class MemoryGuardTest(unittest.TestCase):
             out = common.run_command('echo "$RUSTUP_HOME|$CARGO_HOME"', root, 30, root)["output_tail"]
         self.assertEqual(out.strip(), f"{Path.home() / '.rustup'}|{Path.home() / '.cargo'}")
 
+    def test_sigterm_stops_the_run_and_kills_the_model_cli(self):  # e2e 2026-12-10: the model CLI outlived a killed run
+        import signal
+        root = Path(tempfile.mkdtemp())
+        pidfile = root / "child.pid"
+        script = ("import os\nfrom forgeproof.local.cli import stop_on_signals\nfrom forgeproof.local.common import run_model\n"
+                  "stop_on_signals()\n"
+                  f"run_model(['sh', '-c', 'echo $$ > {pidfile}; exec sleep 60'], cwd='.', env=dict(os.environ), "
+                  "timeout_s=120, role='r', model=None)\n")
+        parent = subprocess.Popen([sys.executable, "-c", script], cwd=Path(__file__).resolve().parent.parent)
+        for _ in range(100):
+            if pidfile.exists() and pidfile.read_text().strip():
+                break
+            time.sleep(0.1)
+        child = int(pidfile.read_text())
+        parent.send_signal(signal.SIGTERM)
+        self.assertEqual(parent.wait(timeout=20), 128 + signal.SIGTERM)
+        time.sleep(0.5)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child, 0)
+
 class LeanHomeTest(unittest.TestCase):
     def test_model_calls_get_the_login_but_not_personal_plugins_or_mcp(self):
         from unittest import mock
@@ -298,6 +326,35 @@ class LeanHomeTest(unittest.TestCase):
             self.assertEqual(scrubbed_env()["HOME"], str(real))
             os.environ.pop("FORGEPROOF_INHERIT_CONFIG")
 
+
+
+class CheckProgramsTest(unittest.TestCase):
+    """The worker may run the programs of the owner's checks, whatever the language (no per-language lists)."""
+
+    def test_programs_come_from_the_owners_commands(self):
+        from forgeproof.local.proposer import check_programs
+        self.assertEqual(check_programs(["cargo test --offline -q", "env CI=1 FOO=x npm test && npx tsc --noEmit",
+                                         "PYTHONPATH=. pytest -q | tee log", "/usr/local/bin/go test ./..."]),
+                         ["cargo", "go", "npm", "npx", "pytest", "tee"])
+
+    def test_shells_and_wrappers_are_never_allowed(self):
+        from forgeproof.local.proposer import check_programs
+        self.assertEqual(check_programs(["sh -c 'make'", "bash run.sh", "timeout 60 make test", "eval x", ""]), [])
+
+    def test_the_rendered_agent_keeps_the_denials_and_adds_only_those_programs(self):
+        from unittest import mock
+        from forgeproof.local.proposer import WORKER_AGENT, worker_agent_for
+        real = Path(tempfile.mkdtemp())
+        with mock.patch.dict(os.environ, {"HOME": str(real), "XDG_CACHE_HOME": str(real / ".cache")}, clear=False):
+            os.environ.pop("FORGEPROOF_INHERIT_CONFIG", None)
+            self.assertEqual(worker_agent_for(["python3 tests/run.py"]), WORKER_AGENT)
+            self.assertEqual(worker_agent_for(["sh -c x"]), WORKER_AGENT)
+            name = worker_agent_for(["cargo test -q"])
+            text = (real / ".cache/forgeproof/lean-home/.config/opencode/agents" / f"{name}.md").read_text()
+            self.assertIn('    "*": deny\n    "cargo *": allow\n', text)
+            for line in ("webfetch: deny", "external_directory: deny", '"python3 *": allow', "checks use (cargo)"):
+                self.assertIn(line, text)
+            self.assertNotEqual(name, worker_agent_for(["npm test"]))
 
 class WorkerAgentTest(unittest.TestCase):
     def test_the_worker_agent_allows_python_and_denies_other_shell_and_network(self):
