@@ -152,16 +152,17 @@ class OpenCodeProposer:
             fresh()
             command = [self.binary, "run", "--standalone", "--archived", "--agent", self.agent] + (["--model", self.model] if self.model else [])
             command.append(_prompt(text, scope, protected))
+            failure = None
             try:
                 done = run_model(command, cwd=workdir, env=scrubbed_env(), timeout_s=self.timeout_s, role="proposer",
                                  model=self.model, label=task,
                                  before_retry=lambda: (restore(), git(*_SAFE, "reset", "-q", "--hard", cwd=workdir),
                                                        git(*_SAFE, "clean", "-qfdx", cwd=workdir), fresh()))
-            except subprocess.TimeoutExpired as exc:
-                raise LocalError(f"proposer timed out after {self.timeout_s}s", "PROPOSER", "HOLD_PROPOSER") from exc
-            if done.returncode != 0:
-                raise LocalError(f"proposer failed (exit {done.returncode}): "
-                                 f"{done.stderr.decode('utf-8', 'replace').strip()[-300:]}", "PROPOSER", "HOLD_PROPOSER")
+                if done.returncode != 0:
+                    failure = (f"proposer failed (exit {done.returncode}): "
+                               f"{done.stderr.decode('utf-8', 'replace').strip()[-300:]}")
+            except subprocess.TimeoutExpired:
+                failure = f"proposer timed out after {self.timeout_s}s"
             restore()
             if self.harness:
                 from ..h2.adapter import unrender_harness
@@ -170,8 +171,13 @@ class OpenCodeProposer:
             shutil.rmtree(trusted.parent, ignore_errors=True)
         drop_scratch(workdir, scope, protected)
         git(*_SAFE, "add", "-A", cwd=workdir)
-        return git(*_SAFE, "diff", "--cached", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", "HEAD",
-                   cwd=workdir)
+        patch = git(*_SAFE, "diff", "--cached", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", "HEAD",
+                    cwd=workdir)
+        # A model call that dies late (context window full, timeout) often leaves finished work behind. Verification
+        # is independent of the proposer, so the work is kept and judged by the owner's checks like any other patch.
+        if failure and not patch:
+            raise LocalError(failure, "PROPOSER", "HOLD_PROPOSER")
+        return patch
 
 
 def drop_scratch(workdir: Path, scope: list[str], protected: list[str]) -> list[str]:

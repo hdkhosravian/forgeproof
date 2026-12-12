@@ -86,6 +86,23 @@ class LocalModeTest(unittest.TestCase):
         self.assertEqual(result["status"], "HOLD_VERIFY")
         self.assertIn("environment may be broken", result["reason"])
 
+    def test_work_left_by_a_proposer_that_died_late_is_still_verified(self):  # e2e 2026-12-12: context window overflow
+        from forgeproof.local.proposer import OpenCodeProposer
+        bin_dir = Path(tempfile.mkdtemp())
+        late, early = bin_dir / "late.sh", bin_dir / "early.sh"
+        late.write_text("#!/bin/sh\nprintf 'def add(a, b):\\n    return a + b\\n' > src/calc.py\n"
+                        "echo 'Message too long: 170535 tokens exceeds the context window' >&2\nexit 1\n")
+        early.write_text("#!/bin/sh\necho 'no such model' >&2\nexit 1\n")
+        for script in (late, early):
+            script.chmod(0o755)
+        kept = run_task(self.ws, text="fix add", scope=None, proposer=OpenCodeProposer(binary=str(late), timeout_s=30),
+                        intent="late1")
+        self.assertEqual((kept["status"], kept["effect"]), ("PUBLISHED", "FIXED"))
+        lost = run_task(self.ws, text="fix add", scope=None, proposer=OpenCodeProposer(binary=str(early), timeout_s=30),
+                        intent="early1")
+        self.assertEqual(lost["status"], "HOLD_PROPOSER")
+        self.assertIn("no such model", lost["reason"])
+
     def test_unsafe_patches_never_reach_the_tree(self):
         for name, patch in {"traversal": GOOD.replace(b"src/calc.py", b"src/../../x"),
                             "git dir": GOOD.replace(b"src/calc.py", b".git/hooks/x"),
