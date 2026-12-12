@@ -305,6 +305,12 @@ class TeamTest(TeamBase):
         no_critic = self.team([self.cand("a", "minimal", "abs(a) + abs(b)", "m1")], mode="standard", intent="t2",
                               breaker=Breaker("m5", "abs(", DIAG))
         self.assertEqual(no_critic["diagnostics"]["breaker_tests"], [])  # no peer and no critic: nobody can vouch
+        # e2e 2026-12-12: a lone candidate trivially 'agrees with itself'; passing the diagnostics must not skip it
+        lone = self.team([self.cand("a", "minimal", "abs(a) + abs(b)", "m1")], mode="standard", intent="t3",
+                         diagnostics=FakeRole("diagnostic_author", "m3", files={"pass_1.py": b"import sys\nsys.exit(0)\n"}),
+                         breaker=Breaker("m5", "abs(", DIAG), critic=Critic("VALID"))
+        self.assertIsNone(lone["diagnostics"].get("breakers_skipped"))
+        self.assertEqual(lone["diagnostics"]["breaker_tests"], ["a.break_1.py"])
 
     # --- polish round -------------------------------------------------------------------------------------------
     def polish_team(self, polished, selector=None, **kw):

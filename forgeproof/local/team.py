@@ -344,7 +344,7 @@ def run_team(ws, *, text: str, scope: list[str] | None, candidates: list[Candida
     # fails is a shared fault and drives repair).
     if breaker is not None and (len(live) >= 2 or (critic is not None and live)):
         diag_files = dict(files)
-        if diag_files and _same_change([rows[lab]["patch"] for lab in live]) and all(
+        if len(live) >= 2 and diag_files and _same_change([rows[lab]["patch"] for lab in live]) and all(
                 st == "PASS" for t in _grid(ws, base, live, rows, diag_files, diag_command)[0].values()
                 for lab, st in t.items() if lab != "BASE"):
             diag["breakers_skipped"] = "every candidate makes the same change and passes every diagnostic test"

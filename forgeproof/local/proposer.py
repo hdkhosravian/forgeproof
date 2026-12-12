@@ -121,7 +121,6 @@ def _prompt(text: str, scope: list[str], protected: list[str]) -> str:
         "implementations of that kind make; for each, write an input that would expose it. Run those inputs and each "
         "spec rule's examples in scratch checks: new files outside the allowed paths (they are deleted afterwards). "
         "Run commands plain, without pipes or redirections.\n"
-        f"{QUALITY_RULES}\n"
         "When finished, reply with one line: DONE.\n\n"
         f"Task:\n{text}\n")
 
