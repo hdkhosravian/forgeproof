@@ -160,20 +160,28 @@ class OpenCodeProposer:
                 rendered[:] = render_harness(self.harness, workdir)
         try:
             fresh()
-            command = [self.binary, "run", "--standalone", "--archived", "--agent", self.agent] + (["--model", self.model] if self.model else [])
-            command.append(_prompt(text, scope, protected))
-            failure = None
-            try:
-                done = run_model(command, cwd=workdir, env=scrubbed_env(), timeout_s=self.timeout_s, role="proposer",
-                                 model=self.model, label=task,
-                                 before_retry=lambda: (restore(), git(*_SAFE, "reset", "-q", "--hard", cwd=workdir),
-                                                       git(*_SAFE, "clean", "-qfdx", cwd=workdir), fresh()))
-                if done.returncode != 0:
-                    failure = (f"proposer failed (exit {done.returncode}): "
-                               f"{done.stderr.decode('utf-8', 'replace').strip()[-300:]}")
-            except subprocess.TimeoutExpired:
-                failure = f"proposer timed out after {self.timeout_s}s"
-            restore()
+            base = [self.binary, "run", "--standalone", "--archived", "--agent", self.agent] + (["--model", self.model] if self.model else [])
+            reset = lambda: (restore(), git(*_SAFE, "reset", "-q", "--hard", cwd=workdir),  # noqa: E731
+                             git(*_SAFE, "clean", "-qfdx", cwd=workdir), fresh())
+            nudge = ""
+            for attempt in range(2):
+                failure = None
+                try:
+                    done = run_model(base + [_prompt(text, scope, protected) + nudge], cwd=workdir, env=scrubbed_env(),
+                                     timeout_s=self.timeout_s, role="proposer", model=self.model, label=task,
+                                     before_retry=reset)
+                    if done.returncode != 0:
+                        failure = (f"proposer failed (exit {done.returncode}): "
+                                   f"{done.stderr.decode('utf-8', 'replace').strip()[-300:]}")
+                except subprocess.TimeoutExpired:
+                    failure = f"proposer timed out after {self.timeout_s}s"
+                restore()
+                # A model that spends its whole output budget thinking before it writes anything gets one more try,
+                # told to write in parts. Work already written is never thrown away for this.
+                if attempt or not failure or not _OUT_OF_OUTPUT.search(failure) or _changed(workdir):
+                    break
+                reset()
+                nudge = OUTPUT_NUDGE
             if self.harness:
                 from ..h2.adapter import unrender_harness
                 unrender_harness(workdir, rendered)
@@ -189,6 +197,15 @@ class OpenCodeProposer:
             raise LocalError(failure, "PROPOSER", "HOLD_PROPOSER")
         return patch
 
+
+_OUT_OF_OUTPUT = re.compile(r"output token limit|truncated|max_tokens|maximum output|finish_reason.{0,5}length", re.IGNORECASE)
+OUTPUT_NUDGE = ("\n\nNote: an earlier attempt used up its whole output budget thinking before it wrote any file, and "
+                "everything was lost. Think in short steps. Write the code into the files now, one part at a time, and "
+                "improve it with edits afterwards.")
+
+
+def _changed(workdir: Path) -> bool:
+    return bool(git(*_SAFE, "status", "--porcelain", "--untracked-files=all", cwd=workdir).strip())
 
 def drop_scratch(workdir: Path, scope: list[str], protected: list[str]) -> list[str]:
     """Delete new untracked files outside the scope (or inside protected paths): scratch checks a worker forgot to
