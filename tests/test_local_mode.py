@@ -300,7 +300,20 @@ class MemoryGuardTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"HOME": str(real)}):
             out = common.run_command("ls -a $HOME", root, 30, home)["output_tail"].split()
         self.assertEqual(sorted(n for n in out if n not in (".", "..")), [".asdf", ".nvm", ".pyenv", ".rustup"])
-        self.assertEqual((home / ".rustup").resolve(), (real / ".rustup").resolve())
+        (real / ".rustup" / "settings.toml").write_text("default_toolchain = 'x'\n")
+        (real / ".cargo" / "bin").mkdir(parents=True)
+        (real / ".cargo" / "credentials.toml").write_text("token = 'secret'\n")
+        (real / ".local" / "bin").mkdir(parents=True)
+        (real / ".local" / "share" / "app").mkdir(parents=True)
+        home2 = Path(tempfile.mkdtemp())
+        with mock.patch.dict(os.environ, {"HOME": str(real)}):
+            common.link_toolchains(home2)
+        self.assertTrue((home2 / ".rustup" / "settings.toml").is_file())
+        self.assertTrue((home2 / ".rustup" / "toolchains").is_dir())
+        self.assertTrue((home2 / ".cargo" / "bin").is_dir())
+        self.assertFalse((home2 / ".cargo" / "credentials.toml").exists())  # credentials never reach the scratch home
+        self.assertFalse((home2 / ".local" / "share").exists())  # app data is not a toolchain
+        self.assertFalse((home2 / ".rustup").is_symlink())
 
     def test_sigterm_stops_the_run_and_kills_the_model_cli(self):  # e2e 2026-12-10: the model CLI outlived a killed run
         import signal

@@ -299,30 +299,45 @@ def apply_patch(patch: bytes, workdir: Path) -> None:
 
 
 # A dot-directory of the real home that holds one of these is a toolchain store (rustup, cargo, nvm, pyenv, asdf,
-# sdkman, bun, ...). Stores that hold credentials are never linked.
+# sdkman, bun, ...). Stores that hold credentials are never mirrored.
 TOOLCHAIN_MARKERS = ("bin", "toolchains", "versions", "installs", "candidates")
 SECRET_DIRS = frozenset({".ssh", ".gnupg", ".aws", ".azure", ".config", ".docker", ".kube", ".gcloud", ".gemini",
                          ".claude", ".codex", ".password-store", ".terraform.d", ".vault-token", ".netrc"})
+_SECRET_NAME = re.compile(r"cred|token|secret|auth|passw|key|cookie|session|\.pem$|netrc", re.IGNORECASE)
 
 
 def link_toolchains(home: Path) -> list[str]:
     """Commands run with a scratch HOME (no user config leaks into the result), but language toolchains installed under
-    the real home must still be found, whatever the language. Link each toolchain store into `home`."""
+    the real home must still be found, whatever the language. Each toolchain store is mirrored into `home` as a real
+    directory holding links to only its marker subdirectories (bin, toolchains, ...) and its plain files whose names do
+    not look like credentials (settings.toml yes, credentials.toml no); its other subdirectories (caches, app data such
+    as .local/share) are left out. Not a sandbox: the commands still run as the user."""
     real = Path(os.path.expanduser("~"))
-    linked = []
+    mirrored = []
     try:
         entries = sorted(real.iterdir())
     except OSError:
-        return linked
+        return mirrored
     for entry in entries:
-        if (entry.name.startswith(".") and entry.name not in SECRET_DIRS and entry.is_dir() and not entry.is_symlink()
-                and any((entry / m).is_dir() for m in TOOLCHAIN_MARKERS) and not (home / entry.name).exists()):
-            try:
-                (home / entry.name).symlink_to(entry)
-                linked.append(entry.name)
-            except OSError:
-                pass
-    return linked
+        if not (entry.name.startswith(".") and entry.name not in SECRET_DIRS and entry.is_dir()
+                and not entry.is_symlink() and any((entry / m).is_dir() for m in TOOLCHAIN_MARKERS)):
+            continue
+        mirror = home / entry.name
+        if mirror.is_symlink():  # a whole-store link from an older Forgeproof: replace it with a mirror
+            mirror.unlink()
+        elif mirror.exists():
+            continue
+        try:
+            mirror.mkdir()
+            for child in entry.iterdir():
+                wanted = (child.name in TOOLCHAIN_MARKERS and child.is_dir()) or (
+                    child.is_file() and not child.is_symlink() and not _SECRET_NAME.search(child.name))
+                if wanted:
+                    (mirror / child.name).symlink_to(child)
+            mirrored.append(entry.name)
+        except OSError:
+            pass
+    return mirrored
 
 
 def run_command(command: str, cwd: Path, timeout_s: int, home: Path) -> dict:
