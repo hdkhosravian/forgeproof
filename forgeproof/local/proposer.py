@@ -35,9 +35,7 @@ def scrubbed_env() -> dict[str, str]:
     real = Path.home()
     env.update(HOME=str(lean_home()), XDG_CONFIG_HOME=str(lean_home() / ".config"),
                XDG_DATA_HOME=os.environ.get("XDG_DATA_HOME", str(real / ".local" / "share")),
-               XDG_CACHE_HOME=os.environ.get("XDG_CACHE_HOME", str(real / ".cache")),
-               RUSTUP_HOME=os.environ.get("RUSTUP_HOME", str(real / ".rustup")),
-               CARGO_HOME=os.environ.get("CARGO_HOME", str(real / ".cargo")))
+               XDG_CACHE_HOME=os.environ.get("XDG_CACHE_HOME", str(real / ".cache")))
     env.pop("CLAUDE_CONFIG_DIR", None)
     return env
 
@@ -81,12 +79,23 @@ def lean_home() -> Path:
         config["mcpServers"] = {}
         config.pop("projects", None)
         _write_if_changed(home / ".claude.json", json.dumps(config, sort_keys=True).encode())
+    from .common import link_toolchains
+    link_toolchains(home)  # the model can run the repository's tools in any language
     opencode = home / ".config" / "opencode"
     _write_if_changed(opencode / "opencode.json", json.dumps(
         {"$schema": "https://opencode.ai/config.json", "share": "disabled", "autoupdate": False}).encode())
     for name, source in LEAN_AGENTS.items():
         _write_if_changed(opencode / "agents" / f"{name}.md", source.read_bytes())
     return home
+
+
+QUALITY_RULES = (
+    "Robustness: for every size, depth or count the specification states, build an input of that size and run it the "
+    "way the owner's checks run (same command, same build mode), and time it. Recursion whose depth grows with the "
+    "input can exhaust the stack: use loops or an explicit stack. Avoid work that grows with the square of the input, "
+    "such as copying or rescanning growing data on every step. "
+    "Code quality: no warnings in the owner's check output; no dead code; no duplicated logic (extract a small helper); "
+    "no needless copies; short functions with clear names.")
 
 
 def _prompt(text: str, scope: list[str], protected: list[str]) -> str:
@@ -112,6 +121,7 @@ def _prompt(text: str, scope: list[str], protected: list[str]) -> str:
         "implementations of that kind make; for each, write an input that would expose it. Run those inputs and each "
         "spec rule's examples in scratch checks: new files outside the allowed paths (they are deleted afterwards). "
         "Run commands plain, without pipes or redirections.\n"
+        f"{QUALITY_RULES}\n"
         "When finished, reply with one line: DONE.\n\n"
         f"Task:\n{text}\n")
 

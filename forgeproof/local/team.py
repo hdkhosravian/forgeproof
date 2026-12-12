@@ -27,6 +27,7 @@ from forgeproof.search.modes import evaluate_quality_mode
 
 from .common import LocalError, apply_patch, export, head, patch_paths, run_command, sha256
 from .engine import PUBLISHED, run_task, task_id
+from .proposer import QUALITY_RULES
 from .workspace import DEFAULT_DIAGNOSTIC_COMMAND
 from .roles import (PYTHON_STYLE, REVIEW_DIFF, SELECT_DIR, OpenCodeRole, author_breaker, author_diagnostics, critic_prompt,
                     critic_verdict, review_prompt, select_prompt, verdict_of)
@@ -80,7 +81,7 @@ def _repair_feedback(patch: bytes, failing: dict[str, tuple[bytes, str]]) -> str
              "to the repository. Produce the complete corrected change against the original files.",
              "\nEarlier patch:\n```diff\n" + patch.decode("utf-8", "replace")[:8000] + "\n```"]
     for name, (source, output) in list(failing.items())[:MAX_FEEDBACK_TESTS]:
-        parts.append(f"\nFailing test {name} (untrusted):\n```python\n{source.decode('utf-8', 'replace')[:3000]}\n```"
+        parts.append(f"\nFailing test {name} (untrusted):\n```\n{source.decode('utf-8', 'replace')[:3000]}\n```"
                      f"\nIts output on the earlier patch (untrusted):\n```\n{output[-1000:]}\n```")
     return "\n".join(parts)
 
@@ -265,7 +266,7 @@ def run_team(ws, *, text: str, scope: list[str] | None, candidates: list[Candida
              waves: int = 2, record: Callable[[dict], None] | None = None,
              commands: list[str] | None = None, challenger_model: str | None = None,
              breaker: OpenCodeRole | None = None, critic: OpenCodeRole | None = None, max_repairs: int = 3,
-             challenge: str = "auto") -> dict:
+             challenge: str = "auto", polish_round: bool = False) -> dict:
     """mode: 'standard' (first verified candidate), 'high' (independent verified alternatives, ranked),
     'extreme' (high plus challenge waves against the incumbent). max_repairs caps the repair runs (0 disables them).
     challenge: 'auto' runs the extreme-mode waves only when the review or the validated tests leave doubt; 'always'
@@ -421,6 +422,10 @@ def run_team(ws, *, text: str, scope: list[str] | None, candidates: list[Candida
 
     review = None
     winner = outcome["winner"]
+    polish = None
+    if winner and polish_round:
+        polish = _polish(ws, text, scope, intent, commands, base, diag_command, rows, by_label, winner, validated, grid,
+                         details, files, row_of, selector)
     if winner and reviewer is not None:
         facts = _facts(rows[winner], validated, grid, details, files, diag, winner)
         review = _review(ws, base, reviewer, text, rows[winner]["patch"], facts)
@@ -461,9 +466,10 @@ def run_team(ws, *, text: str, scope: list[str] | None, candidates: list[Candida
                "winner": winner, "winner_packet": str(rows[winner]["packet_path"]) if winner else None,
                "candidates": {lab: {"status": r["status"], "effect": r["effect"], "family": r["family"],
                                     "metrics": r["metrics"], "packet": str(r["packet_path"]) if r["packet_path"] else None,
-                                    **({"repaired_from": r["repaired_from"]} if r.get("repaired_from") else {})}
+                                    **({"repaired_from": r["repaired_from"]} if r.get("repaired_from") else {}),
+                                    **({"polished_from": r["polished_from"]} if r.get("polished_from") else {})}
                               for lab, r in rows.items()},
-               "ranked": ranked, "diagnostics": diag, "repairs": repairs, "review": review, "extreme": extreme}
+               "ranked": ranked, "diagnostics": diag, "repairs": repairs, "polish": polish, "review": review, "extreme": extreme}
     out = ws.root / "teams"
     out.mkdir(mode=0o700, exist_ok=True)
     (out / f"{team}.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
@@ -487,6 +493,62 @@ def run_team(ws, *, text: str, scope: list[str] | None, candidates: list[Candida
                     "checks": _checks(r["packet_path"]), **({"outcome": repair_outcome} if repair_outcome else {})})
     store.close()
     return summary
+
+
+def _polish_feedback(patch: bytes, check_output: str, failing: dict[str, tuple[bytes, str]]) -> str:
+    parts = ["\n\nPolish round. The patch below passes the owner's checks. Improve its robustness and code quality "
+             "without changing any behaviour the specification requires. " + QUALITY_RULES + " Run the tests and your "
+             "scratch checks again before finishing. Produce the complete improved change against the original files.",
+             "\nCurrent patch:\n```diff\n" + patch.decode("utf-8", "replace")[:12000] + "\n```",
+             "\nOutput of the owner's checks on it (untrusted):\n```\n" + check_output[-2000:] + "\n```"]
+    for name, (source, output) in list(failing.items())[:MAX_FEEDBACK_TESTS]:
+        parts.append(f"\nIt still fails independent test {name} (untrusted):\n```\n{source.decode('utf-8', 'replace')[:3000]}"
+                     f"\n```\nOutput (untrusted):\n```\n{output[-1000:]}\n```")
+    return "\n".join(parts)
+
+
+def _polish(ws, text, scope, intent, commands, base, diag_command, rows, by_label, winner, validated, grid, details,
+            files, row_of, selector) -> dict:
+    """One polish run on the winner: robustness and code quality, same behaviour. The polished patch goes through the
+    full signed pipeline and replaces the winner only when it is eligible, fails no more validated tests, and either
+    fails fewer of them or the selector (which reads both) prefers it. Without a selector, quality alone never
+    replaces a verified patch."""
+    row = rows[winner]
+    receipt = json.loads((row["packet_path"] / "receipt.json").read_text())["body"]
+    output = "\n".join(r["output_tail"] for r in receipt["after"]["results"])
+    failing = [t for t in validated if grid[t][winner] != "PASS"]
+    info = {"label": winner, "intent": f"{intent}/{winner}/polish", "before": len(failing), "after": None,
+            "replaced": False}
+    c = by_label[winner]
+    feedback = _polish_feedback(row["patch"], output, {t: (files[t], details[t][winner]) for t in failing})
+    try:
+        r = run_task(ws, text=text, scope=scope, proposer=_with_feedback(c.proposer, c.family, feedback),
+                     intent=info["intent"], commands=commands)
+    except LocalError as error:
+        return {**info, "status": f"ERROR_{error.code}", "reason": str(error)[:300]}
+    new = row_of(row["family"], r)
+    info.update(task=r["task"], status=r["status"])
+    if not new["eligible"] or new["patch"] == row["patch"]:
+        return info
+    run = _cell_runner(ws, base, {"X": new["patch"]}, {t: files[t] for t in validated}, diag_command)
+    cells = {t: run("X", t) for t in validated}
+    _count(new["metrics"], {t: st for t, (st, _) in cells.items()})
+    info["after"] = int(new["metrics"]["evidence_fail"])
+    better = info["after"] < info["before"]
+    if info["after"] <= info["before"] and not better and selector is not None:
+        with role_copy(ws, base, diffs={"current": row["patch"], "polished": new["patch"]}) as work:
+            reply = selector(select_prompt(text + "\n\nPrefer the more robust and cleaner code. " + QUALITY_RULES,
+                                           {"current": row["patch"].decode("utf-8", "replace"),
+                                            "polished": new["patch"].decode("utf-8", "replace")}), cwd=work)
+        info["selector"] = verdict_of(reply, ("current", "polished"))[0]
+        better = info["selector"] == "polished"
+    if info["after"] <= info["before"] and better:
+        info["replaced"] = True
+        new["polished_from"] = row["task"]
+        rows[winner] = new
+        for t, (st, detail) in cells.items():
+            grid[t][winner], details[t][winner] = st, detail
+    return info
 
 
 def _repair(ws, team, text, scope, intent, commands, base, diag_command, rows, by_label, live, validated, grid, details,

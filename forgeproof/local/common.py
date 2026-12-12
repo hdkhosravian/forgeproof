@@ -298,6 +298,33 @@ def apply_patch(patch: bytes, workdir: Path) -> None:
         raise LocalError("patch applied but changed nothing", "PATCH", "HOLD_BUILD")
 
 
+# A dot-directory of the real home that holds one of these is a toolchain store (rustup, cargo, nvm, pyenv, asdf,
+# sdkman, bun, ...). Stores that hold credentials are never linked.
+TOOLCHAIN_MARKERS = ("bin", "toolchains", "versions", "installs", "candidates")
+SECRET_DIRS = frozenset({".ssh", ".gnupg", ".aws", ".azure", ".config", ".docker", ".kube", ".gcloud", ".gemini",
+                         ".claude", ".codex", ".password-store", ".terraform.d", ".vault-token", ".netrc"})
+
+
+def link_toolchains(home: Path) -> list[str]:
+    """Commands run with a scratch HOME (no user config leaks into the result), but language toolchains installed under
+    the real home must still be found, whatever the language. Link each toolchain store into `home`."""
+    real = Path(os.path.expanduser("~"))
+    linked = []
+    try:
+        entries = sorted(real.iterdir())
+    except OSError:
+        return linked
+    for entry in entries:
+        if (entry.name.startswith(".") and entry.name not in SECRET_DIRS and entry.is_dir() and not entry.is_symlink()
+                and any((entry / m).is_dir() for m in TOOLCHAIN_MARKERS) and not (home / entry.name).exists()):
+            try:
+                (home / entry.name).symlink_to(entry)
+                linked.append(entry.name)
+            except OSError:
+                pass
+    return linked
+
+
 def run_command(command: str, cwd: Path, timeout_s: int, home: Path) -> dict:
     """Run one owner command in `cwd` with a scrubbed environment, a time limit and capped output."""
     import resource
@@ -309,11 +336,10 @@ def run_command(command: str, cwd: Path, timeout_s: int, home: Path) -> dict:
 
     import time
     started = time.monotonic()
-    real = Path.home()  # toolchains (rustup, cargo) live in the real home, not the scratch one
+    if Path(home).resolve() != Path(cwd).resolve():
+        link_toolchains(Path(home))
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(home), "LANG": "C.UTF-8",
-           "PYTHONDONTWRITEBYTECODE": "1", "CI": "1",
-           "RUSTUP_HOME": os.environ.get("RUSTUP_HOME", str(real / ".rustup")),
-           "CARGO_HOME": os.environ.get("CARGO_HOME", str(real / ".cargo"))}
+           "PYTHONDONTWRITEBYTECODE": "1", "CI": "1"}
     process = subprocess.Popen(["/bin/sh", "-c", command], cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, preexec_fn=limits)
     capture = Capture(process.stdout, MAX_OUTPUT, MAX_TEST_OUTPUT, process.pid)

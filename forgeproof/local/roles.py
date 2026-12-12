@@ -85,7 +85,7 @@ def author_breaker(role: OpenCodeRole, workdir: Path, text: str, style: str = PY
         "throwaway copy contains one candidate implementation of the task below. Read the specification (task text, "
         "docstrings, existing tests) and the implementation. First name the kind of algorithm or component it is and list "
         "the classic mistakes implementations of that kind make; check the code for each one, then for every other "
-        "spec rule. Keep this short and write tests as soon as you find a fault. Write between 1 and 4 small tests under the new directory fp_diag/ with plain "
+        "spec rule, including inputs at the sizes, depths and counts the specification states. Keep this short and write tests as soon as you find a fault. Write between 1 and 4 small tests under the new directory fp_diag/ with plain "
         f"names like break_1. A test passes only when the behavior is spec-correct. Test format: {style} "
         "Each test checks ONE behaviour with ONE "
         "assertion, and quotes in a comment the sentence of the specification it relies on. Only assert behavior the "

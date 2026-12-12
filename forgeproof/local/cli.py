@@ -66,7 +66,8 @@ def _team(ws: Workspace, args) -> dict:
         max_repairs=0 if getattr(args, "no_repair", False) else int(getattr(args, "max_repairs", 3)),
         waves=args.waves, record=record, commands=args.check or None,
         challenger_model=challenger_model if args.mode == "extreme" else None,
-        challenge="always" if getattr(args, "always_challenge", False) else "auto")
+        challenge="always" if getattr(args, "always_challenge", False) else "auto",
+        polish_round=not getattr(args, "no_polish", False))
 
 
 def _harness(ws: Workspace, args):
@@ -205,6 +206,7 @@ def main(argv: list[str] | None = None) -> int:
     team.add_argument("--challenger-model", help="extreme-mode challenger model (default: the last --models entry)")
     team.add_argument("--max-repairs", type=int, default=3, help="cap on repair runs per team (one per candidate)")
     team.add_argument("--no-repair", action="store_true", help="skip the repair round")
+    team.add_argument("--no-polish", action="store_true", help="skip the polish round (robustness and code quality) on the winner")
     team.add_argument("--no-diagnostics", action="store_true")
     team.add_argument("--no-review", action="store_true")
     team.add_argument("--intent")

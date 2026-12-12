@@ -306,6 +306,33 @@ class TeamTest(TeamBase):
                               breaker=Breaker("m5", "abs(", DIAG))
         self.assertEqual(no_critic["diagnostics"]["breaker_tests"], [])  # no peer and no critic: nobody can vouch
 
+    # --- polish round -------------------------------------------------------------------------------------------
+    def polish_team(self, polished, selector=None, **kw):
+        class Polishable(Repairable):
+            def propose(self, *, workdir, task, text, scope, protected):
+                self.texts.append(text)
+                return polished if "Polish round" in text else self.first
+        fixer = Polishable(patch("a + b"), None)
+        out = self.team([Candidate("a", "minimal", fixer, "m1")], mode="standard", polish_round=True,
+                        selector=selector, diagnostics=FakeRole("diagnostic_author", "m3", files={"check_1.py": DIAG}), **kw)
+        return out, fixer
+
+    def test_polish_replaces_the_winner_when_the_selector_prefers_it(self):
+        out, fixer = self.polish_team(patch("b + a"), FakeRole("selector", "m9", reply="VERDICT: polished"))
+        self.assertEqual((out["polish"]["replaced"], out["polish"]["after"]), (True, 0))
+        self.assertIn(b"b + a", Path(out["winner_packet"], "patch.diff").read_bytes())
+        self.assertTrue(out["candidates"]["a"]["polished_from"])
+        self.assertIn("Robustness", fixer.texts[-1])
+        self.assertIn("Output of the owner's checks", fixer.texts[-1])
+
+    def test_polish_keeps_the_winner_without_a_selector_or_when_it_regresses(self):
+        out, _ = self.polish_team(patch("b + a"))
+        self.assertFalse(out["polish"]["replaced"])  # quality alone never replaces a verified patch unjudged
+        out, _ = self.polish_team(patch("abs(a) + abs(b)"), FakeRole("selector", "m9", reply="VERDICT: polished"),
+                                  intent="t2")
+        self.assertEqual((out["polish"]["replaced"], out["polish"]["after"]), (False, 1))  # fails a validated test
+        self.assertIn(b"a + b", Path(out["winner_packet"], "patch.diff").read_bytes())
+
     def test_repair_can_be_disabled(self):
         out, fixer, _ = self.repair_team(patch("a + b + 0"), max_repairs=0)
         self.assertEqual(out["repairs"], [])

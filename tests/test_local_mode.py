@@ -290,13 +290,17 @@ class MemoryGuardTest(unittest.TestCase):
         self.assertIn("printed more than", result["output_tail"])
 
 
-    def test_owner_checks_find_the_real_rust_toolchain(self):  # e2e 2026-12-10: cargo checks failed under the scratch HOME
+    def test_owner_checks_find_toolchains_of_any_language_but_no_secrets(self):  # e2e 2026-12-10: cargo checks failed
+        from unittest import mock
         from forgeproof.local import common
-        root = Path(tempfile.mkdtemp())
-        clean = {k: v for k, v in os.environ.items() if k not in ("RUSTUP_HOME", "CARGO_HOME")}
-        with mock.patch.dict(os.environ, clean, clear=True):
-            out = common.run_command('echo "$RUSTUP_HOME|$CARGO_HOME"', root, 30, root)["output_tail"]
-        self.assertEqual(out.strip(), f"{Path.home() / '.rustup'}|{Path.home() / '.cargo'}")
+        real, root, home = (Path(tempfile.mkdtemp()) for _ in range(3))
+        for store in (".rustup/toolchains", ".nvm/versions", ".pyenv/versions", ".asdf/installs", ".docker/bin",
+                      ".ssh/bin", ".cache/pip"):
+            (real / store).mkdir(parents=True)
+        with mock.patch.dict(os.environ, {"HOME": str(real)}):
+            out = common.run_command("ls -a $HOME", root, 30, home)["output_tail"].split()
+        self.assertEqual(sorted(n for n in out if n not in (".", "..")), [".asdf", ".nvm", ".pyenv", ".rustup"])
+        self.assertEqual((home / ".rustup").resolve(), (real / ".rustup").resolve())
 
     def test_sigterm_stops_the_run_and_kills_the_model_cli(self):  # e2e 2026-12-10: the model CLI outlived a killed run
         import signal
